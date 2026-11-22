@@ -1102,6 +1102,7 @@ async function buildPositionCard(
       // and withdraw. `stop:` (which asks first) stays registered for older cards.
       [Markup.button.callback('⛔ Close Position', `close:${rec.tokenId}`)],
       [Markup.button.callback('🎯 Take Profit', `tp:v3:${rec.tokenId}`)],
+      [Markup.button.callback('🛡️ Stop Loss', `sl:v3:${rec.tokenId}`)],
       [Markup.button.callback('⬅️ Positions', 'positions')],
     ]),
   };
@@ -1577,6 +1578,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
       // Straight to the executor, as on the v3 card. `closev4:` still asks, for older cards.
       [Markup.button.callback('⛔ Close Position', `closev4go:${p.tokenId}`)],
       [Markup.button.callback('🎯 Take Profit', `tp:v4:${p.tokenId}`)],
+      [Markup.button.callback('🛡️ Stop Loss', `sl:v4:${p.tokenId}`)],
       [Markup.button.callback('⬅️ Positions', 'positions_refresh')],
     ]),
   };
@@ -5771,6 +5773,7 @@ function solCardKeyboard(id: string, pool: string) {
   return Markup.inlineKeyboard([
     [Markup.button.callback('⛔ Close Position', `solcl:${id}`)],
     [Markup.button.callback('🎯 Take Profit', `tp:sol:${id}`)],
+    [Markup.button.callback('🛡️ Stop Loss', `sl:sol:${id}`)],
     ...flip,
     [Markup.button.url('🔍 Meteora', `https://app.meteora.ag/dlmm/${pool}`), Markup.button.callback('📊 Positions', 'positions')],
   ]);
@@ -6095,7 +6098,7 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
     }
     // A PnL or range take profit belongs to this position alone: closed, it has nothing left to
     // watch, and left in /limits it read as an open order (the HOGE TP, 18 Nov 2026).
-    for (const l of limits.all()) if (l.kind === 'tp' && l.metric && l.posRef === `sol:${ref.position}`) limits.remove(l.id);
+    for (const l of limits.all()) if ((l.kind === 'sl' || (l.kind === 'tp' && l.metric)) && l.posRef === `sol:${ref.position}`) limits.remove(l.id);
     return true;
   } catch (e) {
     console.error(`[sol-close] ${ref.position} failed:`, (e as Error).message);
@@ -7493,7 +7496,8 @@ async function mcapOf(chain: string, ca: string): Promise<number | null> {
 
 type LimitDraft =
   | { type: 'entry'; order: Omit<limits.LimitEntry, 'id' | 'createdAt' | 'targetMcap' | 'dir' | 'amount'>; at: number }
-  | { type: 'tp'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number };
+  | { type: 'tp'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number }
+  | { type: 'sl'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number };
 const limitDrafts = new Map<number, LimitDraft>();
 registerFlowReset((uid) => limitDrafts.delete(uid));
 
@@ -7577,6 +7581,36 @@ bot.action(/^tp:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
   limitDrafts.set(ctx.from.id, { type: 'tp', at: Date.now(), order: { kind: 'tp', chain, ca, symbol, posRef } });
   const [nowMcap, pnl] = await Promise.all([mcapOf(chain, ca), posPnl(posRef)]);
   return ctx.reply(msg.msgLimitAsk({ kind: 'tp', label: `$${symbol} #${id}`, nowMcap, pnl }), {
+    ...html,
+    ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cancel')]]),
+  });
+});
+
+// "🛡️ Stop Loss" on a position card: same close as a take profit, armed on the downside.
+bot.action(/^sl:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
+  const [kind, id] = [ctx.match[1], ctx.match[2]];
+  let chain = '', ca = '', symbol = '', posRef = '';
+  if (kind === 'v3') {
+    const r = store.get(id);
+    if (r) [chain, ca, symbol, posRef] = [r.chain ?? 'robinhood', r.ca, r.symbol.split('/').find((s) => !/^(W?ETH|USDG|USDT0?|USDC|W?BNB|W?HYPE)$/i.test(s)) ?? r.symbol, `v3:${id}`];
+  } else if (kind === 'v4') {
+    const r = v4store.getV4(id);
+    if (r) {
+      chain = r.chain ?? 'robinhood';
+      ca = r.baseIsCurrency0 ? r.currency1 : r.currency0;
+      symbol = await v4TokenSymbol(ca, getChain(chain)).catch(() => '?');
+      posRef = `v4:${id}`;
+    }
+  } else {
+    const ref = solRowRef.get(id);
+    const sym = ref ? solStore.getEntry(ref.position)?.symbol || (await solTokenView(ref.mint).catch(() => null))?.facts?.symbol : '';
+    if (ref) [chain, ca, symbol, posRef] = ['solana', ref.mint, sym || ref.mint.slice(0, 4), `sol:${ref.position}`];
+  }
+  if (!ca) return ctx.answerCbQuery('Expired. Open /positions again.');
+  await ctx.answerCbQuery();
+  limitDrafts.set(ctx.from.id, { type: 'sl', at: Date.now(), order: { kind: 'sl', chain, ca, symbol, posRef } });
+  const [nowMcap, pnl] = await Promise.all([mcapOf(chain, ca), posPnl(posRef)]);
+  return ctx.reply(msg.msgLimitAsk({ kind: 'sl', label: `$${symbol} #${id}`, nowMcap, pnl }), {
     ...html,
     ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cancel')]]),
   });
@@ -7693,6 +7727,33 @@ async function handleLimitReply(ctx: any, raw: string): Promise<boolean> {
       if (sf) sf.limitBin = undefined;
     }
   }
+  if (d.type === 'sl') {
+    const sl = parts.length === 1 ? limits.parseSl(parts[0]) : null;
+    if (!sl) {
+      await ctx.reply(msg.msgLimitInvalid('Type the loss to close at: a market cap floor (500K), a PnL % (20%) or a PnL in dollars ($10).'), html);
+      return true;
+    }
+    if (sl.metric === 'mcap') {
+      if (now !== null && sl.value >= now) {
+        await ctx.reply(msg.msgLimitInvalid(`Market cap is already ${explore.usdShort(now)}. A stop loss needs a floor below it.`), html);
+        return true;
+      }
+      const o = limits.add({ ...d.order, targetMcap: sl.value });
+      limitDrafts.delete(ctx.from.id);
+      await ctx.reply(msg.msgLimitSaved(o, now), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) });
+      return true;
+    }
+    const pnl = await posPnl(d.order.posRef);
+    const cur = pnl?.[sl.metric] ?? null;
+    if (cur !== null && sl.value >= cur) {
+      await ctx.reply(msg.msgLimitInvalid(`PnL is already ${sl.metric === 'pct' ? msg.fmtPct(cur) : msg.usdPlain(cur)}. A stop loss needs a target below it.`), html);
+      return true;
+    }
+    const o = limits.add({ ...d.order, targetMcap: 0, metric: sl.metric, target: sl.value });
+    limitDrafts.delete(ctx.from.id);
+    await ctx.reply(msg.msgLimitSaved(o, cur), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) });
+    return true;
+  }
   const tp = parts.length === 1 ? limits.parseTp(parts[0]) : null;
   if (!tp) {
     await ctx.reply(msg.msgLimitInvalid('Type a market cap (2M), a PnL % (5%) or a PnL in dollars ($10).'), html);
@@ -7788,12 +7849,12 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   limitSeen = [];
   let why: string | null = null;
   try {
-    if (l.kind === 'tp') {
+    if (l.kind !== 'entry') {
       // A market-cap target closes EVERY open position of the token in this wallet, whenever
       // and wherever it was opened: bound to one id, HUNG's TP fired on 12 Nov 2026 at $842K
       // against a position closed hours earlier and left its replacement open. A PnL target
       // belongs to its own position's cost basis, so it closes that one only.
-      const refs = l.metric ? [l.posRef] : await tokenPosRefs(l);
+      const refs = l.kind === 'sl' || l.metric ? [l.posRef] : await tokenPosRefs(l);
       const fails: string[] = [];
       let closed = 0;
       for (const ref of refs) {
@@ -7867,7 +7928,7 @@ const lastLine = (texts: string[]): string => {
 async function livePx(l: limits.Limit): Promise<{ px: number; pool: string | null } | null> {
   try {
     if (l.chain === 'solana') {
-      const pos = l.kind === 'tp' ? l.posRef.replace(/^sol:/, '') : '';
+      const pos = l.kind !== 'entry' ? l.posRef.replace(/^sol:/, '') : '';
       const pool = l.kind === 'entry' ? l.poolRef : solStore.getEntry(pos)?.pool ?? solRowRef.get(pos.slice(0, 8))?.pool;
       if (!pool) return null;
       const lp = await lbPair(pool);
@@ -7985,7 +8046,7 @@ async function posPnl(posRef: string): Promise<{ pct: number; usd: number } | nu
  *  position's PnL for a % / $ one, market cap otherwise. */
 async function limitNow(l: limits.Limit): Promise<number | null> {
   if (l.kind === 'tp' && l.metric === 'range') return rangeProgress(l.posRef);
-  if (l.kind === 'tp' && (l.metric === 'pct' || l.metric === 'usd')) return (await posPnl(l.posRef))?.[l.metric] ?? null;
+  if ((l.kind === 'tp' || l.kind === 'sl') && (l.metric === 'pct' || l.metric === 'usd')) return (await posPnl(l.posRef))?.[l.metric] ?? null;
   return limitMcap(l);
 }
 
@@ -8004,7 +8065,10 @@ async function checkLimits(): Promise<void> {
     for (const l of limits.all()) {
       const now = await limitNow(l);
       if (now === null) continue;
-      const hit = l.kind === 'tp' ? now >= (l.metric ? l.target ?? Infinity : l.targetMcap) : l.dir === 'below' ? now <= l.targetMcap : now >= l.targetMcap;
+      const hit =
+        l.kind === 'entry' ? (l.dir === 'below' ? now <= l.targetMcap : now >= l.targetMcap)
+        : l.kind === 'sl' ? now <= (l.metric ? l.target ?? -Infinity : l.targetMcap)
+        : now >= (l.metric ? l.target ?? Infinity : l.targetMcap);
       if (hit) await fireLimit(l, now).catch((e) => console.error('[limits] fire failed:', (e as Error).message));
     }
   } finally {

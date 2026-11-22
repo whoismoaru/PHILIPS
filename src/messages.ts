@@ -2874,7 +2874,7 @@ export function msgCloseAllDone(done: number, total: number, failed: string[]): 
 
 type LimitView =
   | { kind: 'entry'; symbol: string; chain: string; poolLabel: string; rangePct: number; legs?: number; amount: string; unit: string; targetMcap: number; dir: 'below' | 'above' }
-  | { kind: 'tp'; symbol: string; chain: string; posRef: string; targetMcap: number; metric?: 'pct' | 'usd' | 'range'; target?: number };
+  | { kind: 'tp' | 'sl'; symbol: string; chain: string; posRef: string; targetMcap: number; metric?: 'pct' | 'usd' | 'range'; target?: number };
 
 const chainName = (k: string) => (k === 'solana' ? 'Solana' : k === 'bsc' ? 'BSC' : k.charAt(0).toUpperCase() + k.slice(1));
 const mc = (n: number | null | undefined) => (n == null ? '—' : usdCompact(n));
@@ -2885,35 +2885,41 @@ const limitNow = (l: LimitView, n: number | null | undefined): string =>
     ? '—'
     : l.kind === 'tp' && l.metric === 'range'
       ? `${Math.round(n)}%`
-      : l.kind === 'tp' && l.metric === 'pct'
+      : (l.kind === 'tp' || l.kind === 'sl') && l.metric === 'pct'
         ? fmtPct(n)
-        : l.kind === 'tp' && l.metric === 'usd'
+        : (l.kind === 'tp' || l.kind === 'sl') && l.metric === 'usd'
           ? signedUsd(n)
           : mc(n);
 const limitNowLine = (l: LimitView, n: number | null | undefined): string =>
-  `» ${l.kind === 'tp' && l.metric ? (l.metric === 'range' ? 'Price in range' : 'PnL') : 'Market cap'} now ${bold(limitNow(l, n))}`;
+  `» ${(l.kind === 'tp' || l.kind === 'sl') && l.metric ? (l.metric === 'range' ? 'Price in range' : 'PnL') : 'Market cap'} now ${bold(limitNow(l, n))}`;
 const limitLine = (l: LimitView): string =>
   l.kind === 'entry'
     ? `${bold('ENTRY')} ${esc(l.poolLabel)} · ${esc(chainName(l.chain))}\n   └ ${esc(`${l.amount} ${l.unit}`)}, range -${l.rangePct}%${l.legs && l.legs > 1 ? `, ${l.legs} legs` : ''}, when mcap ${l.dir === 'below' ? '≤' : '≥'} ${bold(mc(l.targetMcap))}`
-    : l.metric
-      ? `${bold('TAKE PROFIT')} $${esc(l.symbol)} #${esc(l.posRef.split(':')[1].slice(0, 8))} · ${esc(chainName(l.chain))}\n   └ ${l.metric === 'range' ? `close at ${bold(limitNow(l, l.target))} of the range (Min → Max price)` : `close when PnL ≥ ${bold(limitNow(l, l.target))}`}`
-      : `${bold('TAKE PROFIT')} $${esc(l.symbol)} · all positions · ${esc(chainName(l.chain))}\n   └ close every $${esc(l.symbol)} position when mcap ≥ ${bold(mc(l.targetMcap))}`;
+    : l.kind === 'sl'
+      ? `${bold('STOP LOSS')} $${esc(l.symbol)} #${esc(l.posRef.split(':')[1].slice(0, 8))} · ${esc(chainName(l.chain))}\n   └ ${l.metric ? `close when PnL ≤ ${bold(limitNow(l, l.target))}` : `close when mcap ≤ ${bold(mc(l.targetMcap))}`}`
+      : l.metric
+        ? `${bold('TAKE PROFIT')} $${esc(l.symbol)} #${esc(l.posRef.split(':')[1].slice(0, 8))} · ${esc(chainName(l.chain))}\n   └ ${l.metric === 'range' ? `close at ${bold(limitNow(l, l.target))} of the range (Min → Max price)` : `close when PnL ≥ ${bold(limitNow(l, l.target))}`}`
+        : `${bold('TAKE PROFIT')} $${esc(l.symbol)} · all positions · ${esc(chainName(l.chain))}\n   └ close every $${esc(l.symbol)} position when mcap ≥ ${bold(mc(l.targetMcap))}`;
 
-export function msgLimitAsk(o: { kind: 'entry' | 'tp'; label: string; range?: number; legs?: number; unit?: string; nowMcap: number | null; pnl?: { pct: number; usd: number } | null }): string {
+export function msgLimitAsk(o: { kind: 'entry' | 'tp' | 'sl'; label: string; range?: number; legs?: number; unit?: string; nowMcap: number | null; pnl?: { pct: number; usd: number } | null }): string {
   return [
-    `⏰ ${bold(o.kind === 'entry' ? 'LIMIT ENTRY' : 'TAKE PROFIT')} | ${esc(o.label)}`,
+    `⏰ ${bold(o.kind === 'entry' ? 'LIMIT ENTRY' : o.kind === 'sl' ? 'STOP LOSS' : 'TAKE PROFIT')} | ${esc(o.label)}`,
     '',
     `» Market cap now ${bold(mc(o.nowMcap))}`,
-    ...(o.kind === 'tp' ? [`» PnL now ${bold(o.pnl ? `${fmtPct(o.pnl.pct)} (${signedUsd(o.pnl.usd)})` : '—')}`] : []),
+    ...(o.kind !== 'entry' ? [`» PnL now ${bold(o.pnl ? `${fmtPct(o.pnl.pct)} (${signedUsd(o.pnl.usd)})` : '—')}`] : []),
     ...(o.kind === 'entry' ? [`» Range -${o.range}%${o.legs && o.legs > 1 ? `, ${o.legs} legs` : ''}`] : []),
     '',
     o.kind === 'entry'
       ? `Type the target market cap, then the amount in ${esc(o.unit ?? '')}. For example: ${code('500K 100')}`
-      : `Type the target to close at:\n• market cap ${code('2M')}\n• PnL % ${code('5%')}\n• PnL $ ${code('$10')}`,
+      : o.kind === 'sl'
+        ? `Type the loss to close at:\n• market cap floor ${code('500K')}\n• PnL % ${code('20%')}\n• PnL $ ${code('$10')}`
+        : `Type the target to close at:\n• market cap ${code('2M')}\n• PnL % ${code('5%')}\n• PnL $ ${code('$10')}`,
     '',
-    note(o.kind === 'tp'
-      ? "a market cap target closes EVERY position of this token in the wallet, including ones opened later or outside the bot; a PnL target closes this position only. Both are checked every 5s. On Solana, PnL is Meteora's own figure, in USD; the swap back can shave 1-3% on a thin pool."
-      : 'the target must be below the current mcap. The position goes on-chain now with its range starting at the target, so it only buys from the target down. It shows in /positions and earns fees once the price reaches it.'),
+    note(o.kind === 'entry'
+      ? 'the target must be below the current mcap. The position goes on-chain now with its range starting at the target, so it only buys from the target down. It shows in /positions and earns fees once the price reaches it.'
+      : o.kind === 'sl'
+        ? "it closes THIS position when the market-cap floor or the loss is reached, checked every 5s. On Solana, PnL is Meteora's own figure, in USD; the swap back can shave 1-3% on a thin pool."
+        : "a market cap target closes EVERY position of this token in the wallet, including ones opened later or outside the bot; a PnL target closes this position only. Both are checked every 5s. On Solana, PnL is Meteora's own figure, in USD; the swap back can shave 1-3% on a thin pool."),
   ].join('\n');
 }
 
