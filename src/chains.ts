@@ -456,6 +456,24 @@ function build(key: string, d: Def): ChainCtx {
     };
   }
 
+  // A send whose reply is lost may still land. Its hash is known before it goes out, so look for
+  // it before calling it failed: the caller would swap, burn or mint the same thing again.
+  {
+    const send = provider.broadcastTransaction.bind(provider);
+    provider.broadcastTransaction = async (signedTx: string) => {
+      try {
+        return await send(signedTx);
+      } catch (e) {
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, 500));
+          const tx = await provider.getTransaction(ethers.keccak256(signedTx)).catch(() => null);
+          if (tx) return tx;
+        }
+        throw e;
+      }
+    };
+  }
+
   // GAS PRICE: the chain's official "high" rate on every transaction (feeOracle.ts), with
   // the provider's own figures only when the official endpoint does not answer.
   {

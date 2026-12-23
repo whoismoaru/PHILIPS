@@ -6,7 +6,6 @@ import {
   maxEth,
   maxStable,
   sleep,
-  tokenGain,
   isGoneErr,
   isStaleFlow,
   parseAmt,
@@ -46,7 +45,7 @@ import * as solWallet from './solana/walletStore.js';
 import { message } from 'telegraf/filters';
 import { ethers } from 'ethers';
 import { config, EXIT_CONFIG } from './config.js';
-import { ERC20_ABI, EXPLORER_HEADERS } from './chain.js';
+import { ERC20_ABI, EXPLORER_HEADERS, tokenMoved, type Receipts } from './chain.js';
 import { retryOnce } from './retry.js';
 import * as walletStore from './walletStore.js';
 import {
@@ -179,9 +178,9 @@ async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
 const lastTx = (notes: string[]): string | undefined => notes.join(' ').match(/0x[0-9a-fA-F]{64}/g)?.pop();
 
 /**
- * Sell the tokens a close returned, repeating until none are left: a Relay no-op, a partial
- * swap or an RPC that has not caught up each leave some for the next pass. The owner's own
- * tokens of the same coin are never sold (`keepFloor`).
+ * Sell the tokens a close returned, trying again while a swap fails and some are left. Never the
+ * owner's own tokens of the same coin: neither those held before (`keepFloor`) nor any that
+ * arrive while this runs (`returned` is all it may sell).
  */
 async function sweepTokenToBase(
   otherAddr: string,
@@ -189,16 +188,21 @@ async function sweepTokenToBase(
   base: BaseAsset,
   cc: ChainCtx,
   notes: string[],
-  keepFloor: bigint, // the token balance ALREADY held before the close, a spot bag, which must never be sold
+  keepFloor: bigint | null, // the token balance ALREADY held before the close, a spot bag, which must never be sold; null when unreadable
   returned: bigint, // what the withdrawal paid out, read from its own receipt
 ): Promise<{ baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint }> {
+  const floor = keepFloor ?? 0n;
   let baseOut = 0n;
   const txHashes: string[] = [];
   let prev = -1n;
-  for (let attempt = 1; attempt <= MAX_CLOSE_SWEEP; attempt++) {
+  // Counted down as swaps succeed, not re-read: right after one, a node a block behind still
+  // shows the tokens it sold.
+  let left = returned;
+  for (let attempt = 1; left > 0n && attempt <= MAX_CLOSE_SWEEP; attempt++) {
     const total: bigint = await otherC.balanceOf(cc.wallet.address);
     // Sell ONLY what this position produced, on top of any bag already held.
-    const bal = total > keepFloor ? total - keepFloor : 0n;
+    const above = total > floor ? total - floor : 0n;
+    const bal = above < left ? above : left;
     if (bal === 0n) break;
     if (bal === prev) {
       notes.push(`${bal} token units left and not decreasing. Swap stopped (needs a manual sweep).`);
@@ -218,6 +222,7 @@ async function sweepTokenToBase(
         txHashes.push(...r.txHashes);
         notes.push(`Swap ${attempt}: token → ETH via ${r.route}`);
       }
+      left -= bal;
     } catch (e) {
       notes.push(`Swap attempt ${attempt} failed: ${(e as Error).message.slice(0, 140)}`);
       // ORPHAN GUARD: a swap error is sometimes FALSE — the tx (on a nonce clash, say)
@@ -230,9 +235,9 @@ async function sweepTokenToBase(
       for (let probe = 0; probe < 4; probe++) {
         await sleep(4000);
         const nowBal: bigint = await otherC.balanceOf(cc.wallet.address);
-        const nowSell = nowBal > keepFloor ? nowBal - keepFloor : 0n;
-        if (nowSell < bal) {
+        if (nowBal < total) {
           landed = true;
+          left -= bal;
           notes.push(`↳ but the token left the wallet: the swap actually landed (orphaned tx). Recounting.`);
           break;
         }
@@ -242,10 +247,11 @@ async function sweepTokenToBase(
     }
     await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check
   }
-  const finalTotal: bigint = await otherC.balanceOf(cc.wallet.address);
-  // No pass ever saw a token (`prev` untouched) although the withdrawal paid some out: every
-  // read came from an older block. They are left over, not sold.
-  const leftoverWei = finalTotal > keepFloor ? finalTotal - keepFloor : prev < 0n ? returned : 0n;
+  // The balance has the last word only on tokens a pass has seen: with every read from before the
+  // withdrawal (`prev` untouched), or none at all, what is left stays left.
+  const end: bigint | null = left > 0n && prev >= 0n ? await otherC.balanceOf(cc.wallet.address).catch(() => null) : null;
+  const shown = end === null ? left : end > floor ? end - floor : 0n;
+  const leftoverWei = shown < left ? shown : left;
   return { baseOut, txHashes, leftover: leftoverWei > 0n, leftoverWei };
 }
 
@@ -6679,6 +6685,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
   const tokenIds = legs.map((l) => l.tokenId);
   for (const l of legs) closingInFlight.set(l.tokenId, Date.now());
   store.beginMoneyOp();
+  const endTurn = await store.takeTurn();
   try {
     // Every leg shares a pool, so base and token are the same. Read from the first leg that
     // STILL exists (leg 0 may already be burned, making positions() throw; do not fail the close).
@@ -6708,8 +6715,17 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     ]);
     const notes: string[] = [];
     const feesWei = feeList.reduce((a, b) => a + b, 0n);
-    store.update(tokenIds[0], { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) }); // one leg answers for the ladder
-    const removed = await executeRemoveBatch(tokenIds, cc);
+    // An earlier try can have withdrawn the first batch and failed on the next. Those tokens are
+    // still unsold and part of this close, and the mark from before them stays the right one.
+    const earlier = BigInt(legs[0].leftoverWei ?? 0);
+    const heldWei = earlier > 0n ? legs[0].heldWei : store.ownTokens(cc.key, otherAddr, otherBefore);
+    store.note(() => store.update(tokenIds[0], { heldWei })); // one leg answers for the ladder
+    const receipts: Receipts = [];
+    const unsoldNow = () => earlier + tokenMoved(receipts, otherAddr, cc.wallet.address);
+    const removed = await executeRemoveBatch(tokenIds, cc, receipts).catch((e) => {
+      if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
+      throw e;
+    });
     notes.push(...removed.notes);
     // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
     // mark LIVE positions as closed and then delete their records — exactly what happened
@@ -6720,11 +6736,14 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
       );
     }
     await settled(cc, lastTx(notes));
-    const returned = tokenGain(removed.receipts, otherAddr, cc.wallet.address);
-    const unsold = { baseOut: 0n, txHashes: [] as string[], leftover: returned > 0n, leftoverWei: returned }; // the monitor retries
-    const sw = otherBefore === null
-      ? unsold
-      : await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned).catch(() => unsold);
+    const returned = unsoldNow();
+    const keepFloor = earlier > 0n ? (heldWei === undefined ? null : BigInt(heldWei)) : otherBefore;
+    const sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, keepFloor, returned).catch(() => ({
+      baseOut: 0n,
+      txHashes: [] as string[],
+      leftover: returned > 0n,
+      leftoverWei: returned,
+    }));
 
     let totalOut: bigint;
     if (base.wrappable) {
@@ -6739,7 +6758,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
         }
       }
     } else {
-      const baseAfter: bigint = await baseC.balanceOf(cc.wallet.address);
+      const baseAfter: bigint = await baseC.balanceOf(cc.wallet.address).catch(() => baseBefore);
       totalOut = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
     }
 
@@ -6770,6 +6789,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
         leftoverWei: i === 0 ? sw.leftoverWei : 0n,
       });
     });
+    endTurn(); // the money part is done, the next close need not wait for the cards
 
     const baseSym = base.wrappable ? cc.nativeSymbol : base.symbol;
     const outLabel = base.wrappable ? `${msg.fmtEth(totalOut)} ${baseSym}` : `${msg.cleanUnits(totalOut, base.decimals)} ${baseSym}`;
@@ -6810,18 +6830,10 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     await recoverStrayWeth(cc, 'close ladder').catch(() => {});
     await ctx.reply(msg.msgError('close ladder', (err as Error).message), html);
   } finally {
+    endTurn();
     for (const l of legs) closingInFlight.delete(l.tokenId);
     store.endMoneyOp();
   }
-}
-
-/**
- * Park what a v4 close could not sell as the same STOPPED record a v3 close leaves, so the
- * monitor sweeps that amount and no more. The id is prefixed because a v4 number can equal a
- * live v3 position's.
- */
-function parkV4Leftover(rec: Omit<store.PosRecord, 'fee' | 'status' | 'ca'> & { ca?: string }, leftover?: Partial<store.PosRecord>): void {
-  if (rec.ca && leftover) store.add({ ...rec, ...leftover, ca: rec.ca, tokenId: `v4:${rec.tokenId}`, fee: 0, status: 'STOPPED', stoppedAt: Date.now() });
 }
 
 /** Close a v4 ladder group in one batch (BURN x N + TAKE_PAIR in a single tx) plus an aggregate swap, journalled per leg. */
@@ -6832,6 +6844,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
   const tokenIds = legs.map((l) => l.tokenId);
   for (const l of legs) closingInFlight.set(`v4:${l.tokenId}`, Date.now());
   store.beginMoneyOp();
+  const endTurn = await store.takeTurn();
   try {
     await ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg v4 ladder (batched)…`), html);
     // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds
@@ -6860,19 +6873,21 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
     legs.forEach((l, i) => {
       const share = i === legs.length - 1 ? r.baseOutWei - attributed : totalInit > 0n ? (r.baseOutWei * BigInt(l.entryBaseWei || '0')) / totalInit : 0n;
       attributed += share;
-      const rec = {
-        tokenId: l.tokenId,
-        symbol: `${r.sym0}/${r.sym1}`,
-        ca: r.other,
-        chain: cc.key,
-        baseKind: v4Kind(cc, r.base),
-        openedAt: l.openedAt,
-        initialWethWei: l.entryBaseWei || '0',
-      };
-      journal.recordClose(rec, { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId });
-      if (i === 0) parkV4Leftover(rec, r.leftover);
+      journal.recordClose(
+        {
+          tokenId: l.tokenId,
+          symbol: `${r.sym0}/${r.sym1}`,
+          ca: r.other,
+          chain: cc.key,
+          baseKind: v4Kind(cc, r.base),
+          openedAt: l.openedAt,
+          initialWethWei: l.entryBaseWei || '0',
+        },
+        { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId },
+      );
       v4store.removeV4(l.tokenId);
     });
+    endTurn(); // the money part is done, the next close need not wait for the cards
     invalidateV4ListCache();
     const dec = v4BaseDecimals(cc, r.base);
     const sym = v4BaseSymbol(cc, r.base);
@@ -6896,7 +6911,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
         txHashes: [...(r.txHash ? [r.txHash] : []), ...(r.cashTxHashes ?? [])],
         baseSymbol: sym,
         native: r.base === 'ETH',
-        leftover: !!r.leftover,
+        leftover: r.leftover,
       }),
       { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
     );
@@ -6943,6 +6958,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
     }
     await ctx.reply(msg.msgError('close v4 ladder', (err as Error).message), html);
   } finally {
+    endTurn();
     for (const l of legs) closingInFlight.delete(`v4:${l.tokenId}`);
     store.endMoneyOp();
   }
@@ -6965,8 +6981,9 @@ async function execCloseV3(ctx: any) {
   // marker the monitor's sweep (every minute) could run in the middle of it from the same
   // wallet: a nonce clash, or this close's WETH being swept along with it.
   store.beginMoneyOp();
+  await ctx.answerCbQuery('Processing…'); // before waiting for the turn: the button spins until then
+  const endTurn = await store.takeTurn();
   try {
-    await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) {
       await ctx.editMessageText(msg.msgDryRunClose(tokenId), html);
       return;
@@ -7006,6 +7023,7 @@ async function execCloseV3(ctx: any) {
       keep: summary.leftover,
       leftoverWei: summary.leftoverWei,
     });
+    endTurn(); // the money part is done, the next close need not wait for the cards
     await ctx.reply(summary.text, {
       ...html,
       ...Markup.inlineKeyboard([
@@ -7028,6 +7046,7 @@ async function execCloseV3(ctx: any) {
       await ctx.reply(msg.msgError('close', err), html);
     }
   } finally {
+    endTurn();
     closingInFlight.delete(tokenId);
     store.endMoneyOp();
   }
@@ -7069,7 +7088,9 @@ async function stopAndCashOut(
     (otherC.balanceOf(w.address) as Promise<bigint>).catch(() => null), // null, never 0: that would sell your bag
     feesP,
   ]);
-  store.update(tokenId, { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) });
+  // On record before the withdrawal goes out: if the bot dies or loses track after it, the
+  // monitor sells what came in above this.
+  store.note(() => store.update(tokenId, { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) }));
 
   const notes: string[] = [];
   const removed = await executeRemove(tokenId, cc);
@@ -7082,7 +7103,7 @@ async function stopAndCashOut(
   //     a lagging RPC, and no-ops.
   // The NFT is already burned above: from here on NOTHING may throw, or the user sees only
   // a raw ERROR and never learns the position was withdrawn (losing the PnL with it).
-  const returned = tokenGain(removed.receipts, otherAddr, w.address);
+  const returned = tokenMoved(removed.receipts, otherAddr, w.address);
   let sw: { baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint } = {
     baseOut: 0n,
     txHashes: [],
@@ -7090,7 +7111,7 @@ async function stopAndCashOut(
     leftoverWei: returned,
   };
   try {
-    if (otherBefore !== null) sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned);
+    sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned);
   } catch (e) {
     notes.push(`Cash-out failed: ${(e as Error).message.slice(0, 120)} — token held, the monitor will retry.`);
   }
@@ -7277,6 +7298,8 @@ async function execCloseV4(ctx: any) {
     }
     return cc.provider.getBalance(cc.wallet.address).catch(() => null);
   };
+  await ctx.answerCbQuery('Processing…');
+  const endTurn = await store.takeTurn();
   const beforeWei = await readBase();
   // Same reason as the v3 path: v4 fees only exist while the position is alive.
   const feesBaseWei = await checkV4Status(cc, tokenId)
@@ -7291,7 +7314,6 @@ async function execCloseV4(ctx: any) {
   let measuredOut: bigint | undefined;
   store.beginMoneyOp();
   try {
-    await ctx.answerCbQuery('Processing…');
     await ctx.editMessageText(msg.msgProgress('closing v4 position…'), html).catch(() => {});
     // The probe is the v4 position's liquidity: a drop means part of the close landed, so do not retry.
     const r = await retryOnce(
@@ -7336,7 +7358,6 @@ async function execCloseV4(ctx: any) {
         };
         measuredOut = measured;
         journal.recordClose(rec, { resultEthWei: measured, reason: 'cashed' });
-        parkV4Leftover(rec, r.leftover);
         // The card only means anything when both cost and result are measured; an untracked
         // v4 position (entry 0) would give a misleading PnL of +infinity.
         if (measured !== undefined && tracked?.entryBaseWei) {
@@ -7362,6 +7383,7 @@ async function execCloseV4(ctx: any) {
         );
       }
       v4store.removeV4(tokenId); // stop tracking it once closed
+      endTurn(); // the money part is done, the next close need not wait for the cards
       invalidateV4ListCache();
     }
     if (r.dryRun) {
@@ -7389,7 +7411,7 @@ async function execCloseV4(ctx: any) {
         txHashes: [...(r.txHash ? [r.txHash] : []), ...(r.cashTxHashes ?? [])],
           baseSymbol: sym4,
           native: r.base === 'ETH',
-          leftover: !!r.leftover,
+          leftover: r.leftover,
         }),
         html,
       );
@@ -7417,6 +7439,7 @@ async function execCloseV4(ctx: any) {
       await ctx.reply(msg.msgError('close v4', e), html);
     }
   } finally {
+    endTurn();
     closingInFlight.delete(key);
     store.endMoneyOp();
   }

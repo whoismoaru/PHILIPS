@@ -1,7 +1,7 @@
 import { ethers } from 'ethers';
 import { getChain, type ChainCtx } from './chains.js';
-import { approveExact } from './chain.js';
-import { NATIVE, SLIP_MAX_PCT, lifiPreferred, relayQuoteOut, slipLadder, swapTokenViaRelay } from './relay.js';
+import { approveExact, mined } from './chain.js';
+import { NATIVE, SLIP_MAX_PCT, lifiPreferred, relayQuoteOut, slipLadder, swapTokenViaRelay, unsoldGuard } from './relay.js';
 import { lifiQuoteOut, swapViaLifi } from './lifi.js';
 
 /**
@@ -87,7 +87,7 @@ export async function v2Exec(fromAddr: string, toAddr: string, amountInWei: bigi
   const tx = await new ethers.Contract(addr, V2_ABI, ctx.wallet).swapExactTokensForTokensSupportingFeeOnTransferTokens(
     amountInWei, minOut, path, ctx.wallet.address, BigInt(Math.floor(Date.now() / 1000) + 600),
   );
-  await tx.wait();
+  await mined(tx);
   txHashes.push(tx.hash);
   return { outWei: (await bal(toAddr, ctx)) - before, txHashes };
 }
@@ -193,7 +193,7 @@ async function uniExec(
     amountOutMinimum: minOut,
     sqrtPriceLimitX96: 0n,
   });
-  await tx.wait();
+  await mined(tx);
   txHashes.push(tx.hash);
   const outWei = (await balAfter(toAddr, ctx, txHashes)) - before;
   return { outWei, txHashes };
@@ -246,11 +246,12 @@ export async function swapExactInBest(
   slipPct = SLIP_MAX_PCT,
   maxSlipPct?: number,
 ): Promise<{ outWei: bigint; route: string; txHashes: string[] }> {
-  const [uni, relayOut, lifiOut, v2] = await Promise.all([
+  const [uni, relayOut, lifiOut, v2, unsold] = await Promise.all([
     quoteUniswap(fromAddr, toAddr, amountInWei, ctx),
     relayQuoteOut(fromAddr, toAddr, amountInWei, ctx),
     withTimeout(lifiQuoteOut(fromAddr, toAddr, amountInWei, ctx), LIFI_TIMEOUT_MS),
     quoteV2(fromAddr, toAddr, amountInWei, ctx).catch(() => null),
+    unsoldGuard(fromAddr, amountInWei, ctx),
   ]);
   const v2Out = v2?.out ?? 0n;
   const uniOut = uni?.out ?? 0n;
@@ -301,6 +302,7 @@ export async function swapExactInBest(
 
   for (const step of order) {
     try {
+      await unsold();
       return await step();
     } catch (e) {
       const why = (e as Error).message.slice(0, 70);

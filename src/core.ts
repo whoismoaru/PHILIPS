@@ -184,24 +184,6 @@ export async function sendTxNonceSafe(
   throw new Error('unreachable');
 }
 
-const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');
-/**
- * How much of `token` these mined transactions moved into `owner`, from their own Transfer
- * logs. It never counts tokens the owner already held, and it stays right while the RPC
- * still answers balance reads from an older block.
- */
-export function tokenGain(receipts: Array<ethers.TransactionReceipt | null>, token: string, owner: string): bigint {
-  const me = ethers.zeroPadValue(owner, 32).toLowerCase();
-  let net = 0n;
-  for (const l of receipts.flatMap((r) => r?.logs ?? [])) {
-    // One word of data is an ERC20 amount; an NFT's transfer carries none.
-    if (l.address.toLowerCase() !== token.toLowerCase() || l.topics[0] !== TRANSFER_TOPIC || l.data.length !== 66) continue;
-    if (l.topics[2]?.toLowerCase() === me) net += BigInt(l.data);
-    if (l.topics[1]?.toLowerCase() === me) net -= BigInt(l.data);
-  }
-  return net > 0n ? net : 0n;
-}
-
 /** How long a wizard flow may live before old input counts as expired. */
 export const FLOW_TTL_MS = 15 * 60_000;
 export const isStaleFlow = (startedAt: number): boolean => Date.now() - startedAt > FLOW_TTL_MS;

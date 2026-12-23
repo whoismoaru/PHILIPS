@@ -14,15 +14,17 @@ import { ethers } from 'ethers';
 const src = (f: string) => readFileSync(join(process.cwd(), 'src', f), 'utf8');
 const monitorSrc = src('monitor.ts');
 const v4Src = src('uniswapV4.ts');
+const relaySrc = src('relay.ts');
 
 // The store writes to data/ under the working directory, so this test works in its own: no
 // real .env, wallet or position is read, and nothing goes out to the network.
 process.chdir(mkdtempSync(join(tmpdir(), 'owntokens-')));
 Object.assign(process.env, { TELEGRAM_BOT_TOKEN: '1:dummy', TELEGRAM_ALLOWED_USER_ID: '1', RPC_URL: 'http://127.0.0.1:1', CHAIN_ID: '4663', WALLET_SECRET: 'smoke-owntokens' });
-const { tokenGain } = await import('../src/core.js');
-const { sweepable } = await import('../src/monitor.js');
+const { tokenMoved, mined } = await import('../src/chain.js');
+const { unsoldGuard } = await import('../src/relay.js');
 const walletStore = await import('../src/walletStore.js');
 const store = await import('../src/store.js');
+const { sweepable } = store;
 
 // 1. What a withdrawal returned is read from its own receipt.
 const [ME, POOL, TOKEN, OTHER] = [1, 2, 3, 4].map((n) => ethers.zeroPadValue(ethers.toBeHex(n), 20));
@@ -30,11 +32,11 @@ const T = ethers.id('Transfer(address,address,uint256)');
 const word = (v: ethers.BigNumberish) => ethers.zeroPadValue(ethers.toBeHex(v), 32);
 const move = (token: string, from: string, to: string, v: number) => ({ address: token, topics: [T, word(from), word(to)], data: word(v) });
 const rc = (...logs: unknown[]) => ({ logs }) as unknown as ethers.TransactionReceipt;
-assert.equal(tokenGain([rc(move(TOKEN, POOL, ME, 100), move(OTHER, POOL, ME, 7))], TOKEN, ME), 100n, 'only this token counts');
-assert.equal(tokenGain([rc(move(TOKEN, POOL, ME, 60)), null, rc(move(TOKEN, POOL, ME, 40), move(TOKEN, ME, POOL, 30))], TOKEN, ME), 70n, 'several receipts add up, net of what left');
-assert.equal(tokenGain([rc(move(TOKEN, ME, POOL, 5))], TOKEN, ME), 0n, 'never negative');
-assert.equal(tokenGain([rc({ address: TOKEN, topics: [T, word(POOL), word(ME), word(9)], data: '0x' })], TOKEN, ME), 0n, 'an NFT transfer is not an amount');
-assert.equal(tokenGain([rc({ address: TOKEN, topics: [T], data: word(9) })], TOKEN, ME), 0n, 'a malformed log must not throw: the position is already burned by then');
+assert.equal(tokenMoved([rc(move(TOKEN, POOL, ME, 100), move(OTHER, POOL, ME, 7))], TOKEN, ME), 100n, 'only this token counts');
+assert.equal(tokenMoved([rc(move(TOKEN, POOL, ME, 60)), null, rc(move(TOKEN, POOL, ME, 40), move(TOKEN, ME, POOL, 30))], TOKEN, ME), 70n, 'several receipts add up, net of what left');
+assert.equal(tokenMoved([rc(move(TOKEN, ME, POOL, 5))], TOKEN, ME), -5n, 'below zero is what left');
+assert.equal(tokenMoved([rc({ address: TOKEN, topics: [T, word(POOL), word(ME), word(9)], data: '0x' })], TOKEN, ME), 0n, 'an NFT transfer is not an amount');
+assert.equal(tokenMoved([rc({ address: TOKEN, topics: [T], data: word(9) })], TOKEN, ME), 0n, 'a malformed log must not throw: the position is already burned by then');
 
 // 2. The sweep sells what a close left behind, down to the owner's own balance (40 here).
 assert.equal(sweepable({ leftoverWei: '10', heldWei: '40' }, 50n), 10n);
@@ -54,8 +56,41 @@ assert.equal(store.ownTokens('base', TOKEN, 50n), '50', 'another chain has its o
 assert.equal(store.ownTokens('bsc', TOKEN, 5n), '0', 'never negative');
 assert.equal(store.ownTokens('bsc', TOKEN, null), undefined, 'unreadable stays unknown, never 0');
 
-// 4. No seller works from a whole balance again.
+// ...and one already sold by hand is not waiting any more.
+assert.equal(sweepable({ leftoverWei: '10', heldWei: '40' }, 40n), 0n);
+store.update('v4:1', { heldWei: '40' });
+assert.equal(store.ownTokens('bsc', TOKEN, 40n), '40', 'the leftover is gone, all 40 are the owner\'s');
+
+// 4. Two closes of one coin never overlap: each measures the wallet before and after.
+const order: string[] = [];
+const close = async (name: string, ms: number) => {
+  const end = await store.takeTurn();
+  order.push(`${name} starts`);
+  await new Promise((r) => setTimeout(r, ms));
+  order.push(`${name} ends`);
+  end();
+};
+await Promise.all([close('A', 30), close('B', 1)]);
+assert.deepEqual(order, ['A starts', 'A ends', 'B starts', 'B ends']);
+
+// 5. A sale is made once. A route that ended in an error can have sold, so the next one looks first...
+let bal = 100n;
+const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal) } } as unknown as Parameters<typeof unsoldGuard>[2];
+const unsold = await unsoldGuard(TOKEN, 50n, ctx);
+await unsold();
+bal = 50n;
+await assert.rejects(unsold(), /already sold/);
+// ...an RPC error while waiting is not a failed transaction, a revert is...
+let asked = 0;
+const tx = (e?: Error) => ({ wait: async () => { if (asked++ === 0) throw e ?? new Error('HTTP 429'); return { hash: '0x1' }; } }) as unknown as ethers.TransactionResponse;
+assert.equal((await mined(tx()))?.hash, '0x1');
+asked = 0;
+await assert.rejects(mined(tx(ethers.makeError('reverted', 'CALL_EXCEPTION', {} as never))), /reverted/);
+// ...and LI.FI's deadline calls the swap off instead of leaving it running behind the next route.
+assert.ok(!/withTimeout\(swapViaLifi/.test(relaySrc) && /if \(late\) throw/.test(relaySrc), 'a late LI.FI swap can still go out after another route sold');
+
+// 6. No seller works from a whole balance again.
 assert.ok(!/journal\s*\.\s*(readMine|recentTokens)/.test(monitorSrc), 'the sweep takes candidates from the journal again: it holds no amounts');
-assert.equal(v4Src.match(/await swapTokenTo(Eth|Usdg)Robust\(/g)?.length, 2, 'a v4 path sells outside cashOutV4');
+assert.equal(v4Src.match(/await swapTokenTo(Eth|Usdg)Robust\(/g)?.length, 2, 'a v4 path sells outside withdrawAndSell');
 
 console.log("ok: a close and its sweep never touch the owner's own tokens.");

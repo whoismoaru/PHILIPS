@@ -1,6 +1,6 @@
 import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
-import { getPositionDetail } from './uniswap.js';
+import { getPositionDetail, v3StillOpen } from './uniswap.js';
 import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf } from './chains.js';
 import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
 import { ethers } from 'ethers';
@@ -60,14 +60,17 @@ function dropLadder(base: number): number[] {
   return [...new Set([base, 30, 50, 75].filter((t) => t >= base))].sort((a, b) => a - b);
 }
 const SWEEP_EVERY_MS = 60_000; // sweep leftover tokens every minute, i.e. on every monitor tick
-const SWEEP_COOLDOWN_MS = 6 * 3_600_000; // per token max 1 percobaan / 6 jam
+const SWEEP_COOLDOWN_MS = 6 * 3_600_000; // per leftover max 1 percobaan / 6 jam
 const DUST_COOLDOWN_MS = 7 * 24 * 3_600_000; // a token that is "too small" backs off for 7 days
 const SWEEP_RETRY_BACKOFF_MS = 10 * 60_000; // a transient RPC failure backs off for 10 minutes
+const LEFTOVER_SETTLE_MS = 2 * 60_000; // how long an RPC may lag before "not in the wallet" is believed
+const LEFTOVER_MAX_AGE_MS = 30 * 24 * 3_600_000; // unsellable for a month: stop trying
 const SWEEP_FILE = join(process.cwd(), 'data', 'sweep.json');
 const html = { parse_mode: 'HTML' as const };
-// nextSweep[key] = the earliest epoch ms this token may be swept again. Persisted to
+// nextSweep[record id] = the earliest epoch ms this leftover may be swept again. Persisted to
 // disk so the cooldown survives a restart -- in memory, dust was retried on every boot.
 const nextSweep = loadSweep();
+const nextLook = new Map<string, number>(); // the same for a balance that could not be read
 let lastSweepRun = 0;
 
 function loadSweep(): Map<string, number> {
@@ -86,17 +89,6 @@ function saveSweep() {
   }
 }
 
-/**
- * How much of the wallet's `bal` the sweep may sell for one closed position: what that close
- * could not, and never the owner's own tokens of the same coin. `leftoverWei` is absent or 0
- * when the close lost track part-way; then it is whatever came in since the close began.
- */
-export function sweepable(r: Pick<store.PosRecord, 'leftoverWei' | 'heldWei'>, bal: bigint): bigint {
-  const left = BigInt(r.leftoverWei ?? 0);
-  const above = bal - BigInt(r.heldWei ?? (left > 0n ? 0 : bal));
-  return left > 0n && left < above ? left : above;
-}
-
 /** Sweep leftover tokens from a failed cash-out in the wallet into the position's base. Non-fatal. */
 async function sweepLeftovers(bot: Telegraf) {
   if (Date.now() - lastSweepRun < SWEEP_EVERY_MS) return;
@@ -105,29 +97,43 @@ async function sweepLeftovers(bot: Telegraf) {
   // Candidates are GENUINE leftovers only: STOPPED records, each with the amount its close
   // could not sell. Never the journal: it says which tokens were closed, not how much was
   // left, so for a day after every close the owner's own tokens were sold along with them.
-  for (const r of store.all().filter((x) => x.status === 'STOPPED' && x.ca)) {
-    const key = `${r.chain ?? 'robinhood'}:${r.ca.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    // A failed sale holds back the next one but the balance is still looked at, below. Only an
-    // unreadable balance (the short back-off) skips the round altogether.
-    const wait = (nextSweep.get(key) ?? 0) - Date.now();
-    if (wait > 0 && wait <= SWEEP_RETRY_BACKOFF_MS) continue;
+  for (const r of store.all().filter((x) => x.status === 'STOPPED' && x.ca && CHAINS[x.chain ?? 'robinhood'])) {
+    const coin = `${r.chain ?? 'robinhood'}:${r.ca.toLowerCase()}`;
+    if (seen.has(coin) || Date.now() < (nextLook.get(r.tokenId) ?? 0)) continue;
     const cc = ctxOf(r);
+    const forget = () => {
+      store.remove(r.tokenId);
+      nextSweep.delete(r.tokenId);
+      saveSweep();
+    };
+    const endTurn = await store.takeTurn();
     try {
       const t = new ethers.Contract(r.ca, ERC20_ABI, cc.wallet);
-      const amt = sweepable(r, await t.balanceOf(cc.wallet.address));
-      if (amt <= 0n) {
+      const bal: bigint | null = await t.balanceOf(cc.wallet.address).catch(() => null);
+      if (bal === null) {
+        // An RPC reset. With no pause the token is retried every minute for as long as the RPC
+        // misbehaves: on 28 Aug 2026 one token failed 8 times in 15 minutes, adding load exactly
+        // while the network was struggling.
+        nextLook.set(r.tokenId, Date.now() + SWEEP_RETRY_BACKOFF_MS);
+        console.log(`[sweep] ${r.symbol} failed: its balance could not be read`);
+        continue;
+      }
+      const amt = store.sweepable(r, bal);
+      const age = Date.now() - (r.stoppedAt ?? 0);
+      if (amt <= 0n || age > LEFTOVER_MAX_AGE_MS) {
         // Nothing left to recover: the balance was swept earlier or sold by hand. This
         // used to just `continue`, so a dead record stayed in the store for good and was
         // retried every round (币安城 sat there from 11 Aug with a zero on-chain balance).
-        // Reap it here instead, cooldown or not: once you have sold it yourself, the next ones
-        // you buy are yours.
-        store.remove(r.tokenId);
+        // Reap it here instead, and during a cooldown too: once you have sold it yourself, the
+        // next ones you buy are yours.
+        if (age > LEFTOVER_SETTLE_MS) forget();
         continue;
       }
-      if (wait > 0) continue;
-      nextSweep.set(key, Date.now() + SWEEP_COOLDOWN_MS);
+      if (Date.now() < (nextSweep.get(r.tokenId) ?? 0)) continue; // it waits, another of this coin may go
+      seen.add(coin);
+      // A close that lost track left no amount. What shows now is it: later purchases are yours.
+      if (!r.leftoverWei) store.update(r.tokenId, { leftoverWei: amt.toString() });
+      nextSweep.set(r.tokenId, Date.now() + SWEEP_COOLDOWN_MS);
       saveSweep();
       if (config.safety.dryRun) continue;
       // Sweep back to the position's OWN base. This always went to native once: closing a
@@ -149,12 +155,10 @@ async function sweepLeftovers(bot: Telegraf) {
             dec: 18,
           }));
       // The leftover is recovered, so the STOPPED record has no reason to stay -- kept,
-      // it would pile up for good and be a sweep candidate every round. The cooldown goes with
-      // it: another position's leftover of the same token gets its turn next round.
-      store.remove(r.tokenId);
-      nextSweep.delete(key);
-      saveSweep();
-      const tokenId = r.tokenId.replace('v4:', ''); // the prefix parkV4Leftover adds
+      // it would pile up for good and be a sweep candidate every round.
+      forget();
+      endTurn();
+      const tokenId = r.tokenId.replace('v4:', ''); // the prefix withdrawAndSell adds
       // The money only arrives NOW, long after the close entry was written. Without this
       // record the journal understates that position's PnL for good.
       journal.recordRecovery({
@@ -176,18 +180,12 @@ async function sweepLeftovers(bot: Telegraf) {
       const emsg = (e as Error).message ?? '';
       // Dust, worth too little to swap, backs off for a long time rather than retrying every 6h.
       if (/too small|below minimum|\bminimum\b|dust/i.test(emsg)) {
-        nextSweep.set(key, Date.now() + DUST_COOLDOWN_MS);
-        saveSweep();
-      } else if (Date.now() >= (nextSweep.get(key) ?? 0)) {
-        // Failed BEFORE the 6-hour cooldown was set, most often while reading the balance
-        // (an RPC reset). With no pause the token is retried every minute for as long as
-        // the RPC misbehaves: on 28 Aug 2026 one token failed 8 times in 15 minutes, adding
-        // load exactly while the network was struggling. Back off briefly, not for 6 hours:
-        // this is a transient failure, not a verdict that the token is not worth sweeping.
-        nextSweep.set(key, Date.now() + SWEEP_RETRY_BACKOFF_MS);
+        nextSweep.set(r.tokenId, Date.now() + DUST_COOLDOWN_MS);
         saveSweep();
       }
       console.log(`[sweep] ${r.symbol} failed: ${emsg.slice(0, 120)}`);
+    } finally {
+      endTurn();
     }
   }
   await sweepStuckWeth(bot);
@@ -215,6 +213,9 @@ async function reapDeadV4(): Promise<void> {
         const m = (e as Error).message ?? '';
         if (!/NOT_MINTED|invalid token id|nonexistent/i.test(m)) continue;
         v4store.removeV4(r.tokenId);
+        // The bot died while closing it (its unsold tokens are still on record): journal it like a v3 one.
+        const lost = store.get(`v4:${r.tokenId}`);
+        if (lost && !store.closing.has(lost.tokenId)) journal.recordClose({ ...lost, tokenId: r.tokenId, openedAt: r.openedAt, initialWethWei: r.entryBaseWei || '0' }, { reason: 'burned' });
         console.log(`[reap-v4] #${r.tokenId} does not exist on chain, dropping the record`);
       }
     }
@@ -294,6 +295,10 @@ async function tick(bot: Telegraf) {
     await sweepLeftovers(bot).catch((e) => console.log('[sweep] failed:', (e as Error).message.slice(0, 120)));
   for (const rec of store.active()) {
     try {
+      // Marked by a close, not being closed any more, and still there: that close failed. Its mark
+      // must not make the sweep sell what the owner later withdraws by hand.
+      if (rec.heldWei !== undefined && !store.closing.has(rec.tokenId) && (await v3StillOpen(ctxOf(rec), [rec.tokenId])).length > 0)
+        store.update(rec.tokenId, { heldWei: undefined });
       const d = await getPositionDetail(rec.tokenId, ctxOf(rec));
       const cfg = alerts.get();
       if (cfg.rangeNotify && rec.lastInRange !== undefined && rec.lastInRange !== d.inRange) {
@@ -406,9 +411,6 @@ async function tick(bot: Telegraf) {
       } else if (rec.ilAlerted) {
         store.update(rec.tokenId, { ilAlerted: false }); // alasan sama spt dropTier
       }
-      // Still alive with no close running: a close that failed is over. Its mark must not make
-      // the sweep sell what the owner later withdraws by hand.
-      if (rec.heldWei !== undefined && !store.closing.has(rec.tokenId)) store.update(rec.tokenId, { heldWei: undefined });
       store.update(rec.tokenId, { lastInRange: d.inRange });
     } catch (e) {
       // The position was burned (its NFT is gone): journal it and drop it from the store.

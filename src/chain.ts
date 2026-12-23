@@ -97,6 +97,40 @@ export async function approveExact(
 }
 
 /**
+ * tx.wait(), except that an RPC error is not an answer. Only the chain can say a sent
+ * transaction failed; taken for a failure, one that landed gets sent again.
+ */
+export async function mined(tx: ethers.TransactionResponse): Promise<ethers.TransactionReceipt | null> {
+  for (let i = 0; ; i++) {
+    try {
+      return await tx.wait();
+    } catch (e) {
+      if (i >= 300 || ethers.isError(e, 'CALL_EXCEPTION') || ethers.isError(e, 'TRANSACTION_REPLACED')) throw e;
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+  }
+}
+
+export type Receipts = Array<ethers.TransactionReceipt | null>;
+const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');
+/**
+ * What these mined transactions did to `owner`'s balance of `token`, from their own Transfer
+ * logs: above zero came in, below zero went out. It never counts tokens the owner already
+ * held, and it stays right while the RPC still answers balance reads from an older block.
+ */
+export function tokenMoved(receipts: Receipts, token: string, owner: string): bigint {
+  const me = ethers.zeroPadValue(owner, 32).toLowerCase();
+  let net = 0n;
+  for (const l of receipts.flatMap((r) => r?.logs ?? [])) {
+    // One word of data is an ERC20 amount; an NFT's transfer carries none.
+    if (l.address.toLowerCase() !== token.toLowerCase() || l.topics[0] !== TRANSFER_TOPIC || l.data.length !== 66) continue;
+    if (l.topics[2]?.toLowerCase() === me) net += BigInt(l.data);
+    if (l.topics[1]?.toLowerCase() === me) net -= BigInt(l.data);
+  }
+  return net;
+}
+
+/**
  * Headers for the explorer API (Blockscout).
  *
  * Without a User-Agent, Robinhood's Blockscout answers 403 -- bot protection, not a slow

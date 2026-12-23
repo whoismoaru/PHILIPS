@@ -110,6 +110,32 @@ export const endMoneyOp = (): void => {
 };
 export const isBusy = (): boolean => moneyOps > 0 || closing.size > 0;
 
+let lastTurn: Promise<void> = Promise.resolve();
+/**
+ * Closes and sweeps take turns. Each one tells its own tokens apart by the wallet's balance
+ * before and after, so two at once on the same coin would count each other's. Returns the
+ * function that ends the turn. A hung one holds the next back for 3 minutes at most: an exit
+ * must not wait for ever.
+ */
+export async function takeTurn(): Promise<() => void> {
+  const before = lastTurn;
+  let end!: () => void;
+  lastTurn = new Promise((r) => (end = r));
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([before, new Promise((r) => (timer = setTimeout(r, 3 * 60_000)))]);
+  clearTimeout(timer);
+  return end;
+}
+
+/** Write a note for the sweep. It must never stop the exit itself: a full disk only loses the note. */
+export function note(write: () => void): void {
+  try {
+    write();
+  } catch (e) {
+    console.error('[store] could not save:', (e as Error).message);
+  }
+}
+
 // Reads see only the connected wallet's positions; writes (update/remove) still reach any.
 const mine = (r: PosRecord) => isMine(r.chain ?? 'robinhood', r.wallet);
 export const all = (): PosRecord[] => records.filter(mine);
@@ -117,15 +143,29 @@ export const active = (): PosRecord[] => records.filter((r) => mine(r) && r.stat
 export const get = (tokenId: string): PosRecord | undefined => records.find((r) => r.tokenId === tokenId && mine(r));
 
 /**
+ * How much of the wallet's `bal` the sweep may sell for one closed position: what that close
+ * could not, and never the owner's own tokens of the same coin. `leftoverWei` is absent when the
+ * close lost track part-way; then it is whatever came in since the close began.
+ */
+export function sweepable(r: Pick<PosRecord, 'leftoverWei' | 'heldWei'>, bal: bigint): bigint {
+  const left = BigInt(r.leftoverWei ?? 0);
+  const above = bal - BigInt(r.heldWei ?? (left > 0n ? 0 : bal));
+  return left > 0n && left < above ? left : above;
+}
+
+/**
  * How much of a token balance is the owner's own, read before a close: all of it except what
  * earlier closes still have waiting for the sweep. Undefined when `bal` could not be read.
  */
 export function ownTokens(chain: string, ca: string, bal: bigint | null): string | undefined {
   if (bal === null) return undefined;
-  const waiting = all()
-    .filter((r) => r.status === 'STOPPED' && (r.chain ?? 'robinhood') === chain && r.ca?.toLowerCase() === ca.toLowerCase())
-    .reduce((a, r) => a + BigInt(r.leftoverWei ?? 0), 0n);
-  return (bal > waiting ? bal - waiting : 0n).toString();
+  let own = bal;
+  for (const r of all()) {
+    if (r.status !== 'STOPPED' || (r.chain ?? 'robinhood') !== chain || r.ca?.toLowerCase() !== ca.toLowerCase()) continue;
+    const waiting = sweepable(r, own);
+    if (waiting > 0n) own -= waiting;
+  }
+  return own.toString();
 }
 
 /** Import a position found on chain rather than opened here. A no-op if it already exists. */

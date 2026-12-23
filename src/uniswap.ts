@@ -19,7 +19,7 @@ const { Token, Percent, CurrencyAmount } = sdkCore;
 // range width comes out NaN. Register the spacing once here — the number is verified
 // on-chain via factory.feeAmountTickSpacing(2500) = 50.
 (TICK_SPACINGS as Record<number, number>)[2500] = 50;
-import { ERC20_ABI, approveExact } from './chain.js';
+import { ERC20_ABI, approveExact, mined, type Receipts } from './chain.js';
 import { sendTxNonceSafe, isGoneErr } from './core.js';
 import { withdrawFloors, rangeEdges } from './lpmath.js';
 import { getChain, baseOf, basesFor, detectBase, type ChainCtx, type BaseAsset, type BaseKind } from './chains.js';
@@ -619,12 +619,12 @@ export async function executeAddBatch(
  */
 export async function executeRemoveBatch(
   tokenIds: string[],
-  ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[]; receipts: Array<ethers.TransactionReceipt | null> }> {
+  ctx: ChainCtx,
+  receipts: Receipts, // filled batch by batch, so the caller still has them when a later one throws
+): Promise<{ notes: string[] }> {
   const { positionManager, wallet } = ctx;
   const iface = positionManager.interface;
   const notes: string[] = [];
-  const receipts: Array<ethers.TransactionReceipt | null> = [];
   for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
     const chunk = tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL);
 
@@ -716,11 +716,11 @@ export async function executeRemoveBatch(
 
     notes.push(...built.legNotes);
     const tx = await sendTxNonceSafe(wallet as ethers.Wallet, await positionManager.multicall.populateTransaction(built.calls));
-    const receipt = await tx.wait();
+    const receipt = await mined(tx);
     receipts.push(receipt);
     notes.push(`Batch close ${built.live} legs (tx ${receipt?.hash ?? tx.hash})`);
   }
-  return { notes, receipts };
+  return { notes };
 }
 
 export type PositionInfo = {
@@ -971,7 +971,7 @@ export async function removeLiquidityPct(
 export async function executeRemove(
   tokenId: string,
   ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[]; receipts: Array<ethers.TransactionReceipt | null> }> {
+): Promise<{ notes: string[]; receipts: Receipts }> {
   const { positionManager, wallet } = ctx;
   const p = await positionManager.positions(tokenId);
   const liquidity: bigint = BigInt(p.liquidity);
@@ -997,7 +997,7 @@ export async function executeRemove(
   calls.push(iface.encodeFunctionData('burn', [tokenId]));
 
   const tx = await positionManager.multicall(calls);
-  const receipt = await tx.wait();
+  const receipt = (await mined(tx))!;
   return {
     notes: [
       `Close position #${tokenId}${liquidity === 0n ? ' (empty → burn directly)' : ''} (tx ${receipt.hash})`,

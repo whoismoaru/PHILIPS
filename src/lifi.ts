@@ -1,4 +1,5 @@
 import { ethers } from 'ethers';
+import { mined, type Receipts } from './chain.js';
 import { getChain, type ChainCtx } from './chains.js';
 import { NATIVE, SLIP_MAX_PCT } from './relay.js';
 
@@ -92,14 +93,18 @@ export async function lifiQuoteOut(
   }
 }
 
-/** Execute a same-chain from->to swap through LI.FI. The caller verifies the balance delta. */
+/**
+ * Execute a same-chain from->to swap through LI.FI. The caller verifies the balance delta.
+ * `beforeSend` runs right before the swap goes out, the last moment to call it off by throwing.
+ */
 export async function swapViaLifi(
   fromAddr: string,
   toAddr: string,
   amountWei: bigint,
   ctx: ChainCtx,
   slipPct = SLIP_MAX_PCT,
-): Promise<{ txHashes: string[]; outWei: bigint }> {
+  beforeSend?: () => void,
+): Promise<{ txHashes: string[]; outWei: bigint; receipts: Receipts }> {
   if (!lifiSupports(ctx)) throw new Error('LI.FI does not support this chain');
   const wallet = ctx.wallet;
   const q = await fetchQuote({
@@ -137,13 +142,14 @@ export async function swapViaLifi(
       txHashes.push(atx.hash);
     }
   }
+  beforeSend?.();
   const tx = await wallet.sendTransaction({
     to: tr.to,
     data: tr.data,
     value: tr.value ? BigInt(tr.value) : 0n,
     ...(tr.gasLimit ? { gasLimit: BigInt(tr.gasLimit) } : {}),
   });
-  const rc = await tx.wait();
+  const rc = await mined(tx);
   if (rc) txHashes.push(rc.hash);
   let outWei = 0n;
   try {
@@ -151,7 +157,7 @@ export async function swapViaLifi(
   } catch {
     /* an estimate only; the caller measures from the balance */
   }
-  return { txHashes, outWei };
+  return { txHashes, outWei, receipts: [rc] };
 }
 
 // ─── bridge lintas chain (LI.FI) ────────────────────────────────────

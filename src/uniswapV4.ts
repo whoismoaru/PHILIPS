@@ -1,12 +1,12 @@
 import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
-import { EXPLORER_HEADERS } from './chain.js';
+import { EXPLORER_HEADERS, mined, tokenMoved } from './chain.js';
 import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
-import { sendTxNonceSafe, mapLimit, tokenGain } from './core.js';
+import { sendTxNonceSafe, mapLimit, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
-import { ownTokens, type PosRecord } from './store.js';
+import * as store from './store.js';
 
 const Q96 = 2n ** 96n;
 const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
@@ -432,9 +432,6 @@ function isTransferBlocked(e: unknown): boolean {
   return data.startsWith('0x90bfb865') && data.includes('a9059cbb');
 }
 
-/** What a cash-out could not sell, in the shape the monitor's sweep reads. */
-type Leftover = Pick<PosRecord, 'leftoverWei' | 'heldWei'>;
-
 const erc20Balance = (cc: ChainCtx, token: string): Promise<bigint> =>
   new ethers.Contract(token, ['function balanceOf(address) view returns (uint256)'], cc.provider).balanceOf(cc.wallet.address);
 
@@ -443,30 +440,59 @@ const heldBefore = async (cc: ChainCtx, token: string | null): Promise<bigint | 
   token && token !== ethers.ZeroAddress ? erc20Balance(cc, token).catch(() => null) : null;
 
 /**
- * Sell what a v4 withdrawal returned into its base, and only that. `held` is the balance from
- * before the burn: the owner's own tokens of the same coin, which stay.
+ * Send a v4 withdrawal and sell what it returns into `base`: only that, never the tokens of the
+ * same coin the owner already has (`held`, read before).
+ *
+ * The tokens are on record from BEFORE the withdrawal goes out until they are sold, as the
+ * STOPPED record the monitor sweeps, so a bot that dies half-way still sells them. The id is
+ * prefixed because a v4 number can equal a live v3 position's.
  */
-async function cashOutV4(
+async function withdrawAndSell(
   cc: ChainCtx,
+  tokenIds: string[],
+  req: ethers.TransactionRequest,
   base: 'ETH' | 'USDG' | null,
   other: string | null,
   held: bigint | null,
-  rc: ethers.TransactionReceipt | null,
-): Promise<{ cashedOut?: string; cashTxHashes?: string[]; leftover?: Leftover }> {
-  const out: Awaited<ReturnType<typeof cashOutV4>> = {};
+  symbol: string,
+): Promise<{ txHash: string; cashedOut?: string; cashTxHashes?: string[]; leftover?: boolean }> {
+  const id = `v4:${tokenIds[0]}`;
+  if (base && other) {
+    store.note(() => store.add({
+      tokenId: id, chain: cc.key, ca: other, symbol, fee: 0, initialWethWei: '0', openedAt: Date.now(), status: 'STOPPED', stoppedAt: Date.now(),
+      baseKind: base === 'ETH' ? 'weth' : cc.bases.find((b) => isStableBase(b.kind))?.kind,
+      heldWei: store.ownTokens(cc.key, other, held),
+      wallet: cc.wallet.address.toLowerCase(),
+    }));
+  }
+  let rc: ethers.TransactionReceipt | null;
+  let txHash: string;
+  try {
+    const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, req);
+    txHash = tx.hash;
+    rc = await mined(tx);
+  } catch (e) {
+    // Reverted for certain: nothing came out. Anything less certain stays on record, and the sweep
+    // drops it by itself if nothing ever comes in.
+    if (ethers.isError(e, 'CALL_EXCEPTION')) store.remove(id);
+    throw e;
+  }
+  const out: Awaited<ReturnType<typeof withdrawAndSell>> = { txHash: rc?.hash ?? txHash };
   if (!base || !other) return out;
-  const returned = tokenGain([rc], other, cc.wallet.address);
+  const returned = tokenMoved([rc], other, cc.wallet.address);
+  const unsold = async (): Promise<bigint> => {
+    const above = (await erc20Balance(cc, other)) - (held ?? 0n);
+    return above < returned ? above : returned;
+  };
   let left = returned;
-  // With `held` unread the owner's tokens cannot be told apart yet: the sweep sells it later.
-  if (returned > 0n && held !== null) {
-    // Less than `returned` when the RPC is still on the block before the burn, or the token
-    // taxes its own transfers.
-    const unsold = async (): Promise<bigint> => {
-      const above = (await erc20Balance(cc, other)) - held;
-      return above < returned ? above : returned;
-    };
+  if (returned > 0n) {
     try {
-      const sell = await unsold();
+      let sell = await unsold();
+      // An RPC a block behind does not show them all yet. (Nor does a token that taxes transfers, ever.)
+      for (let i = 0; sell < returned && i < 4; i++) {
+        await sleep(500);
+        sell = await unsold();
+      }
       if (sell > 0n) {
         const r = base === 'ETH'
           ? await swapTokenToEthRobust(other, sell, cc)
@@ -482,7 +508,9 @@ async function cashOutV4(
       left = await unsold().catch(() => left); // a swap that reported a failure can still have landed
     }
   }
-  if (left > 0n) out.leftover = { leftoverWei: left.toString(), heldWei: ownTokens(cc.key, other, held) };
+  out.leftover = left > 0n;
+  if (left > 0n) store.update(id, { leftoverWei: left.toString() });
+  else store.remove(id);
   return out;
 }
 
@@ -499,7 +527,7 @@ export async function closePositionV4(
   other?: string; // token non-base → jurnal & kandidat sweep
   cashedOut?: string;
   cashTxHashes?: string[];
-  leftover?: Leftover;
+  leftover?: boolean;
   unprotected?: boolean; // the burn was forced through without a price floor
   /** The symbol of a side that had to be FORFEITED because the token refuses transfers. */
   forfeited?: string;
@@ -578,8 +606,7 @@ export async function closePositionV4(
   }
   if (opts.dryRun) return { dryRun: true, sym0, sym1, base, other: other ?? undefined, unprotected: mins.unprotected, forfeited };
 
-  const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(payload, deadline));
-  const rc = await tx.wait();
+  const req = await pm.modifyLiquidities.populateTransaction(payload, deadline);
   const out: {
     txHash: string;
     sym0: string;
@@ -588,19 +615,18 @@ export async function closePositionV4(
     other?: string; // the non-base token address, used by the journal and as a sweep candidate
     cashedOut?: string;
     cashTxHashes?: string[];
-    leftover?: Leftover;
+    leftover?: boolean;
     unprotected?: boolean;
     forfeited?: string;
   } = {
-    txHash: rc?.hash ?? tx.hash,
+    // Best-effort on the sale; on failure the token stays as a leftover, not lost.
+    ...(await withdrawAndSell(cc, [tokenId], req, base, other, held, `${sym0}/${sym1}`)),
     sym0,
     sym1,
     base,
     other: other ?? undefined,
     unprotected: mins.unprotected,
     forfeited,
-    // Best-effort; on failure the token stays as a leftover, not lost.
-    ...(await cashOutV4(cc, base, other, held, rc)),
   };
 
   // ETH base: Uniswap's fallback route yields WETH, so unwrap to native ETH and make
@@ -690,7 +716,7 @@ export async function closeLadderV4(
   tokenIds: string[],
   cc: ChainCtx,
   opts: { dryRun: boolean },
-): Promise<{ dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; cashedOut?: string; cashTxHashes?: string[]; leftover?: Leftover; unprotected?: string[]; gone?: string[] }> {
+): Promise<{ dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; cashedOut?: string; cashTxHashes?: string[]; leftover?: boolean; unprotected?: string[]; gone?: string[] }> {
   const pmAddr = V4_PM[cc.key];
   if (!pmAddr) throw new Error(`Uniswap v4 is not supported on ${cc.label}.`);
   const pm = new ethers.Contract(pmAddr, V4_WRITE_ABI, cc.wallet);
@@ -751,10 +777,8 @@ export async function closeLadderV4(
   await pm.modifyLiquidities.staticCall(unlockData, deadline, { from: cc.wallet.address });
   if (opts.dryRun) return { dryRun: true, base, other: other ?? undefined, sym0, sym1, baseOutWei: 0n, unprotected: unprotectedIds, gone };
 
-  const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(unlockData, deadline));
-  const rc = await tx.wait();
   // Swap the whole token proceeds (aggregated across legs) to base in one go.
-  const cash = await cashOutV4(cc, base, other, held, rc);
+  const cash = await withdrawAndSell(cc, tokenIds, await pm.modifyLiquidities.populateTransaction(unlockData, deadline), base, other, held, `${sym0}/${sym1}`);
   if (base === 'ETH') {
     try {
       const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
@@ -763,7 +787,7 @@ export async function closeLadderV4(
   }
   const afterWei = await readBase();
   const baseOutWei = afterWei > beforeWei ? afterWei - beforeWei : 0n;
-  return { txHash: rc?.hash ?? tx.hash, base, other: other ?? undefined, sym0, sym1, baseOutWei, ...cash, unprotected: unprotectedIds, gone };
+  return { base, other: other ?? undefined, sym0, sym1, baseOutWei, ...cash, unprotected: unprotectedIds, gone };
 }
 
 // Per-chain cache of the v4 list (short TTL): several commands (/status,
