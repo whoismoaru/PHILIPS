@@ -1,7 +1,7 @@
 import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
-import { EXPLORER_HEADERS, mined, tokenMoved } from './chain.js';
+import { EXPLORER_HEADERS, answered, mined, tokenMoved } from './chain.js';
 import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
 import { sendTxNonceSafe, mapLimit, settled, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
@@ -473,9 +473,12 @@ async function withdrawAndSell(
     rc = await mined(tx);
   } catch (e) {
     // Nothing came out: on record it would take what the owner buys or withdraws next for its own.
-    // Gone or unreadable, it stays, and the sweep looks again.
-    if (ethers.isError(e, 'CALL_EXCEPTION') || (await v4StillOpen(cc, tokenIds)).length > 0) store.remove(id);
-    else if (other) store.settleLost(id, await erc20Balance(cc, other).catch(() => null));
+    // Gone or unreadable, it stays, and the sweep looks again. (The balance first: it waits for an
+    // RPC that was gone, and only then is "still there" worth asking.)
+    const reverted = ethers.isError(e, 'CALL_EXCEPTION');
+    const bal = other && !reverted ? await answered(() => erc20Balance(cc, other)).catch(() => null) : null;
+    if (reverted || (await v4StillOpen(cc, tokenIds)).length > 0) store.remove(id);
+    else store.settleLost(id, bal);
     throw e;
   }
   const out: Awaited<ReturnType<typeof withdrawAndSell>> = { txHash: rc?.hash ?? txHash };
@@ -508,7 +511,7 @@ async function withdrawAndSell(
       }
     } catch (e) {
       console.log(`[cashout v4] swap failed, the token waits for the sweep: ${(e as Error).message.slice(0, 160)}`);
-      left = await unsold().catch(() => left); // a swap that reported a failure can still have landed
+      left = await answered(unsold).catch(() => left); // a swap that reported a failure can still have landed
     }
   }
   await settled(cc, out.cashTxHashes?.at(-1) ?? out.txHash); // or the next close would still read the tokens just sold

@@ -97,19 +97,24 @@ export async function approveExact(
 }
 
 /**
- * tx.wait(), except that an RPC error is not an answer. Only the chain can say a sent
- * transaction failed; taken for a failure, one that landed gets sent again.
+ * Ask again, once a second, while the RPC gives an error: an error is not an answer. Taken for
+ * "failed", a transaction that landed gets sent again; taken for "unsold", what the owner buys next
+ * is sold for it. `final` picks out the errors that are an answer after all.
  */
-export async function mined(tx: ethers.TransactionResponse): Promise<ethers.TransactionReceipt | null> {
-  for (let i = 0; ; i++) {
+export async function answered<T>(ask: () => Promise<T>, tries = 60, final: (e: unknown) => boolean = () => false): Promise<T> {
+  for (let i = 1; ; i++) {
     try {
-      return await tx.wait();
+      return await ask();
     } catch (e) {
-      if (i >= 300 || ethers.isError(e, 'CALL_EXCEPTION') || ethers.isError(e, 'TRANSACTION_REPLACED')) throw e;
+      if (i >= tries || final(e)) throw e;
       await new Promise((r) => setTimeout(r, 1_000));
     }
   }
 }
+
+/** tx.wait(), asked until the chain answers: only it can say a sent transaction failed. */
+export const mined = (tx: ethers.TransactionResponse): Promise<ethers.TransactionReceipt | null> =>
+  answered(() => tx.wait(), 300, (e) => ethers.isError(e, 'CALL_EXCEPTION') || ethers.isError(e, 'TRANSACTION_REPLACED'));
 
 export type Receipts = Array<ethers.TransactionReceipt | null>;
 const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');

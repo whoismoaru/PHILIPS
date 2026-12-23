@@ -153,13 +153,16 @@ export function sweepable(r: Pick<PosRecord, 'leftoverWei' | 'heldWei'>, bal: bi
 }
 
 /**
- * A withdrawal landed but its answer was lost: what the wallet (`bal`) holds above the mark is what
- * came out. On record at once, because what the owner buys from here on is theirs.
+ * A withdrawal or a sale ended in an error and may still have landed: what is unsold is what the
+ * wallet (`bal`) holds above the mark now, and no more than was on record. Written down at once,
+ * because what the owner buys from here on is theirs.
  */
 export function settleLost(tokenId: string, bal: bigint | null): void {
   const r = get(tokenId);
-  const came = r && !r.leftoverWei && bal !== null ? sweepable(r, bal) : 0n;
-  if (came > 0n) note(() => update(tokenId, { leftoverWei: came.toString() }));
+  if (!r || bal === null) return;
+  const left = sweepable(r, bal);
+  if (left > 0n) note(() => update(tokenId, { leftoverWei: left.toString() }));
+  else if (r.leftoverWei) note(() => update(tokenId, { leftoverWei: undefined, heldWei: undefined }));
 }
 
 /**

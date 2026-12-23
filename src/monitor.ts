@@ -10,6 +10,7 @@ import * as journal from './journal.js';
 import * as v4store from './v4store.js';
 import { checkV4Status, v4Supported, v4OwnerOf, v4Liquidity } from './uniswapV4.js';
 import { settled } from './core.js';
+import { answered } from './chain.js';
 import { getEthUsd } from './screening.js';
 import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept } from './messages.js';
 import { readFileSync } from 'node:fs';
@@ -187,6 +188,8 @@ async function sweepLeftovers(bot: Telegraf) {
       // prove every notification respects /alerts, and a wrapped call hides the flag.
       await notify(bot, null, msgSwept({ symbol: r.symbol, tokenId, amountLabel: gotLabel, dryRun: config.safety.dryRun }));
     } catch (e) {
+      // It can have sold and still have ended in an error. (Without an amount no sale was tried.)
+      if (r.leftoverWei) store.settleLost(r.tokenId, await answered(() => new ethers.Contract(r.ca, ERC20_ABI, cc.wallet).balanceOf(cc.wallet.address)).catch(() => null));
       const emsg = (e as Error).message ?? '';
       // Dust, worth too little to swap, backs off for a long time rather than retrying every 6h.
       if (/too small|below minimum|\bminimum\b|dust/i.test(emsg)) {

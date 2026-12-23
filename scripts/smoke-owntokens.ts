@@ -66,6 +66,7 @@ assert.equal(store.ownTokens('bsc', TOKEN, 40n), '40', 'the leftover is gone, al
 const fixed = (bal: bigint | null) => (store.settleLost('7', bal), store.get('7')?.leftoverWei);
 store.add({ ...parked, tokenId: '7', chain: 'ink', leftoverWei: undefined, heldWei: '40' });
 assert.deepEqual([fixed(null), fixed(40n), fixed(50n), fixed(500n)], [undefined, undefined, '10', '10']);
+assert.deepEqual([fixed(44n), fixed(null), fixed(40n), fixed(500n)], ['4', '4', undefined, undefined], 'sold after all: nothing is left, and what comes next is the owner\'s');
 
 // 4. Two closes of one coin never overlap: each measures the wallet before and after.
 const order: string[] = [];

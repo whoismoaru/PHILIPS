@@ -46,7 +46,7 @@ import * as solWallet from './solana/walletStore.js';
 import { message } from 'telegraf/filters';
 import { ethers } from 'ethers';
 import { config, EXIT_CONFIG } from './config.js';
-import { ERC20_ABI, EXPLORER_HEADERS, tokenMoved, type Receipts } from './chain.js';
+import { ERC20_ABI, EXPLORER_HEADERS, answered, tokenMoved, type Receipts } from './chain.js';
 import { retryOnce } from './retry.js';
 import * as walletStore from './walletStore.js';
 import {
@@ -186,7 +186,7 @@ async function sweepTokenToBase(
   // shows the tokens it sold.
   let left = returned;
   for (let attempt = 1; left > 0n && attempt <= MAX_CLOSE_SWEEP; attempt++) {
-    const total: bigint = await otherC.balanceOf(cc.wallet.address);
+    const total: bigint = await answered(() => otherC.balanceOf(cc.wallet.address));
     // Sell ONLY what this position produced, on top of any bag already held.
     const above = total > floor ? total - floor : 0n;
     const bal = above < left ? above : left;
@@ -222,7 +222,7 @@ async function sweepTokenToBase(
       let landed = false;
       for (let probe = 0; probe < 4; probe++) {
         await sleep(4000);
-        const nowBal: bigint = await otherC.balanceOf(cc.wallet.address);
+        const nowBal: bigint = await answered(() => otherC.balanceOf(cc.wallet.address));
         if (total - nowBal >= (bal * 9n) / 10n) {
           landed = true;
           left -= bal;
@@ -237,7 +237,7 @@ async function sweepTokenToBase(
   }
   // The balance has the last word only on tokens a pass has seen: with every read from before the
   // withdrawal (`prev` untouched), or none at all, what is left stays left.
-  const end: bigint | null = left > 0n && prev >= 0n ? await otherC.balanceOf(cc.wallet.address).catch(() => null) : null;
+  const end: bigint | null = left > 0n && prev >= 0n ? await answered(() => otherC.balanceOf(cc.wallet.address)).catch(() => null) : null;
   const shown = end === null ? left : end > floor ? end - floor : 0n;
   const leftoverWei = shown < left ? shown : left;
   return { baseOut, txHashes, leftover: leftoverWei > 0n, leftoverWei };
@@ -6668,8 +6668,10 @@ async function sendProfitCard(
  * did land, and only its answer was lost.
  */
 async function unmark(cc: ChainCtx, token: ethers.Contract, marked: string, legs = [marked]): Promise<void> {
+  // The balance first: it waits for an RPC that was gone, and only then is "still there" worth asking.
+  const bal = await answered(() => token.balanceOf(cc.wallet.address)).catch(() => null);
   if ((await v3StillOpen(cc, legs)).length > 0) store.update(marked, { heldWei: undefined });
-  else store.settleLost(marked, await token.balanceOf(cc.wallet.address).catch(() => null));
+  else store.settleLost(marked, bal);
 }
 
 /** What is unsold is known: first all the withdrawal returned, then what the sale left. On record at once, for the same reason as `unmark`: the bot can still die, or a later step fail. */
