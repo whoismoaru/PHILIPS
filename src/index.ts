@@ -6750,9 +6750,9 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
 
     let totalOut: bigint;
     if (base.wrappable) {
-      // WETH: principal and swap proceeds all land as WETH, so measure the rise then unwrap.
+      // The principal lands as WETH, the token sale pays out native ETH: the result is both, as in a single close.
       const wethBal: bigint = await cc.weth.balanceOf(cc.wallet.address).catch(() => 0n);
-      totalOut = wethBal > baseBefore ? wethBal - baseBefore : sw.baseOut;
+      totalOut = (wethBal > baseBefore ? wethBal - baseBefore : 0n) + sw.baseOut;
       if (wethBal > 0n) {
         try {
           await (await cc.weth.withdraw(wethBal)).wait();
