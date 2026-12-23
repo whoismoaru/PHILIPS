@@ -6663,11 +6663,12 @@ async function sendProfitCard(
 
 /**
  * A withdrawal that failed with the position still there: its mark would take what you buy or
- * withdraw next for the close's own. The mark sits on the first id. For a ladder any leg still
- * there will do: a batch lands whole or not at all, so the one that failed returned nothing.
+ * withdraw next for the close's own. `legs` are the ones that failed. A ladder's batch lands whole
+ * or not at all, so one of them still there means it returned nothing; with all of them gone it
+ * did land, only its answer was lost, and the mark stays for the sweep.
  */
-async function unmark(cc: ChainCtx, tokenIds: string[]): Promise<void> {
-  if ((await v3StillOpen(cc, tokenIds)).length > 0) store.update(tokenIds[0], { heldWei: undefined });
+async function unmark(cc: ChainCtx, marked: string, legs = [marked]): Promise<void> {
+  if ((await v3StillOpen(cc, legs)).length > 0) store.update(marked, { heldWei: undefined });
 }
 
 /** The sale is over, so what is left is known. On record at once, for the same reason as `unmark`: a step after this can still fail. */
@@ -6721,11 +6722,11 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     const earlier = BigInt(legs[0].leftoverWei ?? 0);
     const heldWei = earlier > 0n ? legs[0].heldWei : store.ownTokens(cc.key, otherAddr, otherBefore);
     store.note(() => store.update(tokenIds[0], { heldWei })); // one leg answers for the ladder
-    const receipts: Receipts = [];
-    const unsoldNow = () => earlier + tokenMoved(receipts, otherAddr, cc.wallet.address);
-    const removed = await executeRemoveBatch(tokenIds, cc, receipts).catch(async (e) => {
+    const done: { receipts: Receipts; batch: string[] } = { receipts: [], batch: [] };
+    const unsoldNow = () => earlier + tokenMoved(done.receipts, otherAddr, cc.wallet.address);
+    const removed = await executeRemoveBatch(tokenIds, cc, done).catch(async (e) => {
       if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
-      else await unmark(cc, tokenIds);
+      else await unmark(cc, tokenIds[0], done.batch);
       throw e;
     });
     notes.push(...removed.notes);
@@ -7097,7 +7098,7 @@ async function stopAndCashOut(
 
   const notes: string[] = [];
   const removed = await executeRemove(tokenId, cc).catch(async (e) => {
-    await unmark(cc, [tokenId]);
+    await unmark(cc, tokenId);
     throw e;
   });
   notes.push(...removed.notes);

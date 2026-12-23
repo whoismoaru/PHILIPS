@@ -620,13 +620,14 @@ export async function executeAddBatch(
 export async function executeRemoveBatch(
   tokenIds: string[],
   ctx: ChainCtx,
-  receipts: Receipts, // filled batch by batch, so the caller still has them when a later one throws
+  done: { receipts: Receipts; batch: string[] }, // kept up to date: when a batch throws, the caller still has the earlier receipts and the legs it was at
 ): Promise<{ notes: string[] }> {
   const { positionManager, wallet } = ctx;
   const iface = positionManager.interface;
   const notes: string[] = [];
   for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
     const chunk = tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL);
+    done.batch = chunk;
 
     /**
      * Build the multicall with FRESHLY COMPUTED price floors.
@@ -717,7 +718,7 @@ export async function executeRemoveBatch(
     notes.push(...built.legNotes);
     const tx = await sendTxNonceSafe(wallet as ethers.Wallet, await positionManager.multicall.populateTransaction(built.calls));
     const receipt = await mined(tx);
-    receipts.push(receipt);
+    done.receipts.push(receipt);
     notes.push(`Batch close ${built.live} legs (tx ${receipt?.hash ?? tx.hash})`);
   }
   return { notes };
