@@ -15,6 +15,7 @@ const src = (f: string) => readFileSync(join(process.cwd(), 'src', f), 'utf8');
 const monitorSrc = src('monitor.ts');
 const v4Src = src('uniswapV4.ts');
 const relaySrc = src('relay.ts');
+const indexSrc = src('index.ts');
 
 // The store writes to data/ under the working directory, so this test works in its own: no
 // real .env, wallet or position is read, and nothing goes out to the network.
@@ -98,5 +99,7 @@ assert.ok(!/withTimeout\(swapViaLifi/.test(relaySrc) && /if \(late\) throw/.test
 // 6. No seller works from a whole balance again.
 assert.ok(!/journal\s*\.\s*(readMine|recentTokens)/.test(monitorSrc), 'the sweep takes candidates from the journal again: it holds no amounts');
 assert.equal(v4Src.match(/await swapTokenTo(Eth|Usdg)Robust\(/g)?.length, 2, 'a v4 path sells outside withdrawAndSell');
+// 7. Once a v3 sale is over, what is left goes on record before anything else can fail. Without it the sweep takes the owner's next purchase.
+assert.equal(indexSrc.match(/await sweepTokenToBase\([\s\S]{0,500}?\n {2,4}markLeft\(/g)?.length, 2, 'a v3 close no longer records what is left right after its sale');
 
 console.log("ok: a close and its sweep never touch the owner's own tokens.");

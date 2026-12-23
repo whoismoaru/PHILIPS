@@ -6661,10 +6661,18 @@ async function sendProfitCard(
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${tokenId}.png`));
 }
 
-/** A withdrawal that failed with the position still there: its mark would take what you buy or withdraw next for the close's own. */
-async function unmark(cc: ChainCtx, tokenId: string): Promise<void> {
-  if ((await v3StillOpen(cc, [tokenId])).length > 0) store.update(tokenId, { heldWei: undefined });
+/**
+ * A withdrawal that failed with the position still there: its mark would take what you buy or
+ * withdraw next for the close's own. The mark sits on the first id. For a ladder any leg still
+ * there will do: a batch lands whole or not at all, so the one that failed returned nothing.
+ */
+async function unmark(cc: ChainCtx, tokenIds: string[]): Promise<void> {
+  if ((await v3StillOpen(cc, tokenIds)).length > 0) store.update(tokenIds[0], { heldWei: undefined });
 }
+
+/** The sale is over, so what is left is known. On record at once, for the same reason as `unmark`: a step after this can still fail. */
+const markLeft = (tokenId: string, leftoverWei: bigint): void =>
+  store.note(() => store.update(tokenId, leftoverWei > 0n ? { leftoverWei: leftoverWei.toString() } : { heldWei: undefined, leftoverWei: undefined }));
 
 /**
  * Close every leg of a ladder group as a BATCH: remove+collect+burn all legs through
@@ -6717,7 +6725,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     const unsoldNow = () => earlier + tokenMoved(receipts, otherAddr, cc.wallet.address);
     const removed = await executeRemoveBatch(tokenIds, cc, receipts).catch(async (e) => {
       if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
-      else await unmark(cc, tokenIds[0]);
+      else await unmark(cc, tokenIds);
       throw e;
     });
     notes.push(...removed.notes);
@@ -6738,6 +6746,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
       leftover: returned > 0n,
       leftoverWei: returned,
     }));
+    markLeft(tokenIds[0], sw.leftoverWei);
 
     let totalOut: bigint;
     if (base.wrappable) {
@@ -7088,7 +7097,7 @@ async function stopAndCashOut(
 
   const notes: string[] = [];
   const removed = await executeRemove(tokenId, cc).catch(async (e) => {
-    await unmark(cc, tokenId);
+    await unmark(cc, [tokenId]);
     throw e;
   });
   notes.push(...removed.notes);
@@ -7113,6 +7122,7 @@ async function stopAndCashOut(
     notes.push(`Cash-out failed: ${(e as Error).message.slice(0, 120)} — token held, the monitor will retry.`);
   }
   txHashes.push(...sw.txHashes);
+  markLeft(tokenId, sw.leftoverWei);
 
   let baseOutWei: bigint;
   if (base.wrappable) {
