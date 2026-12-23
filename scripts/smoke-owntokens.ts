@@ -62,6 +62,11 @@ assert.equal(sweepable({ leftoverWei: '10', heldWei: '40' }, 40n), 0n);
 store.update('v4:1', { heldWei: '40' });
 assert.equal(store.ownTokens('bsc', TOKEN, 40n), '40', 'the leftover is gone, all 40 are the owner\'s');
 
+// ...and a withdrawal whose answer was lost has its amount fixed at once: what is bought after that is the owner's.
+const fixed = (bal: bigint | null) => (store.settleLost('7', bal), store.get('7')?.leftoverWei);
+store.add({ ...parked, tokenId: '7', chain: 'ink', leftoverWei: undefined, heldWei: '40' });
+assert.deepEqual([fixed(null), fixed(40n), fixed(50n), fixed(500n)], [undefined, undefined, '10', '10']);
+
 // 4. Two closes of one coin never overlap: each measures the wallet before and after.
 const order: string[] = [];
 const close = async (name: string, ms: number) => {
@@ -99,7 +104,9 @@ assert.ok(!/withTimeout\(swapViaLifi/.test(relaySrc) && /if \(late\) throw/.test
 // 6. No seller works from a whole balance again.
 assert.ok(!/journal\s*\.\s*(readMine|recentTokens)/.test(monitorSrc), 'the sweep takes candidates from the journal again: it holds no amounts');
 assert.equal(v4Src.match(/await swapTokenTo(Eth|Usdg)Robust\(/g)?.length, 2, 'a v4 path sells outside withdrawAndSell');
-// 7. Once a v3 sale is over, what is left goes on record before anything else can fail. Without it the sweep takes the owner's next purchase.
+// 7. The amount goes on record as soon as it is known, before the sale, and what is left right after it. Without it the sweep takes the owner's next purchase.
+assert.equal(indexSrc.match(/markLeft\((tokenIds\[0\]|tokenId), returned\);/g)?.length, 2, 'a v3 close sells before its amount is on record');
+assert.match(v4Src, /leftoverWei: returned\.toString\(\) \}\)\);\s+try \{/, 'a v4 close sells before its amount is on record');
 assert.equal(indexSrc.match(/await sweepTokenToBase\([\s\S]{0,500}?\n {2,4}markLeft\(/g)?.length, 2, 'a v3 close no longer records what is left right after its sale');
 
 console.log("ok: a close and its sweep never touch the owner's own tokens.");

@@ -153,6 +153,16 @@ export function sweepable(r: Pick<PosRecord, 'leftoverWei' | 'heldWei'>, bal: bi
 }
 
 /**
+ * A withdrawal landed but its answer was lost: what the wallet (`bal`) holds above the mark is what
+ * came out. On record at once, because what the owner buys from here on is theirs.
+ */
+export function settleLost(tokenId: string, bal: bigint | null): void {
+  const r = get(tokenId);
+  const came = r && !r.leftoverWei && bal !== null ? sweepable(r, bal) : 0n;
+  if (came > 0n) note(() => update(tokenId, { leftoverWei: came.toString() }));
+}
+
+/**
  * How much of a token balance is the owner's own, read before a close: all of it except what
  * earlier closes still have waiting for the sweep. Undefined when `bal` could not be read.
  */

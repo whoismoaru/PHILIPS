@@ -6665,13 +6665,14 @@ async function sendProfitCard(
  * A withdrawal that failed with the position still there: its mark would take what you buy or
  * withdraw next for the close's own. `legs` are the ones that failed. A ladder's batch lands whole
  * or not at all, so one of them still there means it returned nothing; with all of them gone it
- * did land, only its answer was lost, and the mark stays for the sweep.
+ * did land, and only its answer was lost.
  */
-async function unmark(cc: ChainCtx, marked: string, legs = [marked]): Promise<void> {
+async function unmark(cc: ChainCtx, token: ethers.Contract, marked: string, legs = [marked]): Promise<void> {
   if ((await v3StillOpen(cc, legs)).length > 0) store.update(marked, { heldWei: undefined });
+  else store.settleLost(marked, await token.balanceOf(cc.wallet.address).catch(() => null));
 }
 
-/** The sale is over, so what is left is known. On record at once, for the same reason as `unmark`: a step after this can still fail. */
+/** What is unsold is known: first all the withdrawal returned, then what the sale left. On record at once, for the same reason as `unmark`: the bot can still die, or a later step fail. */
 const markLeft = (tokenId: string, leftoverWei: bigint): void =>
   store.note(() => store.update(tokenId, leftoverWei > 0n ? { leftoverWei: leftoverWei.toString() } : { heldWei: undefined, leftoverWei: undefined }));
 
@@ -6726,7 +6727,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     const unsoldNow = () => earlier + tokenMoved(done.receipts, otherAddr, cc.wallet.address);
     const removed = await executeRemoveBatch(tokenIds, cc, done).catch(async (e) => {
       if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
-      else await unmark(cc, tokenIds[0], done.batch);
+      else await unmark(cc, otherC, tokenIds[0], done.batch);
       throw e;
     });
     notes.push(...removed.notes);
@@ -6740,6 +6741,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     }
     await settled(cc, lastTx(notes));
     const returned = unsoldNow();
+    markLeft(tokenIds[0], returned);
     const keepFloor = earlier > 0n ? (heldWei === undefined ? null : BigInt(heldWei)) : otherBefore;
     const sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, keepFloor, returned).catch(() => ({
       baseOut: 0n,
@@ -7098,7 +7100,7 @@ async function stopAndCashOut(
 
   const notes: string[] = [];
   const removed = await executeRemove(tokenId, cc).catch(async (e) => {
-    await unmark(cc, tokenId);
+    await unmark(cc, otherC, tokenId);
     throw e;
   });
   notes.push(...removed.notes);
@@ -7111,6 +7113,7 @@ async function stopAndCashOut(
   // The NFT is already burned above: from here on NOTHING may throw, or the user sees only
   // a raw ERROR and never learns the position was withdrawn (losing the PnL with it).
   const returned = tokenMoved(removed.receipts, otherAddr, w.address);
+  markLeft(tokenId, returned);
   let sw: { baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint } = {
     baseOut: 0n,
     txHashes: [],

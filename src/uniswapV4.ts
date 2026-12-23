@@ -475,6 +475,7 @@ async function withdrawAndSell(
     // Nothing came out: on record it would take what the owner buys or withdraws next for its own.
     // Gone or unreadable, it stays, and the sweep looks again.
     if (ethers.isError(e, 'CALL_EXCEPTION') || (await v4StillOpen(cc, tokenIds)).length > 0) store.remove(id);
+    else if (other) store.settleLost(id, await erc20Balance(cc, other).catch(() => null));
     throw e;
   }
   const out: Awaited<ReturnType<typeof withdrawAndSell>> = { txHash: rc?.hash ?? txHash };
@@ -486,6 +487,8 @@ async function withdrawAndSell(
   };
   let left = returned;
   if (returned > 0n) {
+    // The amount is known from here on: if the bot dies during the sale, what the owner buys next is not part of it.
+    store.note(() => store.update(id, { leftoverWei: returned.toString() }));
     try {
       let sell = await unsold();
       // An RPC a block behind does not show them all yet. (Nor does a token that taxes transfers, ever.)

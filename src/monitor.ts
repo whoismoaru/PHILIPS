@@ -305,8 +305,9 @@ async function tick(bot: Telegraf) {
   for (const rec of store.active()) {
     try {
       // Marked by a close, not being closed any more, and still there: that close failed. Its mark
-      // must not make the sweep sell what the owner later withdraws by hand.
-      if (rec.heldWei !== undefined && !store.closing.has(rec.tokenId) && (await v3StillOpen(ctxOf(rec), [rec.tokenId])).length > 0)
+      // must not make the sweep sell what the owner later withdraws by hand. (With an amount it is
+      // the unsold part of a ladder whose other legs did close, and stays.)
+      if (rec.heldWei !== undefined && !rec.leftoverWei && !store.closing.has(rec.tokenId) && (await v3StillOpen(ctxOf(rec), [rec.tokenId])).length > 0)
         store.update(rec.tokenId, { heldWei: undefined });
       const d = await getPositionDetail(rec.tokenId, ctxOf(rec));
       const cfg = alerts.get();
