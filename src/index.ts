@@ -74,7 +74,7 @@ import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4Pos
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
 import { screenToken, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust, NATIVE, SLIP_MAX_PCT } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount, NATIVE, SLIP_MAX_PCT } from './relay.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
 import * as journal from './journal.js';
@@ -209,6 +209,7 @@ async function sweepTokenToBase(
       break;
     }
     prev = bal;
+    const earlierTx = txHashes.length;
     try {
       if (isStableBase(base.kind)) {
         // A stablecoin base (USDG/USDT): swap token -> base (the generic function takes base.address).
@@ -222,7 +223,7 @@ async function sweepTokenToBase(
         txHashes.push(...r.txHashes);
         notes.push(`Swap ${attempt}: token → ETH via ${r.route}`);
       }
-      left -= bal;
+      left -= await soldAmount(otherAddr, bal, txHashes.slice(earlierTx), cc);
     } catch (e) {
       notes.push(`Swap attempt ${attempt} failed: ${(e as Error).message.slice(0, 140)}`);
       // ORPHAN GUARD: a swap error is sometimes FALSE — the tx (on a nonce clash, say)
@@ -235,7 +236,7 @@ async function sweepTokenToBase(
       for (let probe = 0; probe < 4; probe++) {
         await sleep(4000);
         const nowBal: bigint = await otherC.balanceOf(cc.wallet.address);
-        if (nowBal < total) {
+        if (total - nowBal >= (bal * 9n) / 10n) {
           landed = true;
           left -= bal;
           notes.push(`↳ but the token left the wallet: the swap actually landed (orphaned tx). Recounting.`);
@@ -245,7 +246,7 @@ async function sweepTokenToBase(
       if (landed) continue; // the token moved, so measure again on the next pass
       break;
     }
-    await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check
+    if (left > 0n) await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check
   }
   // The balance has the last word only on tokens a pass has seen: with every read from before the
   // withdrawal (`prev` untouched), or none at all, what is left stays left.
@@ -1190,7 +1191,7 @@ function finalizeClose(
   if (rec && rec.status === 'ACTIVE') journal.recordClose(rec, opts);
   // `heldWei` on a position that is simply gone: the bot was closing it and lost track, so its
   // tokens are still unsold.
-  if (opts.keep || (opts.reason === 'gone' && rec?.heldWei !== undefined)) {
+  if (opts.keep || (opts.reason === 'gone' && (rec?.heldWei !== undefined || rec?.leftoverWei))) {
     store.update(tokenId, {
       status: 'STOPPED',
       stoppedAt: Date.now(),
@@ -6673,6 +6674,11 @@ async function sendProfitCard(
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${tokenId}.png`));
 }
 
+/** A withdrawal that failed with the position still there: its mark would take what you buy or withdraw next for the close's own. */
+async function unmark(cc: ChainCtx, tokenId: string): Promise<void> {
+  if ((await v3StillOpen(cc, [tokenId])).length > 0) store.update(tokenId, { heldWei: undefined });
+}
+
 /**
  * Close every leg of a ladder group as a BATCH: remove+collect+burn all legs through
  * multicall (~1 tx per chunk), then ONE aggregate token->base swap. Proceeds are split
@@ -6722,8 +6728,9 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     store.note(() => store.update(tokenIds[0], { heldWei })); // one leg answers for the ladder
     const receipts: Receipts = [];
     const unsoldNow = () => earlier + tokenMoved(receipts, otherAddr, cc.wallet.address);
-    const removed = await executeRemoveBatch(tokenIds, cc, receipts).catch((e) => {
+    const removed = await executeRemoveBatch(tokenIds, cc, receipts).catch(async (e) => {
       if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
+      else await unmark(cc, tokenIds[0]);
       throw e;
     });
     notes.push(...removed.notes);
@@ -7093,7 +7100,10 @@ async function stopAndCashOut(
   store.note(() => store.update(tokenId, { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) }));
 
   const notes: string[] = [];
-  const removed = await executeRemove(tokenId, cc);
+  const removed = await executeRemove(tokenId, cc).catch(async (e) => {
+    await unmark(cc, tokenId);
+    throw e;
+  });
   notes.push(...removed.notes);
   await settled(cc, lastTx(notes)); // the collect must be visible before reading the balance
 

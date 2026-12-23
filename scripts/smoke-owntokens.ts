@@ -21,7 +21,7 @@ const relaySrc = src('relay.ts');
 process.chdir(mkdtempSync(join(tmpdir(), 'owntokens-')));
 Object.assign(process.env, { TELEGRAM_BOT_TOKEN: '1:dummy', TELEGRAM_ALLOWED_USER_ID: '1', RPC_URL: 'http://127.0.0.1:1', CHAIN_ID: '4663', WALLET_SECRET: 'smoke-owntokens' });
 const { tokenMoved, mined } = await import('../src/chain.js');
-const { unsoldGuard } = await import('../src/relay.js');
+const { unsoldGuard, soldAmount } = await import('../src/relay.js');
 const walletStore = await import('../src/walletStore.js');
 const store = await import('../src/store.js');
 const { sweepable } = store;
@@ -75,11 +75,16 @@ assert.deepEqual(order, ['A starts', 'A ends', 'B starts', 'B ends']);
 
 // 5. A sale is made once. A route that ended in an error can have sold, so the next one looks first...
 let bal = 100n;
-const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal) } } as unknown as Parameters<typeof unsoldGuard>[2];
-const unsold = await unsoldGuard(TOKEN, 50n, ctx);
+const took: Record<string, unknown> = { '0xa': rc(move(TOKEN, ME, POOL, 60)) };
+const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal), getTransactionReceipt: async (h: string) => took[h] ?? null } } as unknown as Parameters<typeof unsoldGuard>[1];
+const unsold = await unsoldGuard(TOKEN, ctx);
 await unsold();
-bal = 50n;
-await assert.rejects(unsold(), /already sold/);
+bal = 99n;
+await assert.rejects(unsold(), /already took some/);
+// ...a pool that ran dry sold only part, and the rest is not forgotten...
+assert.equal(await soldAmount(TOKEN, 100n, ['0xa'], ctx), 60n);
+assert.equal(await soldAmount(TOKEN, 60n, ['0xa'], ctx), 60n);
+assert.equal(await soldAmount(TOKEN, 100n, ['0xb'], ctx), 100n, 'unreadable receipts: the swap did succeed');
 // ...an RPC error while waiting is not a failed transaction, a revert is...
 let asked = 0;
 const tx = (e?: Error) => ({ wait: async () => { if (asked++ === 0) throw e ?? new Error('HTTP 429'); return { hash: '0x1' }; } }) as unknown as ethers.TransactionResponse;

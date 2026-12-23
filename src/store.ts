@@ -114,16 +114,15 @@ let lastTurn: Promise<void> = Promise.resolve();
 /**
  * Closes and sweeps take turns. Each one tells its own tokens apart by the wallet's balance
  * before and after, so two at once on the same coin would count each other's. Returns the
- * function that ends the turn. A hung one holds the next back for 3 minutes at most: an exit
- * must not wait for ever.
+ * function that ends the turn. A turn ends by itself 3 minutes after it began: an exit must not
+ * wait for ever behind one that hangs.
  */
 export async function takeTurn(): Promise<() => void> {
   const before = lastTurn;
   let end!: () => void;
   lastTurn = new Promise((r) => (end = r));
-  let timer: NodeJS.Timeout | undefined;
-  await Promise.race([before, new Promise((r) => (timer = setTimeout(r, 3 * 60_000)))]);
-  clearTimeout(timer);
+  await before;
+  setTimeout(end, 3 * 60_000).unref();
   return end;
 }
 
@@ -161,7 +160,8 @@ export function ownTokens(chain: string, ca: string, bal: bigint | null): string
   if (bal === null) return undefined;
   let own = bal;
   for (const r of all()) {
-    if (r.status !== 'STOPPED' || (r.chain ?? 'robinhood') !== chain || r.ca?.toLowerCase() !== ca.toLowerCase()) continue;
+    // STOPPED, or the first leg of a ladder whose withdrawal stopped half-way.
+    if ((r.status !== 'STOPPED' && !r.leftoverWei) || (r.chain ?? 'robinhood') !== chain || r.ca?.toLowerCase() !== ca.toLowerCase()) continue;
     const waiting = sweepable(r, own);
     if (waiting > 0n) own -= waiting;
   }

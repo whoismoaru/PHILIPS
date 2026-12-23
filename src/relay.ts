@@ -277,11 +277,21 @@ async function tokenBalance(tokenAddress: string, ctx: ChainCtx): Promise<bigint
  * unwrap that failed. Each one therefore asks first whether the tokens this sale was given are
  * still there. Without it the next route sells the same amount again, out of the owner's own.
  */
-export async function unsoldGuard(tokenAddress: string, amountWei: bigint, ctx: ChainCtx): Promise<() => Promise<void>> {
+export async function unsoldGuard(tokenAddress: string, ctx: ChainCtx): Promise<() => Promise<void>> {
   const start = await tokenBalance(tokenAddress, ctx);
   return async () => {
-    if (start - (await tokenBalance(tokenAddress, ctx)) >= (amountWei * 9n) / 10n) throw new Error('already sold by an earlier route');
+    if ((await tokenBalance(tokenAddress, ctx)) < start) throw new Error('an earlier route already took some');
   };
+}
+
+/**
+ * How much of `asked` a finished sale really took, from its receipts: a pool that runs dry stops
+ * half-way and still succeeds. All of it when the receipts cannot be read.
+ */
+export async function soldAmount(tokenAddress: string, asked: bigint, txHashes: string[], ctx: ChainCtx): Promise<bigint> {
+  const receipts = await Promise.all(txHashes.map((h) => ctx.provider.getTransactionReceipt(h).catch(() => null)));
+  const out = -tokenMoved(receipts, tokenAddress, ctx.wallet.address);
+  return out > 0n && out < asked ? out : asked;
 }
 
 /**
@@ -390,7 +400,7 @@ export async function swapTokenToEthRobust(
   const [lifiOutEth, relayOutEth, unsold] = await Promise.all([
     lifiQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
     relayQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
-    unsoldGuard(tokenAddress, amountWei, ctx),
+    unsoldGuard(tokenAddress, ctx),
   ]);
   let lifiEthTried = false;
   const tryLifiEth = async () => {
@@ -537,7 +547,7 @@ export async function swapTokenToUsdgRobust(
           .catch(() => null)
       : Promise.resolve(null),
     relayQuoteOut(tokenAddress, usdgAddress, amountWei, ctx).catch(() => null),
-    unsoldGuard(tokenAddress, amountWei, ctx),
+    unsoldGuard(tokenAddress, ctx),
   ]);
   const bestOther = (uniOut ?? 0n) > (relayOut ?? 0n) ? (uniOut ?? 0n) : (relayOut ?? 0n);
   const lifiFirst = lifiPreferred(lifiOut ?? 0n, bestOther);

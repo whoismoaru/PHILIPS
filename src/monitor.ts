@@ -2,13 +2,13 @@ import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail, v3StillOpen } from './uniswap.js';
 import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf } from './chains.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
 import { ethers } from 'ethers';
 import * as store from './store.js';
 import * as alerts from './alerts.js';
 import * as journal from './journal.js';
 import * as v4store from './v4store.js';
-import { checkV4Status, v4Supported, v4OwnerOf } from './uniswapV4.js';
+import { checkV4Status, v4Supported, v4OwnerOf, v4Liquidity } from './uniswapV4.js';
 import { getEthUsd } from './screening.js';
 import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept } from './messages.js';
 import { readFileSync } from 'node:fs';
@@ -94,6 +94,7 @@ async function sweepLeftovers(bot: Telegraf) {
   if (Date.now() - lastSweepRun < SWEEP_EVERY_MS) return;
   lastSweepRun = Date.now();
   const seen = new Set<string>();
+  await reapDeadV4(); // first: it journals a close the bot died in from the record a sale below removes
   // Candidates are GENUINE leftovers only: STOPPED records, each with the amount its close
   // could not sell. Never the journal: it says which tokens were closed, not how much was
   // left, so for a day after every close the owner's own tokens were sold along with them.
@@ -118,7 +119,10 @@ async function sweepLeftovers(bot: Telegraf) {
         console.log(`[sweep] ${r.symbol} failed: its balance could not be read`);
         continue;
       }
-      const amt = store.sweepable(r, bal);
+      // No amount: a v4 close that never reported back. With the position still there nothing came
+      // out, and whatever came in since is the owner's.
+      const nothingOut = !r.leftoverWei && r.tokenId.startsWith('v4:') && (await v4Liquidity(cc, r.tokenId.slice(3))) > 0n;
+      const amt = nothingOut ? 0n : store.sweepable(r, bal);
       const age = Date.now() - (r.stoppedAt ?? 0);
       if (amt <= 0n || age > LEFTOVER_MAX_AGE_MS) {
         // Nothing left to recover: the balance was swept earlier or sold by hand. This
@@ -144,19 +148,23 @@ async function sweepLeftovers(bot: Telegraf) {
       const res = stableAddr
         ? await swapTokenToUsdgRobust(r.ca, amt, stableAddr, cc).then((x) => ({
             outEthWei: x.outWei,
+            txHashes: x.txHashes,
             route: x.route,
             unit: stableAsset!.symbol,
             dec: baseDecimalsOf(r.chain, r.baseKind),
           }))
         : await swapTokenToEthRobust(r.ca, amt, cc).then((x) => ({
             outEthWei: x.outEthWei,
+            txHashes: x.txHashes,
             route: x.route,
             unit: cc.nativeSymbol,
             dec: 18,
           }));
       // The leftover is recovered, so the STOPPED record has no reason to stay -- kept,
-      // it would pile up for good and be a sweep candidate every round.
-      forget();
+      // it would pile up for good and be a sweep candidate every round. Unless the pool ran dry.
+      const rest = amt - (await soldAmount(r.ca, amt, res.txHashes, cc));
+      if (rest > 0n) store.update(r.tokenId, { leftoverWei: rest.toString() });
+      else forget();
       endTurn();
       const tokenId = r.tokenId.replace('v4:', ''); // the prefix withdrawAndSell adds
       // The money only arrives NOW, long after the close entry was written. Without this
@@ -189,7 +197,6 @@ async function sweepLeftovers(bot: Telegraf) {
     }
   }
   await sweepStuckWeth(bot);
-  await reapDeadV4();
 }
 
 /**
@@ -423,7 +430,7 @@ async function tick(bot: Telegraf) {
       ) {
         journal.recordClose(rec, { reason: 'burned' });
         // The bot was closing it and lost track, so its tokens are unsold: keep it for the sweep.
-        if (rec.heldWei !== undefined) store.update(rec.tokenId, { status: 'STOPPED', stoppedAt: Date.now() });
+        if (rec.heldWei !== undefined || rec.leftoverWei) store.update(rec.tokenId, { status: 'STOPPED', stoppedAt: Date.now() });
         else store.remove(rec.tokenId);
       }
       /* any other error: skip this round */

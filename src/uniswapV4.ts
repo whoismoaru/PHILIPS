@@ -2,7 +2,7 @@ import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
 import { EXPLORER_HEADERS, mined, tokenMoved } from './chain.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
 import { sendTxNonceSafe, mapLimit, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
@@ -472,9 +472,9 @@ async function withdrawAndSell(
     txHash = tx.hash;
     rc = await mined(tx);
   } catch (e) {
-    // Reverted for certain: nothing came out. Anything less certain stays on record, and the sweep
-    // drops it by itself if nothing ever comes in.
-    if (ethers.isError(e, 'CALL_EXCEPTION')) store.remove(id);
+    // Nothing came out: on record it would take what the owner buys or withdraws next for its own.
+    // Gone or unreadable, it stays, and the sweep looks again.
+    if (ethers.isError(e, 'CALL_EXCEPTION') || (await v4StillOpen(cc, tokenIds)).length > 0) store.remove(id);
     throw e;
   }
   const out: Awaited<ReturnType<typeof withdrawAndSell>> = { txHash: rc?.hash ?? txHash };
@@ -497,7 +497,7 @@ async function withdrawAndSell(
         const r = base === 'ETH'
           ? await swapTokenToEthRobust(other, sell, cc)
           : await swapTokenToUsdgRobust(other, sell, stableOf(cc)!.addr, cc);
-        left -= sell;
+        left -= await soldAmount(other, sell, r.txHashes ?? [], cc);
         // The chain's real symbol (USDT on BSC), not the internal 'USDG' kind; route without its
         // '-usdg' suffix, which named the code path, not the asset.
         out.cashTxHashes = r.txHashes ?? [];

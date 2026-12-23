@@ -251,7 +251,7 @@ export async function swapExactInBest(
     relayQuoteOut(fromAddr, toAddr, amountInWei, ctx),
     withTimeout(lifiQuoteOut(fromAddr, toAddr, amountInWei, ctx), LIFI_TIMEOUT_MS),
     quoteV2(fromAddr, toAddr, amountInWei, ctx).catch(() => null),
-    unsoldGuard(fromAddr, amountInWei, ctx),
+    unsoldGuard(fromAddr, ctx),
   ]);
   const v2Out = v2?.out ?? 0n;
   const uniOut = uni?.out ?? 0n;
