@@ -6,6 +6,7 @@ import {
   maxEth,
   maxStable,
   sleep,
+  tokenGain,
   isGoneErr,
   isStaleFlow,
   parseAmt,
@@ -161,17 +162,6 @@ const HOLDINGS_CAND_MAX = 20;
 
 
 /**
- * Swap the ENTIRE token balance (not just the delta) to ETH, repeating until the
- * balance reaches zero. This covers leftovers from an earlier close, an RPC that has
- * not caught up, a Relay no-op, and partial swaps. Each pass swaps whatever full
- * balance remains.
- *
- * Using the full balance rather than only this position's proceeds is DELIBERATE
- * (confirmed by the owner, 1 Aug 2026): "close the position" means ending in ETH, not
- * keeping a bag. The side effect — a spot bag of the same token gets sold too — is
- * documented in the README.
- */
-/**
  * Wait until the RPC answering reads has the block holding `hash` (a FallbackProvider can
  * route a read to a member a block behind). Replaces fixed 1.5s "settle" sleeps: usually
  * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
@@ -188,13 +178,19 @@ async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
 /** The last tx hash written into a step's notes ("... (tx 0xabc…)"). */
 const lastTx = (notes: string[]): string | undefined => notes.join(' ').match(/0x[0-9a-fA-F]{64}/g)?.pop();
 
+/**
+ * Sell the tokens a close returned, repeating until none are left: a Relay no-op, a partial
+ * swap or an RPC that has not caught up each leave some for the next pass. The owner's own
+ * tokens of the same coin are never sold (`keepFloor`).
+ */
 async function sweepTokenToBase(
   otherAddr: string,
   otherC: ethers.Contract,
   base: BaseAsset,
   cc: ChainCtx,
   notes: string[],
-  keepFloor: bigint = 0n, // the token balance ALREADY held before the close, a spot bag, which must never be sold
+  keepFloor: bigint, // the token balance ALREADY held before the close, a spot bag, which must never be sold
+  returned: bigint, // what the withdrawal paid out, read from its own receipt
 ): Promise<{ baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint }> {
   let baseOut = 0n;
   const txHashes: string[] = [];
@@ -247,7 +243,9 @@ async function sweepTokenToBase(
     await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check
   }
   const finalTotal: bigint = await otherC.balanceOf(cc.wallet.address);
-  const leftoverWei = finalTotal > keepFloor ? finalTotal - keepFloor : 0n;
+  // No pass ever saw a token (`prev` untouched) although the withdrawal paid some out: every
+  // read came from an older block. They are left over, not sold.
+  const leftoverWei = finalTotal > keepFloor ? finalTotal - keepFloor : prev < 0n ? returned : 0n;
   return { baseOut, txHashes, leftover: leftoverWei > 0n, leftoverWei };
 }
 
@@ -1184,7 +1182,9 @@ function finalizeClose(
   // Journal exactly once, on the transition out of ACTIVE, to avoid a duplicate when
   // the close button is tapped again on an already-closed position.
   if (rec && rec.status === 'ACTIVE') journal.recordClose(rec, opts);
-  if (opts.keep) {
+  // `heldWei` on a position that is simply gone: the bot was closing it and lost track, so its
+  // tokens are still unsold.
+  if (opts.keep || (opts.reason === 'gone' && rec?.heldWei !== undefined)) {
     store.update(tokenId, {
       status: 'STOPPED',
       stoppedAt: Date.now(),
@@ -6702,13 +6702,15 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds.
     const [baseBefore, otherBefore, feeList] = await Promise.all([
       baseC.balanceOf(cc.wallet.address) as Promise<bigint>,
-      (otherC.balanceOf(cc.wallet.address) as Promise<bigint>).catch(() => 0n),
+      (otherC.balanceOf(cc.wallet.address) as Promise<bigint>).catch(() => null), // null, never 0: that would sell your own bag
       Promise.all(tokenIds.map((id) => getPositionDetail(id, cc).then((dd) => dd.feesBaseWei).catch(() => 0n))),
       ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg ladder (batched)…`), html).catch(() => {}),
     ]);
     const notes: string[] = [];
     const feesWei = feeList.reduce((a, b) => a + b, 0n);
-    notes.push(...(await executeRemoveBatch(tokenIds, cc)).notes);
+    store.update(tokenIds[0], { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) }); // one leg answers for the ladder
+    const removed = await executeRemoveBatch(tokenIds, cc);
+    notes.push(...removed.notes);
     // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
     // mark LIVE positions as closed and then delete their records — exactly what happened
     // on 28 Aug 2026.
@@ -6718,12 +6720,11 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
       );
     }
     await settled(cc, lastTx(notes));
-    const sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore).catch(() => ({
-      baseOut: 0n,
-      txHashes: [] as string[],
-      leftover: true,
-      leftoverWei: 0n,
-    }));
+    const returned = tokenGain(removed.receipts, otherAddr, cc.wallet.address);
+    const unsold = { baseOut: 0n, txHashes: [] as string[], leftover: returned > 0n, leftoverWei: returned }; // the monitor retries
+    const sw = otherBefore === null
+      ? unsold
+      : await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned).catch(() => unsold);
 
     let totalOut: bigint;
     if (base.wrappable) {
@@ -6814,6 +6815,15 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
   }
 }
 
+/**
+ * Park what a v4 close could not sell as the same STOPPED record a v3 close leaves, so the
+ * monitor sweeps that amount and no more. The id is prefixed because a v4 number can equal a
+ * live v3 position's.
+ */
+function parkV4Leftover(rec: Omit<store.PosRecord, 'fee' | 'status' | 'ca'> & { ca?: string }, leftover?: Partial<store.PosRecord>): void {
+  if (rec.ca && leftover) store.add({ ...rec, ...leftover, ca: rec.ca, tokenId: `v4:${rec.tokenId}`, fee: 0, status: 'STOPPED', stoppedAt: Date.now() });
+}
+
 /** Close a v4 ladder group in one batch (BURN x N + TAKE_PAIR in a single tx) plus an aggregate swap, journalled per leg. */
 async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.js').V4Record[]) {
   await ctx.answerCbQuery('Closing v4 ladder…');
@@ -6850,18 +6860,17 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
     legs.forEach((l, i) => {
       const share = i === legs.length - 1 ? r.baseOutWei - attributed : totalInit > 0n ? (r.baseOutWei * BigInt(l.entryBaseWei || '0')) / totalInit : 0n;
       attributed += share;
-      journal.recordClose(
-        {
-          tokenId: l.tokenId,
-          symbol: `${r.sym0}/${r.sym1}`,
-          ca: r.other,
-          chain: cc.key,
-          baseKind: v4Kind(cc, r.base),
-          openedAt: l.openedAt,
-          initialWethWei: l.entryBaseWei || '0',
-        },
-        { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId },
-      );
+      const rec = {
+        tokenId: l.tokenId,
+        symbol: `${r.sym0}/${r.sym1}`,
+        ca: r.other,
+        chain: cc.key,
+        baseKind: v4Kind(cc, r.base),
+        openedAt: l.openedAt,
+        initialWethWei: l.entryBaseWei || '0',
+      };
+      journal.recordClose(rec, { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId });
+      if (i === 0) parkV4Leftover(rec, r.leftover);
       v4store.removeV4(l.tokenId);
     });
     invalidateV4ListCache();
@@ -6887,6 +6896,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
         txHashes: [...(r.txHash ? [r.txHash] : []), ...(r.cashTxHashes ?? [])],
         baseSymbol: sym,
         native: r.base === 'ETH',
+        leftover: !!r.leftover,
       }),
       { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
     );
@@ -7056,12 +7066,14 @@ async function stopAndCashOut(
   // only sell what THIS position produced (the delta above it), never your bag.
   const [baseBefore, otherBefore, feesBaseWei] = await Promise.all([
     baseC.balanceOf(w.address) as Promise<bigint>,
-    (otherC.balanceOf(w.address) as Promise<bigint>).catch(() => 0n),
+    (otherC.balanceOf(w.address) as Promise<bigint>).catch(() => null), // null, never 0: that would sell your bag
     feesP,
   ]);
+  store.update(tokenId, { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) });
 
   const notes: string[] = [];
-  notes.push(...(await executeRemove(tokenId, cc)).notes);
+  const removed = await executeRemove(tokenId, cc);
+  notes.push(...removed.notes);
   await settled(cc, lastTx(notes)); // the collect must be visible before reading the balance
 
   const txHashes: string[] = [];
@@ -7070,14 +7082,15 @@ async function stopAndCashOut(
   //     a lagging RPC, and no-ops.
   // The NFT is already burned above: from here on NOTHING may throw, or the user sees only
   // a raw ERROR and never learns the position was withdrawn (losing the PnL with it).
+  const returned = tokenGain(removed.receipts, otherAddr, w.address);
   let sw: { baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint } = {
     baseOut: 0n,
     txHashes: [],
-    leftover: true, // a conservative default: assume something is left, so the monitor retries
-    leftoverWei: 0n,
+    leftover: returned > 0n, // a conservative default: assume all of it is left, so the monitor retries
+    leftoverWei: returned,
   };
   try {
-    sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore);
+    if (otherBefore !== null) sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned);
   } catch (e) {
     notes.push(`Cash-out failed: ${(e as Error).message.slice(0, 120)} — token held, the monitor will retry.`);
   }
@@ -7300,8 +7313,7 @@ async function execCloseV4(ctx: any) {
             `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
         );
       }
-      // Journal before we stop tracking it — without this /history and /pnl are blind to v4,
-      // and leftover v4 tokens never become sweep candidates (the ca lives only in the journal).
+      // Journal before we stop tracking it — without this /history and /pnl are blind to v4.
       if (r.base === 'ETH' || r.base === 'USDG') {
         const afterWei = await readBase();
         // ponytail: the ETH proceeds are the native balance delta, gas included, which keeps PnL conservative.
@@ -7324,6 +7336,7 @@ async function execCloseV4(ctx: any) {
         };
         measuredOut = measured;
         journal.recordClose(rec, { resultEthWei: measured, reason: 'cashed' });
+        parkV4Leftover(rec, r.leftover);
         // The card only means anything when both cost and result are measured; an untracked
         // v4 position (entry 0) would give a misleading PnL of +infinity.
         if (measured !== undefined && tracked?.entryBaseWei) {

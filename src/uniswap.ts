@@ -620,10 +620,11 @@ export async function executeAddBatch(
 export async function executeRemoveBatch(
   tokenIds: string[],
   ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[] }> {
+): Promise<{ notes: string[]; receipts: Array<ethers.TransactionReceipt | null> }> {
   const { positionManager, wallet } = ctx;
   const iface = positionManager.interface;
   const notes: string[] = [];
+  const receipts: Array<ethers.TransactionReceipt | null> = [];
   for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
     const chunk = tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL);
 
@@ -716,9 +717,10 @@ export async function executeRemoveBatch(
     notes.push(...built.legNotes);
     const tx = await sendTxNonceSafe(wallet as ethers.Wallet, await positionManager.multicall.populateTransaction(built.calls));
     const receipt = await tx.wait();
+    receipts.push(receipt);
     notes.push(`Batch close ${built.live} legs (tx ${receipt?.hash ?? tx.hash})`);
   }
-  return { notes };
+  return { notes, receipts };
 }
 
 export type PositionInfo = {
@@ -969,7 +971,7 @@ export async function removeLiquidityPct(
 export async function executeRemove(
   tokenId: string,
   ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[] }> {
+): Promise<{ notes: string[]; receipts: Array<ethers.TransactionReceipt | null> }> {
   const { positionManager, wallet } = ctx;
   const p = await positionManager.positions(tokenId);
   const liquidity: bigint = BigInt(p.liquidity);
@@ -1001,6 +1003,7 @@ export async function executeRemove(
       `Close position #${tokenId}${liquidity === 0n ? ' (empty → burn directly)' : ''} (tx ${receipt.hash})`,
       ...(unprotected ? [WITHDRAW_UNPROTECTED_NOTE(tokenId)] : []),
     ],
+    receipts: [receipt],
   };
 }
 

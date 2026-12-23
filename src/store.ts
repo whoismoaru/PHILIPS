@@ -44,6 +44,7 @@ export type PosRecord = {
   resultEthWei?: string; // the ETH received at stop, for the final PnL
   imported?: boolean; // found on chain rather than opened by the bot, so its entry is unknown
   leftoverWei?: string; // tokens from this position not yet cashed out; it caps what auto-sweep may sell, protecting a spot bag
+  heldWei?: string; // the owner's own balance of the token when the bot began closing (ownTokens); auto-sweep never sells below it
   /** The side deposited at open. Always 'base' since 16 Sep 2026 -- the token side was
    *  removed. 'token' is still READ so records written before then keep working. */
   side?: 'base' | 'token';
@@ -114,6 +115,18 @@ const mine = (r: PosRecord) => isMine(r.chain ?? 'robinhood', r.wallet);
 export const all = (): PosRecord[] => records.filter(mine);
 export const active = (): PosRecord[] => records.filter((r) => mine(r) && r.status === 'ACTIVE');
 export const get = (tokenId: string): PosRecord | undefined => records.find((r) => r.tokenId === tokenId && mine(r));
+
+/**
+ * How much of a token balance is the owner's own, read before a close: all of it except what
+ * earlier closes still have waiting for the sweep. Undefined when `bal` could not be read.
+ */
+export function ownTokens(chain: string, ca: string, bal: bigint | null): string | undefined {
+  if (bal === null) return undefined;
+  const waiting = all()
+    .filter((r) => r.status === 'STOPPED' && (r.chain ?? 'robinhood') === chain && r.ca?.toLowerCase() === ca.toLowerCase())
+    .reduce((a, r) => a + BigInt(r.leftoverWei ?? 0), 0n);
+  return (bal > waiting ? bal - waiting : 0n).toString();
+}
 
 /** Import a position found on chain rather than opened here. A no-op if it already exists. */
 export function addImported(rec: {

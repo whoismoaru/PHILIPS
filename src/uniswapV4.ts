@@ -3,9 +3,10 @@ import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
 import { EXPLORER_HEADERS } from './chain.js';
 import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
-import { sendTxNonceSafe, mapLimit } from './core.js';
+import { sendTxNonceSafe, mapLimit, tokenGain } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
+import { ownTokens, type PosRecord } from './store.js';
 
 const Q96 = 2n ** 96n;
 const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
@@ -431,6 +432,60 @@ function isTransferBlocked(e: unknown): boolean {
   return data.startsWith('0x90bfb865') && data.includes('a9059cbb');
 }
 
+/** What a cash-out could not sell, in the shape the monitor's sweep reads. */
+type Leftover = Pick<PosRecord, 'leftoverWei' | 'heldWei'>;
+
+const erc20Balance = (cc: ChainCtx, token: string): Promise<bigint> =>
+  new ethers.Contract(token, ['function balanceOf(address) view returns (uint256)'], cc.provider).balanceOf(cc.wallet.address);
+
+/** The owner's own balance before a close. null when unreadable, which must never block the exit. */
+const heldBefore = async (cc: ChainCtx, token: string | null): Promise<bigint | null> =>
+  token && token !== ethers.ZeroAddress ? erc20Balance(cc, token).catch(() => null) : null;
+
+/**
+ * Sell what a v4 withdrawal returned into its base, and only that. `held` is the balance from
+ * before the burn: the owner's own tokens of the same coin, which stay.
+ */
+async function cashOutV4(
+  cc: ChainCtx,
+  base: 'ETH' | 'USDG' | null,
+  other: string | null,
+  held: bigint | null,
+  rc: ethers.TransactionReceipt | null,
+): Promise<{ cashedOut?: string; cashTxHashes?: string[]; leftover?: Leftover }> {
+  const out: Awaited<ReturnType<typeof cashOutV4>> = {};
+  if (!base || !other) return out;
+  const returned = tokenGain([rc], other, cc.wallet.address);
+  let left = returned;
+  // With `held` unread the owner's tokens cannot be told apart yet: the sweep sells it later.
+  if (returned > 0n && held !== null) {
+    // Less than `returned` when the RPC is still on the block before the burn, or the token
+    // taxes its own transfers.
+    const unsold = async (): Promise<bigint> => {
+      const above = (await erc20Balance(cc, other)) - held;
+      return above < returned ? above : returned;
+    };
+    try {
+      const sell = await unsold();
+      if (sell > 0n) {
+        const r = base === 'ETH'
+          ? await swapTokenToEthRobust(other, sell, cc)
+          : await swapTokenToUsdgRobust(other, sell, stableOf(cc)!.addr, cc);
+        left -= sell;
+        // The chain's real symbol (USDT on BSC), not the internal 'USDG' kind; route without its
+        // '-usdg' suffix, which named the code path, not the asset.
+        out.cashTxHashes = r.txHashes ?? [];
+        out.cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-usdg\b/, '')}`;
+      }
+    } catch (e) {
+      console.log(`[cashout v4] swap failed, the token waits for the sweep: ${(e as Error).message.slice(0, 160)}`);
+      left = await unsold().catch(() => left); // a swap that reported a failure can still have landed
+    }
+  }
+  if (left > 0n) out.leftover = { leftoverWei: left.toString(), heldWei: ownTokens(cc.key, other, held) };
+  return out;
+}
+
 export async function closePositionV4(
   tokenId: string,
   cc: ChainCtx,
@@ -444,7 +499,7 @@ export async function closePositionV4(
   other?: string; // token non-base → jurnal & kandidat sweep
   cashedOut?: string;
   cashTxHashes?: string[];
-  leftover?: string;
+  leftover?: Leftover;
   unprotected?: boolean; // the burn was forced through without a price floor
   /** The symbol of a side that had to be FORFEITED because the token refuses transfers. */
   forfeited?: string;
@@ -464,7 +519,6 @@ export async function closePositionV4(
   const pTake = coder.encode(['address', 'address', 'address'], [pk.currency0, pk.currency1, cc.wallet.address]);
   const unlockData = coder.encode(['bytes', 'bytes[]'], [actions, [pBurn, pTake]]);
   const deadline = Math.floor(Date.now() / 1000) + 600;
-  const [sym0, sym1] = await Promise.all([tokenSymbol(pk.currency0, cc), tokenSymbol(pk.currency1, cc)]);
 
   // Pick the cash-out asset: an ETH pair gives ETH, a USDG pair gives USDG, anything else none.
   const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
@@ -479,6 +533,11 @@ export async function closePositionV4(
     base = 'USDG';
     other = isUsdg(pk.currency0) ? pk.currency1 : pk.currency0;
   }
+  const [sym0, sym1, held] = await Promise.all([
+    tokenSymbol(pk.currency0, cc),
+    tokenSymbol(pk.currency1, cc),
+    heldBefore(cc, other),
+  ]);
 
   // Simulation is MANDATORY (burn+take): a revert here cancels before a tx goes out.
   let payload = unlockData;
@@ -529,7 +588,7 @@ export async function closePositionV4(
     other?: string; // the non-base token address, used by the journal and as a sweep candidate
     cashedOut?: string;
     cashTxHashes?: string[];
-    leftover?: string;
+    leftover?: Leftover;
     unprotected?: boolean;
     forfeited?: string;
   } = {
@@ -540,26 +599,9 @@ export async function closePositionV4(
     other: other ?? undefined,
     unprotected: mins.unprotected,
     forfeited,
+    // Best-effort; on failure the token stays as a leftover, not lost.
+    ...(await cashOutV4(cc, base, other, held, rc)),
   };
-
-  // Cash out: swap the leftover token to base. Best-effort; on failure it stays as a leftover, not lost.
-  if (base && other && other !== ethers.ZeroAddress) {
-    try {
-      const erc = new ethers.Contract(other, ['function balanceOf(address) view returns (uint256)'], cc.provider);
-      const bal: bigint = await erc.balanceOf(cc.wallet.address);
-      if (bal > 0n) {
-        const r = base === 'ETH'
-          ? await swapTokenToEthRobust(other, bal, cc)
-          : await swapTokenToUsdgRobust(other, bal, stableOf(cc)!.addr, cc);
-        // The chain's real symbol (USDT on BSC), not the internal 'USDG' kind; route without its
-        // '-usdg' suffix, which named the code path, not the asset.
-        out.cashTxHashes = r.txHashes ?? [];
-        out.cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-usdg\b/, '')}`;
-      }
-    } catch (e) {
-      out.leftover = (e as Error).message.slice(0, 100); // token receh tetap di wallet (aman)
-    }
-  }
 
   // ETH base: Uniswap's fallback route yields WETH, so unwrap to native ETH and make
   // "everything to ETH" actually true (matching v3's stopAndCashOut).
@@ -648,7 +690,7 @@ export async function closeLadderV4(
   tokenIds: string[],
   cc: ChainCtx,
   opts: { dryRun: boolean },
-): Promise<{ dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; cashedOut?: string; cashTxHashes?: string[]; unprotected?: string[]; gone?: string[] }> {
+): Promise<{ dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; cashedOut?: string; cashTxHashes?: string[]; leftover?: Leftover; unprotected?: string[]; gone?: string[] }> {
   const pmAddr = V4_PM[cc.key];
   if (!pmAddr) throw new Error(`Uniswap v4 is not supported on ${cc.label}.`);
   const pm = new ethers.Contract(pmAddr, V4_WRITE_ABI, cc.wallet);
@@ -668,7 +710,7 @@ export async function closeLadderV4(
     base === 'USDG' && stableOf(cc)
       ? ((await new ethers.Contract(stableOf(cc)!.addr, ['function balanceOf(address) view returns (uint256)'], cc.provider).balanceOf(cc.wallet.address).catch(() => 0n)) as bigint)
       : ((await cc.provider.getBalance(cc.wallet.address).catch(() => 0n)) as bigint);
-  const beforeWei = await readBase();
+  const [beforeWei, held] = await Promise.all([readBase(), heldBefore(cc, other)]);
 
   // Legs that ALREADY vanished have to be filtered out first. BURN_POSITION on an id
   // that was never minted, or no longer is, reverts with 'NOT_MINTED', and since this
@@ -711,20 +753,8 @@ export async function closeLadderV4(
 
   const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(unlockData, deadline));
   const rc = await tx.wait();
-  let cashedOut: string | undefined;
-  let cashTxHashes: string[] = [];
   // Swap the whole token proceeds (aggregated across legs) to base in one go.
-  if (base && other && other !== ethers.ZeroAddress) {
-    try {
-      const erc = new ethers.Contract(other, ['function balanceOf(address) view returns (uint256)'], cc.provider);
-      const bal: bigint = await erc.balanceOf(cc.wallet.address);
-      if (bal > 0n) {
-        const r = base === 'ETH' ? await swapTokenToEthRobust(other, bal, cc) : await swapTokenToUsdgRobust(other, bal, stableOf(cc)!.addr, cc);
-        cashTxHashes = r.txHashes ?? [];
-        cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-usdg\b/, '')}`;
-      }
-    } catch { /* token receh tetap di wallet */ }
-  }
+  const cash = await cashOutV4(cc, base, other, held, rc);
   if (base === 'ETH') {
     try {
       const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
@@ -733,7 +763,7 @@ export async function closeLadderV4(
   }
   const afterWei = await readBase();
   const baseOutWei = afterWei > beforeWei ? afterWei - beforeWei : 0n;
-  return { txHash: rc?.hash ?? tx.hash, base, other: other ?? undefined, sym0, sym1, baseOutWei, cashedOut, cashTxHashes, unprotected: unprotectedIds, gone };
+  return { txHash: rc?.hash ?? tx.hash, base, other: other ?? undefined, sym0, sym1, baseOutWei, ...cash, unprotected: unprotectedIds, gone };
 }
 
 // Per-chain cache of the v4 list (short TTL): several commands (/status,

@@ -17,7 +17,7 @@ const baseDecimalsOf = (chain: string | undefined, kind: BaseKind | undefined): 
 export type JournalEntry = {
   tokenId: string;
   symbol: string;
-  ca?: string; // the token address, used to sweep tokens left unswapped
+  ca?: string; // the token address, so /portfolio and /swap know the tokens this bot has traded
   chain?: string;
   baseKind?: BaseKind; // the denomination of capital and proceeds; empty means weth, an older entry
   openedAt: number;
@@ -163,8 +163,8 @@ export function recordClose(
   // A result WITH a zero cost means the cost was never recorded (an untracked
   // position), not that it genuinely cost nothing. `resF - 0` would book the whole
   // cash-out as pure profit — three entries like that once added $662 of
-  // non-existent gains to /pnl. Record the proceeds (the money is real, and sweeps
-  // still need the ca), but leave PnL at zero so statsFor can recognise and skip it.
+  // non-existent gains to /pnl. Record the proceeds (the money is real), but leave PnL at
+  // zero so statsFor can recognise and skip it.
   const modalHilang = has && initF <= 0 && opts.reason !== 'recovery';
   const pnlEth = has && !modalHilang ? resF - initF : 0;
   const pnlPct = has && initF > 0 ? (pnlEth / initF) * 100 : 0;
@@ -187,7 +187,7 @@ export function recordClose(
   });
 }
 
-/** Unique token addresses (ca) from the last N journal entries, for leftover sweeps. */
+/** Unique token addresses (ca) from the last N journal entries: tokens this bot has traded. */
 export function recentTokens(limit = 80): Array<{ ca: string; chain?: string; symbol: string }> {
   const seen = new Set<string>();
   const out: Array<{ ca: string; chain?: string; symbol: string }> = [];
