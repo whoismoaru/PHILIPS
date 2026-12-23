@@ -76,10 +76,11 @@ assert.deepEqual(order, ['A starts', 'A ends', 'B starts', 'B ends']);
 // 5. A sale is made once. A route that ended in an error can have sold, so the next one looks first...
 let bal = 100n;
 const took: Record<string, unknown> = { '0xa': rc(move(TOKEN, ME, POOL, 60)) };
-const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal), getTransactionReceipt: async (h: string) => took[h] ?? null } } as unknown as Parameters<typeof unsoldGuard>[1];
-const unsold = await unsoldGuard(TOKEN, ctx);
-await unsold();
+const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal), getTransactionReceipt: async (h: string) => took[h] ?? null } } as unknown as Parameters<typeof unsoldGuard>[2];
+const unsold = await unsoldGuard(TOKEN, 50n, ctx);
 bal = 99n;
+await unsold(); // gas can come out of the same balance (Arc)
+bal = 90n;
 await assert.rejects(unsold(), /already took some/);
 // ...a pool that ran dry sold only part, and the rest is not forgotten...
 assert.equal(await soldAmount(TOKEN, 100n, ['0xa'], ctx), 60n);

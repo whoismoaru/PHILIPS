@@ -6,6 +6,7 @@ import {
   maxEth,
   maxStable,
   sleep,
+  settled,
   isGoneErr,
   isStaleFlow,
   parseAmt,
@@ -160,20 +161,6 @@ const HOLDINGS_CAND_MAX = 20;
 /** Run fn over items with a concurrency cap (to stay within RPC rate limits). */
 
 
-/**
- * Wait until the RPC answering reads has the block holding `hash` (a FallbackProvider can
- * route a read to a member a block behind). Replaces fixed 1.5s "settle" sleeps: usually
- * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
- */
-async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
-  if (!hash) return void (await sleep(1500));
-  const until = Date.now() + 2000;
-  while (Date.now() < until) {
-    const rc = await cc.provider.getTransactionReceipt(hash).catch(() => null);
-    if (rc && (await cc.provider.getBlockNumber().catch(() => 0)) >= rc.blockNumber) return;
-    await sleep(250);
-  }
-}
 /** The last tx hash written into a step's notes ("... (tx 0xabc…)"). */
 const lastTx = (notes: string[]): string | undefined => notes.join(' ').match(/0x[0-9a-fA-F]{64}/g)?.pop();
 
@@ -246,7 +233,7 @@ async function sweepTokenToBase(
       if (landed) continue; // the token moved, so measure again on the next pass
       break;
     }
-    if (left > 0n) await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check
+    await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check, and before the next close
   }
   // The balance has the last word only on tokens a pass has seen: with every read from before the
   // withdrawal (`prev` untouched), or none at all, what is left stays left.

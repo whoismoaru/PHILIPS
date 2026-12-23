@@ -277,10 +277,11 @@ async function tokenBalance(tokenAddress: string, ctx: ChainCtx): Promise<bigint
  * unwrap that failed. Each one therefore asks first whether the tokens this sale was given are
  * still there. Without it the next route sells the same amount again, out of the owner's own.
  */
-export async function unsoldGuard(tokenAddress: string, ctx: ChainCtx): Promise<() => Promise<void>> {
+export async function unsoldGuard(tokenAddress: string, amountWei: bigint, ctx: ChainCtx): Promise<() => Promise<void>> {
   const start = await tokenBalance(tokenAddress, ctx);
   return async () => {
-    if ((await tokenBalance(tokenAddress, ctx)) < start) throw new Error('an earlier route already took some');
+    // From 5% on. Less can be gas: Arc pays it in the USDC a buy spends.
+    if ((start - (await tokenBalance(tokenAddress, ctx))) * 20n >= amountWei) throw new Error('an earlier route already took some');
   };
 }
 
@@ -400,7 +401,7 @@ export async function swapTokenToEthRobust(
   const [lifiOutEth, relayOutEth, unsold] = await Promise.all([
     lifiQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
     relayQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
-    unsoldGuard(tokenAddress, ctx),
+    unsoldGuard(tokenAddress, amountWei, ctx),
   ]);
   let lifiEthTried = false;
   const tryLifiEth = async () => {
@@ -547,7 +548,7 @@ export async function swapTokenToUsdgRobust(
           .catch(() => null)
       : Promise.resolve(null),
     relayQuoteOut(tokenAddress, usdgAddress, amountWei, ctx).catch(() => null),
-    unsoldGuard(tokenAddress, ctx),
+    unsoldGuard(tokenAddress, amountWei, ctx),
   ]);
   const bestOther = (uniOut ?? 0n) > (relayOut ?? 0n) ? (uniOut ?? 0n) : (relayOut ?? 0n);
   const lifiFirst = lifiPreferred(lifiOut ?? 0n, bestOther);

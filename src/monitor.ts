@@ -9,6 +9,7 @@ import * as alerts from './alerts.js';
 import * as journal from './journal.js';
 import * as v4store from './v4store.js';
 import { checkV4Status, v4Supported, v4OwnerOf, v4Liquidity } from './uniswapV4.js';
+import { settled } from './core.js';
 import { getEthUsd } from './screening.js';
 import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept } from './messages.js';
 import { readFileSync } from 'node:fs';
@@ -163,6 +164,7 @@ async function sweepLeftovers(bot: Telegraf) {
       // The leftover is recovered, so the STOPPED record has no reason to stay -- kept,
       // it would pile up for good and be a sweep candidate every round. Unless the pool ran dry.
       const rest = amt - (await soldAmount(r.ca, amt, res.txHashes, cc));
+      await settled(cc, res.txHashes.at(-1)); // or the next close would still read the tokens just sold
       if (rest > 0n) store.update(r.tokenId, { leftoverWei: rest.toString() });
       else forget();
       endTurn();

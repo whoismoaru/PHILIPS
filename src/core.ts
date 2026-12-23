@@ -6,7 +6,7 @@ import * as walletStore from './walletStore.js';
 import * as solWallet from './solana/walletStore.js';
 import * as store from './store.js';
 import * as msg from './messages.js';
-import { CHAINS, getChain } from './chains.js';
+import { CHAINS, getChain, type ChainCtx } from './chains.js';
 
 /**
  * The shared floor every command module stands on: the bot instance, the HTML parse
@@ -155,6 +155,21 @@ export const isGoneErr = (e: unknown) =>
   );
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Wait until the RPC answering reads has the block holding `hash` (a FallbackProvider can
+ * route a read to a member a block behind). Replaces fixed 1.5s "settle" sleeps: usually
+ * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
+ */
+export async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
+  if (!hash) return void (await sleep(1500));
+  const until = Date.now() + 2000;
+  while (Date.now() < until) {
+    const rc = await cc.provider.getTransactionReceipt(hash).catch(() => null);
+    if (rc && (await cc.provider.getBlockNumber().catch(() => 0)) >= rc.blockNumber) return;
+    await sleep(250);
+  }
+}
 
 /**
  * Send a transaction, recovering from a NONCE collision. Back-to-back writes (a Permit2

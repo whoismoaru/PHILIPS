@@ -3,7 +3,7 @@ import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
 import { EXPLORER_HEADERS, mined, tokenMoved } from './chain.js';
 import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
-import { sendTxNonceSafe, mapLimit, sleep } from './core.js';
+import { sendTxNonceSafe, mapLimit, settled, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
 import * as store from './store.js';
@@ -508,6 +508,7 @@ async function withdrawAndSell(
       left = await unsold().catch(() => left); // a swap that reported a failure can still have landed
     }
   }
+  await settled(cc, out.cashTxHashes?.at(-1) ?? out.txHash); // or the next close would still read the tokens just sold
   out.leftover = left > 0n;
   if (left > 0n) store.update(id, { leftoverWei: left.toString() });
   else store.remove(id);
