@@ -488,7 +488,7 @@ async function withdrawAndSell(
     const above = (await erc20Balance(cc, other)) - (held ?? 0n);
     return above < returned ? above : returned;
   };
-  let left = returned;
+  let left = returned, seen = false;
   if (returned > 0n) {
     // The amount is known from here on: if the bot dies during the sale, what the owner buys next is not part of it.
     store.note(() => store.update(id, { leftoverWei: returned.toString() }));
@@ -500,6 +500,7 @@ async function withdrawAndSell(
         sell = await unsold();
       }
       if (sell > 0n) {
+        seen = true;
         const r = base === 'ETH'
           ? await swapTokenToEthRobust(other, sell, cc)
           : await swapTokenToUsdgRobust(other, sell, stableOf(cc)!.addr, cc);
@@ -511,10 +512,15 @@ async function withdrawAndSell(
       }
     } catch (e) {
       console.log(`[cashout v4] swap failed, the token waits for the sweep: ${(e as Error).message.slice(0, 160)}`);
-      left = await answered(unsold).catch(() => left); // a swap that reported a failure can still have landed
     }
   }
   await settled(cc, out.cashTxHashes?.at(-1) ?? out.txHash); // or the next close would still read the tokens just sold
+  // The wallet has the last word, once it has shown them: a swap that reported a failure can still
+  // have landed, and a token that taxes transfers may never have brought in all its receipt says.
+  if (seen && left > 0n) {
+    const now = await answered(unsold).catch(() => left);
+    if (now < left) left = now;
+  }
   out.leftover = left > 0n;
   if (left > 0n) store.update(id, { leftoverWei: left.toString() });
   else store.remove(id);
