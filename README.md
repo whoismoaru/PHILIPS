@@ -346,6 +346,10 @@ These are fixed in the code, on both chains:
 Price impact is measured against a trade one tenth the size on the same route, so the
 pool's own fee is not counted as impact.
 
+The most one buy or one LP may spend is yours to set, in `.env`: `MAX_ETH_PER_TX` in BNB,
+`MAX_STABLE_PER_TX` in USDT and `MAX_SOL_PER_TX` in SOL. `off` removes the limit. Selling,
+closing, bridging and withdrawing have none.
+
 ---
 
 ## Bridging

@@ -116,7 +116,8 @@ const originalCommand = bot.command.bind(bot);
 export const html = { parse_mode: 'HTML' as const };
 
 /**
- * The per-transaction limit. Turning it off has to be DELIBERATE, never a side effect.
+ * The per-transaction limit: the most one buy or one LP may spend. Selling and closing have none,
+ * an exit must always stay possible. Turning it off has to be DELIBERATE, never a side effect.
  *
  * An empty `.env` falls back to a sensible default. Empty used to mean unlimited, and
  * silently so: one mistyped line opened the whole wallet with nothing holding it back. To
@@ -124,20 +125,33 @@ export const html = { parse_mode: 'HTML' as const };
  */
 const DEFAULT_MAX_ETH = 0.1;
 const DEFAULT_MAX_STABLE = 250;
+const DEFAULT_MAX_SOL = 1;
 
-const parseCap = (raw: string, fallback: number): number => {
-  const v = raw.trim().toLowerCase();
+/** `undefined` is a .env without the line. Only the SOL one can be missing: it came later, and a bot set up before it goes on without. */
+export const parseCap = (raw: string | undefined, fallback: number): number => {
+  const v = raw?.trim().toLowerCase() ?? 'off';
   if (v === 'off' || v === 'none' || v === '0') return Infinity;
   const n = Number(v);
   return n > 0 ? n : fallback;
 };
 
-export const maxEth = parseCap(config.safety.maxEthPerTx, DEFAULT_MAX_ETH);
-export const maxStable = parseCap(config.safety.maxStablePerTx, DEFAULT_MAX_STABLE);
+/** One limit: how much, of what, and the line in .env that sets it. */
+export type Cap = { max: number; unit: string; env: string };
+export const CAPS: Record<'native' | 'stable' | 'sol', Cap> = {
+  native: { max: parseCap(config.safety.maxEthPerTx, DEFAULT_MAX_ETH), unit: 'BNB', env: 'MAX_ETH_PER_TX' },
+  stable: { max: parseCap(config.safety.maxStablePerTx, DEFAULT_MAX_STABLE), unit: 'USDT', env: 'MAX_STABLE_PER_TX' },
+  sol: { max: parseCap(config.safety.maxSolPerTx, DEFAULT_MAX_SOL), unit: 'SOL', env: 'MAX_SOL_PER_TX' },
+};
 
-/** The limit, labelled in the right asset for the chain (BNB, or USDT for a stablecoin base). */
-export const capLabelFor = (cap: number, sym: string) => (cap === Infinity ? 'unlimited' : `${cap} ${sym}`);
-export const maxEthLabel = capLabelFor(maxEth, 'BNB');
+export const capLabel = ({ max, unit }: Cap): string => `${max === Infinity ? 'unlimited' : max} ${unit}`;
+
+/**
+ * Why a buy or an LP of this size is refused, or null when it is within the limit. It names the
+ * knob: "lower the amount" alone leaves the owner guessing where a number they never chose came
+ * from. It is set in .env, not in /settings, which only displays it.
+ */
+export const overCap = (cap: Cap, amount: number): string | null =>
+  amount > cap.max ? `Above the ${capLabel(cap)}/tx limit. Lower the amount, or raise ${cap.env} in .env ('off' removes it) and restart.` : null;
 
 /** The position was burned, or never existed on chain: its NFT is gone. */
 /**

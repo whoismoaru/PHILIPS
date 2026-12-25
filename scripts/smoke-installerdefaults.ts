@@ -19,6 +19,10 @@ for (const key of ['TOKEN', 'UID_TG']) {
 }
 assert.ok(/\^https\?:\/\//.test(env), 'the RPC URL is no longer shape-checked');
 
+// The limits it asks for are the ones the bot reads.
+for (const key of readFileSync('src/config.ts', 'utf8').match(/MAX_\w+_PER_TX/g)!)
+  assert.match(env, new RegExp(`^${key}=\\$MAX`, 'm'), `${key} is not written to .env`);
+
 // The endpoint is written as BSC's, so it has to answer as BSC (chain id 56) first.
 assert.ok(/BSC_RPC_URL/.test(env), 'the BSC endpoint is no longer written');
 assert.ok(/check_bsc_rpc/.test(env) && /0x38/.test(sh), 'the endpoint is no longer checked to be a BSC one');

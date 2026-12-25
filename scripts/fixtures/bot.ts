@@ -100,7 +100,7 @@ export async function start(env: Record<string, string> = {}): Promise<void> {
   process.chdir(dir);
   Object.assign(process.env, {
     PHILIPS_HARNESS: '1', TELEGRAM_BOT_TOKEN: '1:test', TELEGRAM_ALLOWED_USER_ID: String(ME), PRIVATE_KEY: '0x' + '11'.repeat(32),
-    WALLET_SECRET: 'smoke-test-secret-smoke-test-secret', DRY_RUN: 'false', MAX_ETH_PER_TX: 'off', MAX_STABLE_PER_TX: 'off',
+    WALLET_SECRET: 'smoke-test-secret-smoke-test-secret', DRY_RUN: 'false', MAX_ETH_PER_TX: 'off', MAX_STABLE_PER_TX: 'off', MAX_SOL_PER_TX: 'off',
     BSC_RPC_URL: 'http://bsc.test', BSC_PRIVATE_RPC: '', SOLANA_ENABLED: 'true', SOLANA_RPC_URL: SOLANA_URL, JUP_API_KEY: '',
     GMGN_API_KEY: '', KRYSTAL_API_KEY: '',
     ...env,

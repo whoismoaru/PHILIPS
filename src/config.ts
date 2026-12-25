@@ -62,10 +62,11 @@ export const config = {
     privateKey: optional('PRIVATE_KEY', ''),
   },
   safety: {
-    maxEthPerTx: optional('MAX_ETH_PER_TX', ''), // empty means no limit (see index.ts)
-    // A separate limit for stablecoin bases (USDT), denominated in dollars rather
-    // than BNB. Empty means no limit.
+    // The most one buy or LP may spend, in BNB, in USDT and in SOL. What an empty one means is
+    // in core.ts.
+    maxEthPerTx: optional('MAX_ETH_PER_TX', ''),
     maxStablePerTx: optional('MAX_STABLE_PER_TX', ''),
+    maxSolPerTx: process.env.MAX_SOL_PER_TX,
     // A ceiling on one transaction's GAS COST, in that chain's native asset. 'off' or '0'
     // means no ceiling; empty falls back to the default in chains.ts. This is not a limit
     // on the transaction's own amount.

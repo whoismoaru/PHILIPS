@@ -35,7 +35,7 @@ assert.ok(/bot\.action\('addok'/.test(idx), 'the old Confirm button must stay re
 assert.ok(/await planThenOpen\(ctx, flow, /.test(idx), 'the deposit amount must trigger the open');
 assert.equal((idx.match(/await planThenOpen\(ctx, flow, /g) ?? []).length, 3,
   'every amount path, both rows of buttons and a typed number, must trigger the same thing');
-const plan = idx.slice(idx.indexOf('async function planThenOpen'), idx.indexOf('async function planThenOpen') + 1800);
+const plan = idx.slice(idx.indexOf('async function planThenOpen')).split('\n}\n')[0];
 // No confirmation card between the amount and the deposit: the plan is computed silently
 // so execAdd still has the range, the legs and the v4 leg list to work from.
 assert.ok(/renderPlanStep\(point, flow, false, true\)/.test(plan), 'the plan must be computed silently, not shown');

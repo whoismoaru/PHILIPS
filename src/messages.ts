@@ -938,9 +938,10 @@ export function msgPctPreset(
 /** The Buy Token prompt: four amounts (native coin) and four percentages in one line. */
 export function msgPresetMenu(evm: boolean, maxPerTx = '', lpShape: 'spot' | 'bidask' = 'spot', legs = ''): string {
   const shape = bold(lpShape === 'bidask' ? 'BID-ASK' : 'SPOT');
+  const limit = `Tx limit, to buy or LP: ${esc(maxPerTx)}`;
   const facts = evm
     ? [
-        `Tx limit: ${esc(maxPerTx)}`,
+        limit,
         'Gas: high, from the official RPC',
         `Swap slippage: 1%, retried at 2% then ${TRADE_LIMIT_PCT}% max`,
         `Price impact: max ${TRADE_LIMIT_PCT}% to buy, ${SELL_IMPACT_PCT}% to sell`,
@@ -948,6 +949,7 @@ export function msgPresetMenu(evm: boolean, maxPerTx = '', lpShape: 'spot' | 'bi
         `LP shape: ${shape}${lpShape === 'bidask' && legs ? `, legs ${esc(legs)}` : ''}`,
       ]
     : [
+        limit,
         `Slippage: ${TRADE_LIMIT_PCT}%`,
         `Price impact: max ${TRADE_LIMIT_PCT}% to buy, ${SELL_IMPACT_PCT}% to sell`,
         'Priority fee: high, from the official RPC',
