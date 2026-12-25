@@ -2,11 +2,18 @@ import { readFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { ownerOf } from './owner.js';
-import { baseDecimalsOf as evmDecimalsOf, getChain, CHAINS, type BaseKind } from './chains.js';
+import { baseDecimalsOf as evmDecimalsOf, getChain, type BaseKind } from './chains.js';
+import { RETIRED_CHAINS, chainOf, isSupported, retiredDecimals } from './retiredChains.js';
+
+/** Closed trades from removed chains can carry bases the bot no longer opens. */
+export type AnyBaseKind = BaseKind | 'usdg' | 'usdc';
 
 /** Solana entries are always booked in SOL (lamports, 9 decimals). */
-const baseDecimalsOf = (chain: string | undefined, kind: BaseKind | undefined): number =>
-  chain === 'solana' ? 9 : evmDecimalsOf(chain, kind);
+const baseDecimalsOf = (chain: string | undefined, kind: AnyBaseKind | undefined): number => {
+  if (chain === 'solana') return 9;
+  const key = chainOf({ chain });
+  return isSupported(key) ? evmDecimalsOf(key, kind as BaseKind | undefined) : retiredDecimals(kind);
+};
 
 /**
  * Closed-trade journal (append-only, its own file at `data/journal.jsonl`).
@@ -19,7 +26,7 @@ export type JournalEntry = {
   symbol: string;
   ca?: string; // the token address, used to sweep tokens left unswapped
   chain?: string;
-  baseKind?: BaseKind; // the denomination of capital and proceeds; empty means weth, an older entry
+  baseKind?: AnyBaseKind; // the denomination of capital and proceeds; empty means weth, an older entry
   openedAt: number;
   closedAt: number;
   initialWethWei: string;
@@ -154,8 +161,7 @@ export function recordClose(
   },
   opts: { resultEthWei?: bigint; reason: JournalEntry['reason']; groupId?: string },
 ): void {
-  // Decimals MUST come from chain config: USDG on Robinhood is 6, USDT on BSC is
-  // 18. Hardcoding "stable = 6" here once recorded 48 USDT as 48,000,000,000,000.
+  // Decimals MUST come from chain config: USDT on BSC is 18. Hardcoding "stable = 6" here once recorded 48 USDT as 48,000,000,000,000.
   const dec = baseDecimalsOf(rec.chain, rec.baseKind);
   const initF = Number(ethers.formatUnits(BigInt(rec.initialWethWei || '0'), dec));
   const has = opts.resultEthWei !== undefined;
@@ -193,7 +199,7 @@ export function recentTokens(limit = 80): Array<{ ca: string; chain?: string; sy
   const out: Array<{ ca: string; chain?: string; symbol: string }> = [];
   for (const e of readMine(limit)) {
     if (!e.ca) continue;
-    const key = `${e.chain ?? 'robinhood'}:${e.ca.toLowerCase()}`;
+    const key = `${chainOf(e)}:${e.ca.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ ca: e.ca, chain: e.chain, symbol: e.symbol });
@@ -204,10 +210,8 @@ export function recentTokens(limit = 80): Array<{ ca: string; chain?: string; sy
 /**
  * Book unit for an entry. 'weth' on BSC means BNB, not ETH.
  *
- * Taken from chain metadata rather than a special-case list. Only BSC used to be
- * excluded, so native HyperEVM trades (HYPE) were recorded as 'ETH' and merged
- * into another chain's ETH book. 'usdc' was missed too and fell through to the
- * native branch, making USDC trades read as ETH or BNB.
+ * A removed chain keeps its own coin's name: an old ETH trade booked as BNB would be valued
+ * at the wrong price.
  */
 export function unitOf(chain?: string, baseKind?: JournalEntry['baseKind']): string {
   if (chain === 'solana') return 'SOL';
@@ -215,7 +219,8 @@ export function unitOf(chain?: string, baseKind?: JournalEntry['baseKind']): str
   if (bk === 'usdg') return 'USDG';
   if (bk === 'usdt') return 'USDT';
   if (bk === 'usdc') return 'USDC';
-  return CHAINS[chain ?? 'robinhood']?.nativeSymbol ?? 'ETH';
+  const key = chainOf({ chain });
+  return isSupported(key) ? getChain(key).nativeSymbol : (RETIRED_CHAINS[key]?.nativeSymbol ?? 'ETH');
 }
 
 /** One PnL book = one denomination (ETH / BNB / USDG / USDT). */
@@ -240,7 +245,7 @@ const FLAT_EPS: Record<string, number> = {
  * Units missing from the table get a near-zero threshold, NOT 0.1.
  *
  * The old fallback of 0.1 was applied as-is to any unlisted native unit — on HYPE
- * (~$83) that quietly stamped every trade under +/-$8.36 as "break-even" and
+ * (~$83, a chain since removed) that quietly stamped every trade under +/-$8.36 as "break-even" and
  * dropped it from W/L, winrate and the trade count. Miscounting dust as a trade is
  * far cheaper than erasing a real trade, so unknown units are let through to
  * scoring.
@@ -328,7 +333,7 @@ export function statsFor(sinceMs = 0, chain?: string, usdOf?: (unit: string) => 
   const all = read(Number.MAX_SAFE_INTEGER).filter(
     (e) =>
       (e.closedAt ?? 0) >= sinceMs &&
-      (!chain || (e.chain ?? 'robinhood') === chain) &&
+      (!chain || chainOf(e) === chain) &&
       // Only trades from the wallet IN USE. An entry without an owner stamp is
       // treated as someone else's; mixing them makes PnL lie after a wallet swap.
       ownedByMe(e),
@@ -460,7 +465,7 @@ const LADDER_GAP_MS = 30_000;
  * opposite sides of a bucket boundary.
  */
 function groupOf<T extends { e: JournalEntry }>(items: T[]): T[][] {
-  const keyOf = (x: T) => `${x.e.chain ?? 'robinhood'}|${(x.e.ca ?? x.e.symbol).toLowerCase()}`;
+  const keyOf = (x: T) => `${chainOf(x.e)}|${(x.e.ca ?? x.e.symbol).toLowerCase()}`;
   const ordered = [...items].sort(
     (a, b) => keyOf(a).localeCompare(keyOf(b)) || a.e.closedAt - b.e.closedAt,
   );
@@ -505,16 +510,15 @@ export const monthStartMs = (days = 30): number => (wibDay(Date.now()) - (days -
 
 /**
  * Chains with history in the journal, most trades first. Used for the /pnl chain
- * picker — built from DATA rather than a hardcoded list, so a new chain (Base,
- * say) appears on its own the moment it has a first trade, and a retired one
- * ('stable') keeps its history visible.
+ * picker — built from DATA rather than a hardcoded list, so a removed chain keeps its
+ * history visible.
  */
 export function chainsWithHistory(): Array<{ key: string; trades: number }> {
   const me = currentWallet();
   const n = new Map<string, number>();
   for (const e of read(Number.MAX_SAFE_INTEGER)) {
     if (me && !ownedByMe(e)) continue; // the chain bubbles follow whichever wallet is in use
-    const k = e.chain ?? 'robinhood';
+    const k = chainOf(e);
     n.set(k, (n.get(k) ?? 0) + 1);
   }
   return [...n.entries()]

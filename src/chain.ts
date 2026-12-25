@@ -26,26 +26,6 @@ export const FACTORY_ABI = [
   'function getPool(address tokenA, address tokenB, uint24 fee) view returns (address)',
 ];
 
-// ── Velodrome Slipstream (CL): a Uniswap v3 fork where `fee` becomes `tickSpacing` ──
-// Pools are identified by tick spacing rather than a fee tier. The tick spacing is kept in
-// the same `fee` slot (the parameter keeps that name on purpose), so the whole
-// getPool/positions/mint pipeline passes through unchanged. The real differences: the type
-// is int24, and mint carries a trailing `sqrtPriceX96`, set to 0 for an existing pool.
-export const FACTORY_ABI_SLIP = [
-  'function getPool(address tokenA, address tokenB, int24 fee) view returns (address)',
-];
-
-export const POSITION_MANAGER_ABI_SLIP = [
-  'function balanceOf(address owner) view returns (uint256)',
-  'function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)',
-  'function positions(uint256 tokenId) view returns (uint96 nonce, address operator, address token0, address token1, int24 fee, int24 tickLower, int24 tickUpper, uint128 liquidity, uint256 feeGrowthInside0LastX128, uint256 feeGrowthInside1LastX128, uint128 tokensOwed0, uint128 tokensOwed1)',
-  'function mint((address token0, address token1, int24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline, uint160 sqrtPriceX96)) payable returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
-  'function decreaseLiquidity((uint256 tokenId, uint128 liquidity, uint256 amount0Min, uint256 amount1Min, uint256 deadline)) payable returns (uint256 amount0, uint256 amount1)',
-  'function collect((uint256 tokenId, address recipient, uint128 amount0Max, uint128 amount1Max)) payable returns (uint256 amount0, uint256 amount1)',
-  'function burn(uint256 tokenId) payable',
-  'function multicall(bytes[] data) payable returns (bytes[] results)',
-];
-
 export const POSITION_MANAGER_ABI = [
   'function balanceOf(address owner) view returns (uint256)',
   'function tokenOfOwnerByIndex(address owner, uint256 index) view returns (uint256)',
@@ -97,12 +77,8 @@ export async function approveExact(
 }
 
 /**
- * Headers for the explorer API (Blockscout).
- *
- * Without a User-Agent, Robinhood's Blockscout answers 403 -- bot protection, not a slow
- * indexer. For months that read as "the indexer is struggling" and made /positions warn
- * that its list might be incomplete. Proven on 29 Aug 2026: the same request, one header
- * added, 403 became 200.
+ * Headers for public HTTP data sources (DexScreener). Several sit behind bot protection
+ * that answers 403 to a request without a User-Agent, which reads as missing data.
  */
 export const EXPLORER_HEADERS = {
   accept: 'application/json',

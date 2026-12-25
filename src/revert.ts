@@ -5,7 +5,7 @@
  * v4 periphery are not, so their reverts arrive as "unknown custom error" with the reason
  * sitting in hex that nobody reads -- and the hex is then truncated to fit the card.
  *
- * On 23 Sep 2026 every v4 add on Robinhood failed with
+ * On 23 Sep 2026 every v4 add failed with
  * data="0xd81b2f2e00000000…6ab30c50". That is AllowanceExpired(1790118992): the Permit2
  * approval had run out at 06:16 WIB. The card said "unknown custom error" and the number
  * that explained everything was right there in the payload.

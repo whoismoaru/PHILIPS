@@ -91,7 +91,7 @@ async function simulateSellPath(
 
 /**
  * Anti-anomaly token screening before providing LP.
- * Data sources: Blockscout (Robinhood Chain's official explorer) plus DexScreener.
+ * Data sources: DexScreener, GoPlus, GMGN, InsightX and on-chain reads.
  * All of it is heuristic — NOT a safety guarantee, but it catches common scam shapes.
  */
 
@@ -107,9 +107,6 @@ export type ScreenResult = {
   verified: boolean | null;
   isProxy: boolean | null;
   holdersCount: number | null;
-  top1Pct: number | null;
-  top10Pct: number | null;
-  top1IsContract: boolean;
   liquidityUsd: number | null;
   volume24h: number | null;
   buys24h: number | null;
@@ -121,14 +118,13 @@ export type ScreenResult = {
   renounced: boolean | null; // null means undeterminable: no owner(), or the RPC failed
   gmgn: GmgnExtra | null; // gap filler from GMGN; null means it was not called, or it failed
   insightx: InsightXMetrics | null; // InsightX holder clusters; null means the chain is unsupported, or it failed
-  goplus: GoPlusInfo | null; // the BSC patch, for a chain with no Blockscout; null means unused, or failed
-  scamFlag: boolean; // the explorer has flagged this token as a scam
+  goplus: GoPlusInfo | null; // holders, verification, proxy; null means it failed
   sellPath: SellStatus; // a simulated sell path, to test exit liquidity
   flags: Flag[];
   verdict: 'AMAN' | 'HATI-HATI' | 'BAHAYA';
 };
 
-// Per-URL cache for off-chain reads (Blockscout/DexScreener). Screening data is
+// Per-URL cache for off-chain reads (DexScreener). Screening data is
 // advisory and does not change second to second, so running /add on the same token
 // again is instant. The sell path (on-chain quoter) does NOT go through here and
 // stays live.
@@ -199,89 +195,32 @@ export async function screenToken(
 ): Promise<ScreenResult> {
   const addr = ethers.getAddress(tokenAddress);
   const flags: Flag[] = [];
-  const bs = ctx.blockscout; // null means no explorer is available, as on BSC
 
   // Fire every request at once, including the on-chain sell-path simulation.
-  const [tokenInfo, holders, contract, dex, sell, renounced, gmgn, insightx, goplus, counters] = await Promise.all([
-    bs ? fetchJson(`${bs}/tokens/${addr}`) : Promise.resolve(null),
-    bs ? fetchJson(`${bs}/tokens/${addr}/holders`) : Promise.resolve(null),
-    bs ? fetchJson(`${bs}/smart-contracts/${addr}`) : Promise.resolve(null),
+  const [dex, sell, renounced, gmgn, insightx, goplus] = await Promise.all([
     fetchJson(`${DEXSCREENER}/${addr}`),
     simulateSellPath(addr, ctx),
     readRenounced(addr, ctx),
     gmgnExtra(addr, ctx.key).catch(() => null), // fail-open: data tambahan
     insightxMetrics(addr, ctx.key).catch(() => null), // fail-open: klaster holder
-    goplusInfo(addr, ctx.key).catch(() => null), // fail-open: penambal BSC
-    bs ? fetchJson(`${bs}/tokens/${addr}/counters`) : Promise.resolve(null),
+    goplusInfo(addr, ctx.key).catch(() => null), // fail-open
   ]);
   if (sell.flag) flags.push(sell.flag);
 
   const dexBase = (dex?.pairs ?? []).find(
     (p: any) => p.chainId === ctx.dexKey && (p.baseToken?.address || '').toLowerCase() === addr.toLowerCase(),
   )?.baseToken;
-  const name = tokenInfo?.name ?? dexBase?.name ?? 'Unknown';
-  const symbol = tokenInfo?.symbol ?? dexBase?.symbol ?? '???';
-  // Total holders: /counters is fresher than the token payload (5311 against 5223
-  // measured on the same CA); GoPlus fills in for BSC, which has no explorer.
-  const holdersCount =
-    (counters?.token_holders_count ? Number(counters.token_holders_count) : null) ??
-    (tokenInfo?.holders_count ? Number(tokenInfo.holders_count) : null) ??
-    goplus?.holderCount ??
-    null;
-  // transfers_count from /counters is DELIBERATELY unused: it reported 44,604
-  // lifetime transfers for a 20-hour-old token that logged ~80,000 swaps over the
-  // same period — a figure corroborated independently by DexScreener AND
-  // GeckoTerminal. Its index lags; showing it means showing a wrong number.
-  // The explorer also flags contracts reported as scams. That field already rides
-  // along in the payload we fetch — no extra call, and it had simply been discarded.
-  const scamFlag = tokenInfo?.reputation === 'scam' || tokenInfo?.is_scam === true;
-  if (scamFlag) flags.push({ level: 'BAHAYA', msg: 'Explorer flags this contract as a SCAM' });
-  const totalSupply = tokenInfo?.total_supply ? BigInt(tokenInfo.total_supply) : null;
+  const name = dexBase?.name ?? 'Unknown';
+  const symbol = dexBase?.symbol ?? '???';
+  const holdersCount = goplus?.holderCount ?? null;
 
-  // --- Contract verification ---
-  let verified: boolean | null = null;
-  // null means CANNOT BE DETERMINED. It used to default to `false` and stay that way
-  // on chains without an explorer, so BSC always printed 'Proxy: ✅ No' with no
-  // evidence behind it — exactly the lie-in-the-safe-direction this card forbids.
-  let isProxy: boolean | null = null;
-  if (contract) {
-    verified = Boolean(contract.source_code || contract.is_verified || contract.is_fully_verified);
-    isProxy = Boolean(
-      contract.proxy_type ||
-        (Array.isArray(contract.implementations) && contract.implementations.length > 0) ||
-        /proxy/i.test(contract.name ?? ''),
-    );
-  } else {
-    // With no explorer (BSC) the answer comes from GoPlus; if that is empty too, null.
-    verified = bs ? false : (goplus?.verified ?? null);
-    isProxy = goplus?.isProxy ?? null;
-  }
+  // null means CANNOT BE DETERMINED, and must never default to `false`: that would print
+  // 'Proxy: ✅ No' with no evidence behind it, the lie-in-the-safe-direction this card forbids.
+  const verified = goplus?.verified ?? null;
+  const isProxy = goplus?.isProxy ?? null;
   if (verified === false) flags.push({ level: 'HATI-HATI', msg: 'Contract is NOT verified (source code unavailable)' });
   if (isProxy) flags.push({ level: 'INFO', msg: 'Upgradeable contract (proxy): the dev can change its logic' });
 
-  // --- Holder concentration ---
-  let top1Pct: number | null = null;
-  let top10Pct: number | null = null;
-  let top1IsContract = false;
-  const items: any[] = holders?.items ?? [];
-  if (items.length > 0 && totalSupply && totalSupply > 0n) {
-    const val = (h: any) => {
-      try {
-        return BigInt(h.value ?? '0');
-      } catch {
-        return 0n;
-      }
-    };
-    top1IsContract = Boolean(items[0]?.address?.is_contract);
-    top1Pct = Number((val(items[0]) * 10000n) / totalSupply) / 100;
-    const sum10 = items.slice(0, 10).reduce((a, h) => a + val(h), 0n);
-    top10Pct = Number((sum10 * 10000n) / totalSupply) / 100;
-
-    // Top-10 concentration is handled below, where GMGN's cleaner figure is
-    // available; this only catches a SINGLE wallet holding the majority.
-    if (top1Pct > 50 && !top1IsContract)
-      flags.push({ level: 'BAHAYA', msg: `One wallet holds ${top1Pct.toFixed(1)}% of supply` });
-  }
   if (holdersCount !== null && holdersCount < 30)
     flags.push({ level: 'HATI-HATI', msg: `Very few holders (${holdersCount})` });
 
@@ -342,13 +281,10 @@ export async function screenToken(
     flags.push({ level: 'HATI-HATI', msg: 'No market or liquidity data on DexScreener' });
   }
 
-  // Top-10 wallet concentration. Checked HERE rather than in the Blockscout holders
-  // block because GMGN's number only exists after the await above — and GMGN's is the
-  // one the card uses: Blockscout counts the pool contract as a 'holder', which sends
-  // the percentage soaring (41.27% against 16.72% on the same CA). The 50% threshold
-  // means CAUTION: LP is still allowed, the verdict just drops to "SAFE TO LP
-  // (Moderate Risk)" so the decision stays with the user.
-  const top10Concentration = gmgn?.top10Pct ?? top10Pct;
+  // Top-10 wallet concentration, from GMGN. The 50% threshold means CAUTION: LP is still
+  // allowed, the verdict just drops to "SAFE TO LP (Moderate Risk)" so the decision stays
+  // with the user.
+  const top10Concentration = gmgn?.top10Pct ?? null;
   if (top10Concentration !== null && top10Concentration >= 50) {
     flags.push({
       level: 'HATI-HATI',
@@ -357,7 +293,7 @@ export async function screenToken(
   }
 
   // Being blind is NOT the same as being safe. Flags are only added when data EXISTS
-  // and looks bad; if the sources go quiet (no Blockscout on BSC, GMGN rate-limited),
+  // and looks bad; if the sources go quiet (GMGN rate-limited, GoPlus down),
   // every one of those checks passes without a sound and the verdict reads "SAFE TO
   // LP" — when in fact nothing was checked. Downgrade the verdict and name what could
   // not be read, so the user decides knowing they are blind.
@@ -381,9 +317,6 @@ export async function screenToken(
     verified,
     isProxy,
     holdersCount,
-    top1Pct,
-    top10Pct,
-    top1IsContract,
     liquidityUsd,
     volume24h,
     buys24h,
@@ -396,7 +329,6 @@ export async function screenToken(
     gmgn,
     insightx,
     goplus,
-    scamFlag,
     sellPath: sell.status,
     flags,
     verdict: worst(flags),
@@ -471,19 +403,16 @@ export async function getEthUsd(
     }
     return best;
   };
-  // 1) The CHAIN-SCOPED endpoint returns only this chain's pairs, which avoids
-  //    address collisions. OP-stack WETH (0x4200..0006) is identical on Base, Ink and
-  //    Soneium, and the cross-chain tokens/ endpoint squeezes a small chain's pair
-  //    (Ink) out of the list, leaving a null price. Chain-scoped avoids that.
+  // 1) The CHAIN-SCOPED endpoint returns only this chain's pairs, which avoids address
+  //    collisions between chains.
   const scoped = await fetchJson(`https://api.dexscreener.com/token-pairs/v1/${ctx.dexKey}/${wethAddress}`);
   let best = pick(Array.isArray(scoped) ? scoped : (scoped?.pairs ?? []));
-  // 2) Fallback: the older tokens/ endpoint, filtered by dexKey (Robinhood, say,
-  //    which is absent from token-pairs/v1). Keeps chains that already worked working.
+  // 2) Fallback: the older tokens/ endpoint, filtered by dexKey.
   if (best === null) {
     const dex = await fetchJson(`${DEXSCREENER}/${wethAddress}`);
     best = pick((dex?.pairs ?? []).filter((p: any) => p.chainId === ctx.dexKey));
   }
-  // FALLBACK: DexScreener empty or down -> GMGN (supported chains: robinhood/bsc/base).
+  // FALLBACK: DexScreener empty or down -> GMGN.
   if (best === null) {
     const g = await gmgnPrice(wethAddress, ctx.key).catch(() => null);
     if (g && g.priceUsd > 0) best = g.priceUsd;
@@ -500,7 +429,7 @@ export async function getEthUsd(
  * safety claim — precisely the kind of lie that walks people into the wrong token.
  *
  * Real sources today: DexScreener (price, MC, liquidity, volume, pool age),
- * Blockscout (holders, concentration, verification), and on-chain reads (owner() for
+ * GoPlus (holders, verification), GMGN (concentration, taxes), and on-chain reads (owner() for
  * renounced, the sell-path simulation for honeypots). The rest has no source on this
  * chain yet.
  */
@@ -541,9 +470,7 @@ export function formatScreen(
             ? null
             : !gp.honeypot;
 
-  // Top 10: PREFER GMGN. Blockscout's figure counts the pool contract as a 'holder'
-  // and runs high (41.27% measured against 16.72% on the same CA).
-  const top10 = g?.top10Pct != null ? g.top10Pct : s.top10Pct;
+  const top10 = g?.top10Pct ?? null;
   const top10Line =
     top10 === null ? UNK : `${pct(top10)} ${top10 >= 50 ? '🔴 (high whale risk)' : top10 >= 20 ? '⚠️ (moderate whale risk)' : '✅'}`;
   const verified = s.verified !== null ? s.verified : (g?.openSource ?? gp?.verified ?? null);

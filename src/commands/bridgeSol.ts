@@ -26,12 +26,12 @@ import { solUsd } from '../solana/holdings.js';
 import { getEthUsd } from '../screening.js';
 
 /** Gas actually burned by these EVM transactions, in dollars. null when unreadable. */
-export async function evmGasUsd(cc: ChainCtx, hashes: string[]): Promise<number | null> {
+async function evmGasUsd(cc: ChainCtx, hashes: string[]): Promise<number | null> {
   try {
     let wei = 0n;
     for (const rc of await Promise.all(hashes.map((h) => cc.provider.getTransactionReceipt(h)))) if (rc) wei += rc.gasUsed * (rc.gasPrice ?? 0n);
     if (wei === 0n) return null;
-    const px = cc.hasWethBase ? await getEthUsd(cc.wethAddress, cc).catch(() => null) : 1;
+    const px = await getEthUsd(cc.wethAddress, cc).catch(() => null);
     return px ? Number(ethers.formatEther(wei)) * px : null;
   } catch {
     return null;
@@ -52,9 +52,8 @@ async function solGasUsd(sigs: string[]): Promise<number | null> {
 }
 
 /**
- * /bridge between an EVM chain and Solana, through Relay (the only provider that quoted
- * all four directions Robinhood/BSC <-> Solana on 24 Sep 2026; LI.FI has no Robinhood).
- * Same rules as the EVM bridge: it goes the moment the amount is set, refused above the
+ * /bridge between BSC and Solana, through Relay. One of the least reversible money paths
+ * here: once sent, only another bridge brings the funds back. It goes the moment the amount is set, refused above the
  * 3% impact limit, one in flight per user.
  */
 
@@ -77,8 +76,7 @@ export const clearSolBridge = (uid: number): void => void flows.delete(uid);
 /** EVM chains Relay carries to and from Solana. */
 export function solBridgeChains(): ChainCtx[] {
   if (!config.solana.enabled || !solWallet.address()) return [];
-  // Every enabled EVM chain Relay carries; Arc is the one it does not.
-  return Object.values(CHAINS).filter((c) => c.key !== 'arc');
+  return Object.values(CHAINS);
 }
 
 const baseOf = (cc: ChainCtx, kind: BaseKind) => cc.bases.find((b) => b.kind === kind)!;
@@ -113,7 +111,7 @@ async function relayQuote(cc: ChainCtx, dir: Dir, kind: BaseKind, amount: bigint
  * Wait for Relay to report the fill on the destination chain: up to 90s, since most land
  * in seconds. false means not confirmed yet, not failed.
  */
-export async function relayFilled(originTx: string): Promise<boolean> {
+async function relayFilled(originTx: string): Promise<boolean> {
   for (let i = 0; i < 30; i++) {
     const j: any = await fetch(`https://api.relay.link/requests/v2?hash=${originTx}`, { signal: AbortSignal.timeout(8_000) })
       .then((r) => r.json())

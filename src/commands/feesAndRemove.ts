@@ -2,9 +2,9 @@ import { Markup } from 'telegraf';
 import { ethers } from 'ethers';
 import { config } from '../config.js';
 import { bot, html, editProgress, mapLimit, POS_CARD_CONCURRENCY } from '../core.js';
-import { ctxOf, CHAINS } from '../chains.js';
+import { ctxOf, CHAINS, DEFAULT_CHAIN } from '../chains.js';
 import { getPositionDetail, collectFeesOnly, removeLiquidityPct } from '../uniswap.js';
-import { listPositionsV4, collectFeesV4, invalidateV4ListCache } from '../uniswapV4.js';
+import { v4BaseDecimals, v4BaseSymbol, listPositionsV4, collectFeesV4, invalidateV4ListCache } from '../uniswapV4.js';
 import * as store from '../store.js';
 import * as pctPresets from '../pctPresets.js';
 import * as msg from '../messages.js';
@@ -53,16 +53,17 @@ async function unclaimedList(): Promise<Claimable[]> {
         const ps = await listPositionsV4(cc);
         return ps.map((p): Claimable | null => {
           if (p.feesBaseWei === null || p.feesBaseWei <= 0n) return null;
-          // v4 fees are already valued in the pair's base; USDG is 6-dec, ETH 18.
-          const dec = p.base === 'USDG' ? 6 : 18;
+          // v4 fees are already valued in the pair's base.
+          const dec = v4BaseDecimals(cc, p.base);
+          const baseSym = v4BaseSymbol(cc, p.base);
           const amt = Number(ethers.formatUnits(p.feesBaseWei, dec));
           return {
             id: p.tokenId,
             chainKey: cc.key,
             // The token, not the pair: the base side is the same on every row and
             // says nothing about which position this is.
-            symbol: p.base && p.sym0 === p.base ? p.sym1 : p.base && p.sym1 === p.base ? p.sym0 : `${p.sym0}/${p.sym1}`,
-            label: `${amt.toFixed(dec >= 18 ? 5 : 2)} ${p.base ?? ''}`.trim(),
+            symbol: baseSym && p.sym0 === baseSym ? p.sym1 : baseSym && p.sym1 === baseSym ? p.sym0 : `${p.sym0}/${p.sym1}`,
+            label: `${amt.toFixed(dec >= 18 ? 5 : 2)} ${baseSym}`.trim(),
             base: amt,
             v4: true,
           };
@@ -163,7 +164,7 @@ bot.action(/^claim:(\d+)$/, async (ctx: any) => {
   claiming.add(tag);
   await ctx.answerCbQuery();
   const rec = store.active().find((r) => r.tokenId === id);
-  return doClaim(ctx, 'v3', rec?.chain ?? ctxOf(rec ?? ({} as any)).key, id);
+  return doClaim(ctx, 'v3', rec?.chain ?? DEFAULT_CHAIN, id);
 });
 
 // ---------- Partial liquidity removal ----------

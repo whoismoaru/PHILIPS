@@ -1,9 +1,10 @@
 import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail } from './uniswap.js';
-import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf } from './chains.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust } from './relay.js';
+import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf, type BaseKind } from './chains.js';
+import { swapTokenToEthRobust, swapTokenToStableRobust } from './relay.js';
 import { ethers } from 'ethers';
+import { chainOf, isSupported } from './retiredChains.js';
 import * as store from './store.js';
 import * as alerts from './alerts.js';
 import * as journal from './journal.js';
@@ -94,7 +95,7 @@ function reapStopped(ca: string, chain?: string): void {
     .find(
       (x) =>
         x.status === 'STOPPED' &&
-        (x.chain ?? 'robinhood') === (chain ?? 'robinhood') &&
+        chainOf(x) === chainOf({ chain }) &&
         x.ca?.toLowerCase() === ca.toLowerCase(),
     );
   if (st) store.remove(st.tokenId);
@@ -123,20 +124,20 @@ async function sweepLeftovers(bot: Telegraf) {
       })),
     ...journal
       .readMine(80)
-      .filter((e) => e.ca && e.chain !== 'solana' && Date.now() - e.closedAt < SWEEP_RECENT_MS)
+      .filter((e) => e.ca && e.chain !== 'solana' && isSupported(chainOf(e)) && Date.now() - e.closedAt < SWEEP_RECENT_MS)
       .map((e) => ({
         tokenId: e.tokenId,
         ca: e.ca as string,
         chain: e.chain,
         venue: undefined as string | undefined,
         symbol: e.symbol,
-        baseKind: e.baseKind,
+        baseKind: e.baseKind as BaseKind | undefined, // a supported chain, so a supported base
         cap: undefined as bigint | undefined,
       })),
   ];
   for (const r of candidates) {
     if (!r.ca) continue;
-    const key = `${r.chain ?? 'robinhood'}:${r.ca.toLowerCase()}`;
+    const key = `${chainOf(r)}:${r.ca.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
     if (Date.now() < (nextSweep.get(key) ?? 0)) continue;
@@ -165,7 +166,7 @@ async function sweepLeftovers(bot: Telegraf) {
       const stableAsset = r.baseKind && r.baseKind !== 'weth' ? baseAssetOf(cc, r.baseKind) : undefined;
       const stableAddr = stableAsset?.address;
       const res = stableAddr
-        ? await swapTokenToUsdgRobust(r.ca, amt, stableAddr, cc).then((x) => ({
+        ? await swapTokenToStableRobust(r.ca, amt, stableAddr, cc).then((x) => ({
             outEthWei: x.outWei,
             route: x.route,
             unit: stableAsset!.symbol,
@@ -256,7 +257,6 @@ const WETH_DUST = 10_000_000_000_000n;
  */
 async function sweepStuckWeth(bot: Telegraf) {
   for (const cc of Object.values(CHAINS)) {
-    if (!cc.hasWethBase) continue;
     try {
       const bal: bigint = await cc.weth.balanceOf(cc.wallet.address);
       if (bal < WETH_DUST) continue;
@@ -522,7 +522,7 @@ async function tick(bot: Telegraf) {
             initSum += BigInt(leg.entryBaseWei || '0');
           }
           if (!failed && initSum > 0n) {
-            const dec = baseDecimalsOf(rec.chain, rec.base === 'USDG' ? 'usdg' : 'weth');
+            const dec = baseDecimalsOf(rec.chain, rec.base === 'USDG' ? 'usdt' : 'weth');
             const now = Number(ethers.formatUnits(nowSum, dec));
             const init = Number(ethers.formatUnits(initSum, dec));
             const lossPct = (1 - now / init) * 100;

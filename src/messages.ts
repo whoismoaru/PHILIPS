@@ -6,11 +6,11 @@
  * proportional, so a "terminal" look always falls apart on a phone.
  *
  *  <b>POSITION · #178449</b>
- *  • Pair · WETH / TENDIES (1.00%)
- *  • Deposit · 0.09 WETH
+ *  • Pair · WBNB / TENDIES (1.00%)
+ *  • Deposit · 0.09 WBNB
  */
 import { ethers } from 'ethers';
-import type { BaseKind } from './chains.js';
+import type { AnyBaseKind } from './journal.js';
 import { explainRevert } from './revert.js';
 import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT } from './tradeLimit.js';
 
@@ -218,27 +218,6 @@ function footerMode(dryRun?: boolean): string {
   return `${modeLabel(dryRun)} · ${nowWib()}`;
 }
 
-/** Parse multi-chain balance string into field rows. */
-function balanceFields(gasEth: string): Array<[string, string]> {
-  const raw = (gasEth || '').trim();
-  if (!raw) return [['balance', '—']];
-
-  const parts = raw.split(/\s*·\s*/).map((s) => s.trim()).filter(Boolean);
-
-  if (parts.length === 1 && /^\d+(\.\d+)?$/.test(parts[0])) {
-    return [['balance', `${parts[0]} ETH`]];
-  }
-  if (parts.length === 1) {
-    return [['balance', parts[0]]];
-  }
-
-  // "Robinhood 0.0376 ETH" -> chain as the label, amount as the value
-  return parts.map((p) => {
-    const m = p.match(/^(\S+)\s+(.+)$/);
-    return m ? ([m[1].toLowerCase(), m[2]] as [string, string]) : (['balance', p] as [string, string]);
-  });
-}
-
 // ─── cards ─────────────────────────────────────────────────────────
 
 // The cockpit body shared by /start and /help: VIEW/EXECUTION/EMERGENCY in a tree.
@@ -399,14 +378,14 @@ export function msgV4Position(p: {
   tokenId: string;
   pair: string;
   feeLabel: string;
-  valueLabel: string; // "$12.34" / "0.02 ETH" / "—"
+  valueLabel: string; // "$12.34" / "0.02 BNB" / "—"
   feesLabel?: string; // unclaimed fees, already included in valueLabel
   rangeLabel: string; // "+5.2% / -3.1%" / "—"
   inRange: boolean | null;
   pnlText?: string; // only when the bot manages it, so the entry is known
   tracked: boolean;
   priceWarn?: string | null; // a dying pool: the on-chain price has drifted from the market
-  baseSymbol?: string; // ETH | USDG
+  baseSymbol?: string; // BNB | USDT
   tokenSymbol?: string; // sisi token (non-base)
   age?: string;
   chain?: string;
@@ -431,7 +410,7 @@ export function msgV4Position(p: {
 }): string {
   // Match the V3 card's layout (msgPositionCard): one fact per line, status on its
   // own line, with a strategy and an explanation of the money.
-  const base = esc(p.baseSymbol ?? 'ETH');
+  const base = esc(p.baseSymbol ?? 'BNB');
   const sym = esc(p.tokenSymbol ?? p.pair.split('/').map((s) => s.trim()).find((s) => s !== p.baseSymbol) ?? 'token');
   const isLadderLeg = !!p.ladder && p.ladder.legCount > 1;
   // A ladder leg being absorbed is NOT a failure — it is the job. A red "OUT OF
@@ -560,7 +539,7 @@ export function msgV4Added(o: {
   sizeEth: string;
   rangeLabel: string;
   txHash?: string;
-  /** "$ARENA/USDG" — the same label the list and position cards use. */
+  /** "$ARENA/USDT" — the same label the list and position cards use. */
   pair?: string;
   dryRun: boolean;
 }): string {
@@ -661,8 +640,6 @@ export function msgStatus(opts: {
     symbol: string;
     usd: number | null;
     stables?: Array<{ symbol: string; amount: string; usd: number | null }>;
-    /** True where the chain's GAS token is the stablecoin itself (Arc pays gas in USDC). */
-    stableNative?: boolean;
     /** Every other token held there, already valued. */
     tokens?: Holding[];
   }>;
@@ -683,12 +660,7 @@ export function msgStatus(opts: {
   // almost all airdropped spam, dozens of them.
   const DUST_USD = 0.1;
   const NAME: Record<string, string> = {
-    Robinhood: 'Robinhood (RH)',
     BSC: 'Binance Smart Chain (BSC)',
-    HyperEVM: 'HyperEVM (HYPE)',
-    Base: 'Base (BASE)',
-    Arc: 'Arc (ARC)',
-    Ink: 'Ink (INK)',
     Solana: 'Solana (SOL)',
   };
   const amt = (n: number) =>
@@ -754,11 +726,6 @@ export function msgStatus(opts: {
   return parts.join('\n');
 }
 
-/** A signed ETH amount: '+0.14811 ETH' / '-0.02 ETH'. */
-function sgEth(n: number): string {
-  return `${n >= 0 ? '+' : ''}${n.toFixed(5)} ETH`;
-}
-
 export function msgPnlPicker(chains: Array<{ label: string; trades: number; scored?: number }>): string {
   // The count shown is the SCORED one: break-even trades under ~$0.1 are left out, the
   // same rule the recap card applies. Showing the raw total here instead made those
@@ -782,10 +749,8 @@ export function msgPnlPicker(chains: Array<{ label: string; trades: number; scor
 }
 
 /**
- * The PnL recap card for one period. ONE BOOK PER DENOMINATION: ETH, BNB, USDG and
- * USDT each get their own row. Adding them into a single "net ETH" figure is plainly
- * wrong — and the old version avoided that by DISCARDING the non-ETH books, so the
- * entire BSC history was never visible at all.
+ * The PnL recap card for one period. ONE BOOK PER DENOMINATION: BNB, SOL and
+ * USDT are never added together as they are; each is valued in dollars first.
  */
 export function msgPnl(opts: {
   dryRun: boolean;
@@ -801,7 +766,7 @@ export function msgPnl(opts: {
 }): string {
   // Everything on this card is already valued in dollars (statsFor converts each book
   // through its own chain's rate), so the unit belongs in the symbol, not trailing every
-  // figure as "USD" -- which also invited reading the ETH book as if it were still ETH.
+  // figure as "USD" -- which also invited reading the BNB book as if it were still BNB.
   const usd = (v: number) => `${v >= 0 ? '+' : '-'}${usdPlain(Math.abs(v))}`;
   const out = [bold(opts.chainLabel.toUpperCase()), ''];
   if (opts.empty || opts.trades === 0) {
@@ -861,7 +826,7 @@ export function msgPriceDrop(
   tokenId: string,
   symbol: string,
   dropPct: number,
-  baseSymbol = 'WETH',
+  baseSymbol = 'WBNB',
   tier?: number, // the rung just crossed, which marks this as a FOLLOW-UP alert
 ): string {
   // A second and subsequent alert has to read differently from the first; if they look
@@ -989,7 +954,7 @@ export function msgPresetMenu(evm: boolean, maxPerTx = '', lpShape: 'spot' | 'bi
     ...facts.map((f, i) => `${i + 1}. ${f}`),
     '',
     evm
-      ? '» Native presets in each chain\'s coin (ETH, BNB, HYPE), Stablecoin presets in dollars'
+      ? '» Native presets in BNB, Stablecoin presets in dollars'
       : '» Presets in SOL',
     '',
     note(nowWib()),
@@ -1202,10 +1167,9 @@ export function msgPositionCard(opts: {
   age: string;
   dryRun: boolean;
   chain?: string;
-  baseSymbol?: string; // WETH (the default, and older positions) | USDG
+  baseSymbol?: string; // WBNB (the default) | USDT
   side?: 'base'; // kept so older records still read; the token side no longer exists
   converted?: boolean; // the price crossed the whole range, so the position is 100% the other asset
-  feeIsTickSpacing?: boolean; // Velodrome Slipstream: `fee` is the tickSpacing, since its fee is dynamic
   /** The pool's own depth and activity. `onchain` marks a TVL measured from the pool
    *  contract itself rather than the index -- real, but with no volume or APR behind it. */
   pool?: { tvl: string; vol?: string; apr?: string; onchain?: boolean };
@@ -1222,7 +1186,7 @@ export function msgPositionCard(opts: {
     filled?: number; active?: number; waiting?: number; unread?: number;
   }; // the legs of a ladder group
 }): string {
-  const base = esc(opts.baseSymbol ?? 'WETH');
+  const base = esc(opts.baseSymbol ?? 'WBNB');
   const sym = esc(opts.symbol);
 
   // The status appears ONLY on its own line, not in the title too: one fact in one
@@ -1250,7 +1214,7 @@ export function msgPositionCard(opts: {
   // Same tree block as the v4 card: one protocol must not read differently from the
   // other for the same position shape.
   const fields: string[] = [
-    `Fee: ${opts.feeIsTickSpacing ? `ts ${opts.fee}, dynamic` : feeLabel(opts.fee)}${opts.chain ? ` \u00B7 ${esc(opts.chain)}` : ''}`,
+    `Fee: ${feeLabel(opts.fee)}${opts.chain ? ` \u00B7 ${esc(opts.chain)}` : ''}`,
     // An on-chain TVL carries no volume behind it, so that column is left off rather than
     // filled with a question mark.
     `TVL: ${opts.pool ? `${esc(opts.pool.tvl)}${opts.pool.onchain ? ' (on-chain)' : ''}` : '—'}`,
@@ -1294,7 +1258,7 @@ export function msgPositionCard(opts: {
   ].join('\n');
 }
 
-export function msgPositionGone(tokenId: string, symbol: string, baseSymbol = 'WETH'): string {
+export function msgPositionGone(tokenId: string, symbol: string, baseSymbol = 'WBNB'): string {
   return card(
     `✅ ${title('CLOSED', `#${tokenId}`)}`,
     [
@@ -1324,7 +1288,7 @@ export function msgPositionDetail(opts: {
   chain?: string;
   baseSymbol?: string;
 }): string {
-  const base = opts.baseSymbol ?? 'WETH';
+  const base = opts.baseSymbol ?? 'WBNB';
   return [
     `\u{1F4C4} ${bold(`FULL DETAILS #${opts.tokenId}`)}`,
     '',
@@ -1342,10 +1306,10 @@ export function msgPositionDetail(opts: {
 
 /** Consolidated position list: a summary plus a per-position tree, in one message. */
 /**
- * "$JACOB/USDG": the token leads, the base follows.
+ * "$JACOB/USDT": the token leads, the base follows.
  *
  * The stored pair is base-first and sometimes already carries both sides, so the base is
- * matched out rather than appended -- appending blindly produced "USDG / JACOB/USDG".
+ * matched out rather than appended -- appending blindly produced "USDT / JACOB/USDT".
  * Exported because the list card and its buttons must show the SAME label.
  */
 export function posPair(pair: string, baseSymbol?: string | null): string {
@@ -1362,7 +1326,6 @@ export function msgPositionsList(opts: {
   totalPnlUsd: number | null;
   outOfRange: number;
   totalFeesLabel?: string | null;
-  listDegraded?: boolean; // the indexer failed, so the list may be incomplete
   rows: Array<{
     id: string;
     pair: string;
@@ -1389,8 +1352,8 @@ export function msgPositionsList(opts: {
   const blocks = shown.map((r) => {
     const base = r.baseSymbol ?? null;
     const pair = posPair(r.pair, base);
-    // The side is written from the perspective of the asset DEPOSITED: "USDG Side" means
-    // the base went in. Naming ETH on a USDG position would name an asset never deposited.
+    // The side is written from the perspective of the asset DEPOSITED: "USDT Side" means
+    // the base went in. Naming BNB on a USDT position would name an asset never deposited.
     const side = `${base ?? 'Base'} Single Side (buy the dip)`;
     // Three states, not two: not yet reached the range, inside it, and already through
     // the WHOLE range (capital fully converted, no longer earning). Without the third, a
@@ -1400,7 +1363,7 @@ export function msgPositionsList(opts: {
       : r.converted
         ? `Fully converted (out of range) → ${r.convertedInto ?? 'token'}`
         : 'Waiting (out of range)';
-    // Percent alone hides the size: +2.8% on a 350 USDG leg and on a 3 ETH one read the
+    // Percent alone hides the size: +2.8% on a 350 USDT leg and on a 3 BNB one read the
     // same. The dollar figure rides alongside, compact, and is dropped (not faked as $0)
     // when the price could not be read.
     const pnl =
@@ -1431,12 +1394,6 @@ export function msgPositionsList(opts: {
   });
 
   const out = [`\u{1F4CA} ${bold('POSITIONS')}`, '', blocks.join('\n\n')];
-  // The v4 list is the bot's records combined with the indexer's enumeration. If the
-  // indexer fails, positions the bot did NOT record vanish without a trace -- this used
-  // to be silent, server-log only.
-  if (opts.listDegraded) {
-    out.push('', note('the indexer is lagging, positions opened outside the bot may be missing from this list.'));
-  }
   if (opts.rows.length > MAX_ROWS) out.push('', note(`+${opts.rows.length - MAX_ROWS} more positions, close some to see them`));
   // One sentence, chosen from what is ACTUALLY in the list. A fixed line would lie about
   // the very thing this card is read to decide: whether the money is earning right now.
@@ -1484,7 +1441,7 @@ export function msgJournal(
     reason: 'cashed' | 'gone' | 'burned' | 'recovery';
     ca?: string;
     chain?: string;
-    baseKind?: BaseKind;
+    baseKind?: AnyBaseKind;
     closedAt?: number;
   }>,
   totalInJournal?: number,
@@ -1498,7 +1455,7 @@ export function msgJournal(
     burned: 'closed outside',
     recovery: 'swept',
   };
-  const header = ['id', 'token', 'pnl eth', 'pnl %', 'age'];
+  const header = ['id', 'token', 'pnl', 'pnl %', 'age'];
   const rows = items.map((r) => [
     r.tokenId,
     r.symbol.length > 10 ? r.symbol.slice(0, 9) + '…' : r.symbol,
@@ -1506,11 +1463,10 @@ export function msgJournal(
     r.reason === 'cashed' ? fmtPct(r.pnlPct) : '—',
     r.closedAt ? fmtAge(Date.now() - r.closedAt) : '—',
   ]);
-  // pnlEth on a USDG/USDT entry is DOLLARS, and on a BSC entry it is BNB — summing
-  // them all and labelling it "ETH" produces a number wrong by 3-4 orders of
-  // magnitude. Only base-native entries are summed; the rest are counted, not mixed in.
+  // pnlEth on a USDT entry is DOLLARS, on a Solana entry SOL, and on a removed chain that
+  // chain's coin. Only BNB entries are summed; the rest are counted, not mixed in.
   const cashed = items.filter((r) => r.reason === 'cashed');
-  const sameBase = cashed.filter((r) => (r.baseKind ?? 'weth') === 'weth' && (r.chain ?? 'robinhood') === 'robinhood');
+  const sameBase = cashed.filter((r) => (r.baseKind ?? 'weth') === 'weth' && r.chain === 'bsc');
   const net = sameBase.reduce((a, r) => a + r.pnlEth, 0);
   const otherCount = cashed.length - sameBase.length;
   // The table stays monospace (number columns have to line up); status uses a dynamic
@@ -1520,8 +1476,10 @@ export function msgJournal(
     '',
     pre(alignTable(header, rows, [false, false, true, true, true])),
     '',
-    `💰 ${bold('Net')} of the ${sameBase.length} ETH trades shown : ${dot(net)} ${bold(`${net >= 0 ? '+' : ''}${net.toFixed(5)} ETH`)}`,
   ];
+  if (sameBase.length > 0) {
+    out.push(`💰 ${bold('Net')} of the ${sameBase.length} BNB trades shown : ${dot(net)} ${bold(`${net >= 0 ? '+' : ''}${net.toFixed(5)} BNB`)}`);
+  }
   if (otherCount > 0) {
     out.push(note(`${otherCount} more closed trade${otherCount > 1 ? 's' : ''} in other denominations (stablecoin / other chain), not summed above.`));
   }
@@ -1942,8 +1900,8 @@ export function msgPlanStep(opts: {
     `• Market Price: 1 ${esc(opts.symbol)} = ${esc(opts.currentPrice)} ${esc(opts.baseSymbol)}`,
     `• Status: ${italic('Out of Range (Will activate on price drop)')}`,
     // Gas and balance figures STAY on this card: it is the last one before money
-    // moves, and "make sure you have enough ETH" without a number is not usable information.
-    `• Est. Gas: ~${esc(opts.gasEth)} ETH`,
+    // moves, and "make sure you have enough BNB" without a number is not usable information.
+    `• Est. Gas: ~${esc(opts.gasEth)} BNB`,
     `• Total Needed: ${esc(String(opts.needLabel))} ${italic(`(balance: ${String(opts.balanceLabel)})`)}`,
     '',
   );
@@ -1956,7 +1914,7 @@ export function msgPlanStep(opts: {
     italic(
       opts.dryRun
         ? '*DRY RUN: no transaction will be sent.'
-        : '*PHILIPS will auto-sign this transaction using your connected wallet. Ensure you have enough ETH balance for gas fees.',
+        : '*PHILIPS will auto-sign this transaction using your connected wallet. Ensure you have enough BNB for gas fees.',
     ),
   );
   return body.join('\n');
@@ -1996,17 +1954,17 @@ export function msgPlanStepV4(opts: {
     italic(
       opts.dryRun
         ? '*DRY RUN: no transaction will be sent.'
-        : '*PHILIPS will auto-sign this transaction using your connected wallet. Ensure you have enough ETH balance for gas fees.',
+        : '*PHILIPS will auto-sign this transaction using your connected wallet. Ensure you have enough BNB for gas fees.',
     ),
   );
   return body.join('\n');
 }
 
-/** A v4 pool was picked but its base is not native ETH (not supported for opening yet). */
+/** A v4 pool was picked but its base is wrapped, not native BNB (not supported for opening yet). */
 export function msgV4BaseUnsupported(): string {
-  return card(`ℹ️ ${title('V4 POOL USES WRAPPED WETH')}`, [
-    note('this v4 pool pairs wrapped WETH (not native ETH), not supported yet.'),
-    note('pick a native-ETH / USDG v4 pool, or a v3 pool from the list.'),
+  return card(`ℹ️ ${title('V4 POOL USES WRAPPED BNB')}`, [
+    note('this v4 pool pairs WBNB (not native BNB), not supported yet.'),
+    note('pick a native-BNB / USDT v4 pool, or a v3 pool from the list.'),
   ]);
 }
 
@@ -2040,7 +1998,7 @@ export function msgInvalidAddress(): string {
   );
 }
 
-export function msgNoPools(baseLabel = 'WETH/USDG'): string {
+export function msgNoPools(baseLabel = 'WBNB/USDT'): string {
   return card(
     `⚪ ${title('NO POOLS')}`,
     [note(`no liquid ${baseLabel} pool exists for this token on this chain.`)],
@@ -2071,7 +2029,7 @@ export function msgOpeningLp(): string {
 /**
  * The OPENED POSITION card.
  *
- * `notes` arrive from executeAdd shaped like "Wrap 0.06 ETH (tx 0x...)". The hash is
+ * `notes` arrive from executeAdd shaped like "Wrap 0.06 BNB (tx 0x...)". The hash is
  * split onto its own line inside <code> so it can be tap-copied on a phone — mid
  * sentence, a 66-character hash is impossible to select with a thumb.
  * Notes without a hash are shown as they are (a retry warning, say).
@@ -2238,7 +2196,7 @@ export function msgChainsToggle(): string {
   return [
     `🔌 ${bold('CHAINS')}`,
     '',
-    'Tap a chain to switch it on or off.',
+    'Tap Solana to switch it on or off. BSC is always on.',
     'An off chain leaves portfolio, swap, buy, bridge and pool lists.',
     '',
     `⚠️ ${italic('open positions on an off chain are not monitored until it is back on')}`,
@@ -2272,7 +2230,7 @@ export function msgDisconnectConfirm(addr: string, openLp: number): string {
     '',
     `⚠️ ${bold('Warning :')}`,
     '• Your encrypted key will be permanently DELETED from this server.',
-    '• Your funds are not lost, but you will have to manage your LP positions yourself in the Robinhood/Uniswap app.',
+    '• Your funds are not lost, but you will have to manage your LP positions yourself in the PancakeSwap or Uniswap app.',
   ];
   if (openLp) {
     out.push(
@@ -2414,7 +2372,7 @@ export function msgDryRunClose(tokenId: string): string {
   );
 }
 
-export function msgClosing(baseSymbol = 'ETH'): string {
+export function msgClosing(baseSymbol = 'BNB'): string {
   return msgProgress(`closing position & cashing out to ${baseSymbol}…`);
 }
 
@@ -2435,7 +2393,7 @@ export function msgCashOut(opts: {
   baseSymbol?: string; // the asset cashed out into, which decides the closing sentence
   native?: boolean; // the proceeds were unwrapped into the chain's native asset, not a stablecoin
   leftover?: boolean; // token dust is still left unswept
-  pair?: string; // "$富贵/USDG": the same label the position card uses
+  pair?: string; // "$富贵/USDT": the same label the position card uses
   protocol?: 'V3' | 'V4' | 'DLMM';
 }): string {
   const ladder = (opts.legs ?? 0) > 1;
@@ -2464,9 +2422,9 @@ export function msgCashOut(opts: {
   }
 
   // This sentence used to ALWAYS read "unwrapped back into native ETH" -- including on
-  // closes that returned USDT or USDG, which are never unwrapped and are not ETH. It
+  // closes that returned USDT, which is never unwrapped. It
   // follows the asset actually received.
-  const sym = opts.baseSymbol ?? 'ETH';
+  const sym = opts.baseSymbol ?? 'BNB';
   // A failed swap on Solana: the token is in the wallet and nothing retries it later, so
   // the card must not claim it was swapped.
   if (opts.leftover && opts.protocol === 'DLMM') {
@@ -2492,7 +2450,7 @@ export function msgCashOut(opts: {
 // ─── monitor ───────────────────────────────────────────────────────
 
 /** Entering range: fees start flowing. `tokenSide` flips the conversion's direction. */
-export function msgRangeEnter(tokenId: string, symbol: string, baseSymbol = 'WETH'): string {
+export function msgRangeEnter(tokenId: string, symbol: string, baseSymbol = 'WBNB'): string {
   const from = baseSymbol;
   const into = symbol;
   return [
@@ -2512,7 +2470,7 @@ export function msgRangeExit(
   tokenId: string,
   symbol: string,
   side: 'above' | 'below',
-  baseSymbol = 'WETH',
+  baseSymbol = 'WBNB',
 ): string {
   const up = side === 'above';
   return [
@@ -2565,11 +2523,10 @@ export function msgOverLimit(maxLabel: string): string {
   return card(title('LIMIT'), [note(`above the ${maxLabel} limit.`)]);
 }
 
-// ─── /unwrap — stuck WETH back to ETH ──────────────────────────────
+// ─── /unwrap — stuck WBNB back to BNB ──────────────────────────────
 
-// The wrapped/native pair follows the chain: WETH->ETH on Robinhood, WBNB->BNB on BSC.
-export function msgUnwrapNone(dust: string, wrapped = 'WETH', native = 'ETH', chains?: string[]): string {
-  // The check spans EVERY chain, so the wording has to say so — "No stuck WETH" alone
+export function msgUnwrapNone(dust: string, wrapped = 'WBNB', native = 'BNB', chains?: string[]): string {
+  // The check spans EVERY chain, so the wording has to say so — "No stuck WBNB" alone
   // reads as though only the active chain was looked at, and the user has no way to
   // know whether WBNB on BSC was covered.
   const scope = chains?.length ? `on any chain (${esc(chains.join(', '))})` : 'in your wallet';
@@ -2586,10 +2543,9 @@ export function msgUnwrapConfirm(
   amount: string,
   usd: string | null,
   dryRun: boolean,
-  wrapped = 'WETH',
-  native = 'ETH',
-  // Stuck wrapped-native can sit on SEVERAL chains at once (WETH on Base, WBNB on
-  // BSC, WHYPE on HyperEVM). When populated, the card names them one by one — this
+  wrapped = 'WBNB',
+  native = 'BNB',
+  // Stuck wrapped-native can sit on SEVERAL chains at once . When populated, the card names them one by one — this
   // command used to look only at the active chain.
   perChain?: Array<{ label: string; amount: string }>,
 ): string {
@@ -2608,7 +2564,7 @@ export function msgUnwrapConfirm(
   ].join('\n');
 }
 
-export function msgUnwrapDone(amount: string, txHash: string | null, wrapped = 'WETH', native = 'ETH'): string {
+export function msgUnwrapDone(amount: string, txHash: string | null, wrapped = 'WBNB', native = 'BNB'): string {
   return [
     `\u2705 ${bold('UNWRAPPED')}`,
     '',
@@ -2659,36 +2615,6 @@ export function msgBridgeAmount(fromLabel: string, toLabel: string, balanceLabel
   ].join('\n');
 }
 
-export function msgBridgeConfirm(o: {
-  fromLabel: string;
-  toLabel: string;
-  inLabel: string;
-  outLabel: string;
-  impactPct: number | null;
-  feeUsd: number | null;
-  etaSec: number | null;
-  dryRun: boolean;
-}): string {
-  return [
-    bold('BRIDGE REVIEW'),
-    '',
-    `🔗 ${bold('Transaction Details :')}`,
-    `- Route: ${esc(o.fromLabel)} → ${esc(o.toLabel)}`,
-    `- You send: ${bold(o.inLabel)}`,
-    `- You receive ≈ ${bold(o.outLabel)}`,
-    ...(o.impactPct !== null ? [`- Value Impact: ${fmtPct(o.impactPct)}`] : []),
-    ...(o.feeUsd !== null ? [`- Bridge fee: ${usdPlain(o.feeUsd)}`] : []),
-    ...(o.etaSec !== null ? [`- Estimated Time: ~${Math.max(1, Math.round(o.etaSec))}s`] : []),
-    '',
-    // The quote is refreshed at confirmation; the figure above becomes its floor.
-    italic(
-      o.dryRun
-        ? '*DRY RUN, nothing will be withdrawn.'
-        : '*the quote is refreshed the moment you confirm, if the route moves against you, nothing is sent. Bridges cannot be reversed.',
-    ),
-  ].join('\n');
-}
-
 export function msgBridgeDone(o: {
   fromLabel: string;
   toLabel: string;
@@ -2724,7 +2650,7 @@ export function msgBridgeUnavailable(): string {
   return [
     `🌉 ${bold('Bridge Unavailable')}`,
     '',
-    note('bridging needs at least two chains enabled. Only one chain is active right now.'),
+    note('the bridge runs between BSC and Solana. Switch Solana on and connect a SOL wallet first (/settings).'),
   ].join('\n');
 }
 

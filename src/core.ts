@@ -135,9 +135,9 @@ const parseCap = (raw: string, fallback: number): number => {
 export const maxEth = parseCap(config.safety.maxEthPerTx, DEFAULT_MAX_ETH);
 export const maxStable = parseCap(config.safety.maxStablePerTx, DEFAULT_MAX_STABLE);
 
-/** The limit, labelled in the right asset for the chain (ETH on Robinhood, BNB on BSC). */
+/** The limit, labelled in the right asset for the chain (BNB, or USDT for a stablecoin base). */
 export const capLabelFor = (cap: number, sym: string) => (cap === Infinity ? 'unlimited' : `${cap} ${sym}`);
-export const maxEthLabel = capLabelFor(maxEth, 'ETH');
+export const maxEthLabel = capLabelFor(maxEth, 'BNB');
 
 /** The position was burned, or never existed on chain: its NFT is gone. */
 /**

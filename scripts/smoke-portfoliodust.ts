@@ -12,12 +12,10 @@ const card = (chains: any[]) =>
 const out = card([
   { label: 'Robinhood', amount: '0.0004', symbol: 'ETH', usd: 1.01, stables: [{ symbol: 'USDG', amount: '1.212,93', usd: 1212.93 }] },
   { label: 'HyperEVM', amount: '0.0005', symbol: 'HYPE', usd: 0.04, stables: [] },
-  { label: 'Arc', amount: '10.43', symbol: 'USDC', usd: 10.43, stables: [], stableNative: true },
   { label: 'Ink', amount: '0.0001', symbol: 'ETH', usd: null, stables: [] },
 ]);
 
 assert.ok(out.includes('RH:'), 'a chain holding real money was dropped');
-assert.ok(out.includes('Arc: $10,43 USDC'), 'the stablecoin-gas row is gone or reads twice');
 assert.ok(!out.includes('HyperEVM'), 'a $0,04 chain is still listed');
 // 1) An UNREADABLE value is not dust. Hiding it would quietly shrink the reported total,
 //    which is the one thing this card must never do.
