@@ -281,8 +281,20 @@ are old names for `/swap`, `/withdraw` and `/portfolio`.
 
 **Nothing asks twice.** Buying, selling, bridging, withdrawing and opening an LP all run
 the moment you pick the amount, and closing runs on the tap. The checks still happen
-first: balance, gas reserve, price impact and slippage. Every money action is also
-guarded against a double tap.
+first: balance, gas reserve, price impact and slippage.
+
+**One tap, one transaction.** A double tap runs once, and a Cancel tapped while a quote is
+still being read stops the order. The quick-buy buttons stay on the token card, so there the
+same button counts as a double tap for three seconds after a buy, and buys again after that.
+
+**Only the newest card is live.** The buttons of a buy, a swap, an LP, a bridge or a
+withdrawal work while theirs is the one you opened last. Paste another address or start
+something else, and the older card answers "Expired" and does nothing. Closing a position
+always works, from any card.
+
+**A failed swap is checked before it is tried again.** On BSC the bot has several routes, and
+it moves on to the next one only once the chain shows that the last one spent nothing. When it
+cannot tell, it stops and says that the transaction may still land.
 
 ---
 

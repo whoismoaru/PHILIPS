@@ -17,6 +17,8 @@ import { NATIVE, SLIP_MAX_PCT } from './relay.js';
 
 const LIFI_API = 'https://li.quest/v1';
 const TIMEOUT_MS = 8000;
+/** How long a sent transaction is waited for. Past this it is up to the caller to find out what became of it. */
+const WAIT_MS = 60_000;
 
 /** LiFiDiamond per chainId — allowlist target/spender. Sumber: li.quest/v1/chains. */
 const DIAMOND: Record<number, string> = {
@@ -112,7 +114,7 @@ export async function swapViaLifi(
     const allowance: bigint = await erc.allowance(wallet.address, spender!);
     if (allowance < amountWei) {
       const atx = await erc.approve(spender!, amountWei);
-      await atx.wait();
+      await atx.wait(1, WAIT_MS);
       txHashes.push(atx.hash);
     }
   }
@@ -122,7 +124,7 @@ export async function swapViaLifi(
     value: tr.value ? BigInt(tr.value) : 0n,
     ...(tr.gasLimit ? { gasLimit: BigInt(tr.gasLimit) } : {}),
   });
-  const rc = await tx.wait();
+  const rc = await tx.wait(1, WAIT_MS);
   if (rc) txHashes.push(rc.hash);
   let outWei = 0n;
   try {

@@ -6,9 +6,8 @@
  * checked too: a refusal that also blocked the way out would be worse than none.
  */
 import assert from 'node:assert/strict';
-import { ethers } from 'ethers';
-import { done, say, start, tap, type Reply } from './fixtures/bot.js';
-import { bscTokens, broadcast, jupiter, quotes, solQuotes, solSwaps, solTokens, type BscToken } from './fixtures/market.js';
+import { done, limitTap, say, start, tap, type Reply } from './fixtures/bot.js';
+import { addToken, bscTokens, broadcast, jupiter, quotes, solQuotes, solSwaps, solTokens, type BscToken } from './fixtures/market.js';
 
 await start();
 const { securityOf } = await import('../src/gmgn.js');
@@ -24,31 +23,25 @@ for (const unread of ['unknown', '', null, undefined]) assert.equal(securityOf({
 assert.deepEqual(securityOf({ buy_tax: '0.05', sell_tax: '' }), { buyTaxPct: 5, sellTaxPct: null, honeypot: null, renounced: null, openSource: null, top10Pct: null });
 
 // ── The test sell, on tokens that really move (or refuse to).
-let n = 0;
-const add = (t: Partial<BscToken>): string => {
-  const ca = ethers.getAddress(ethers.toBeHex(BigInt(++n) << 32n | 0xc0den, 20));
-  bscTokens[ca] = { sym: `T${n}`, ...t };
-  return ca;
-};
 const cc = getChain('bsc');
-const healthy = add({});
-const trap = add({ trap: true });
-for (const ca of [healthy, add({ stable: true })]) {
+const healthy = addToken();
+const trap = addToken({ trap: true });
+for (const ca of [healthy, addToken({ stable: true })]) {
   const { lossPct, ...r } = await testSell(ca, cc);
   assert.deepEqual(r, { status: 'ok', buyTaxPct: 0, sellTaxPct: 0 });
   assert.ok(lossPct !== null && lossPct < 1);
 }
-for (const ca of [trap, add({ trap: true, stable: true })]) assert.equal((await testSell(ca, cc)).status, 'blocked');
-assert.equal((await testSell(add({ usd: 100 }), cc)).status, 'unknown', 'a sale into a $100 pool proves nothing');
+for (const ca of [trap, addToken({ trap: true, stable: true })]) assert.equal((await testSell(ca, cc)).status, 'blocked');
+assert.equal((await testSell(addToken({ usd: 100 }), cc)).status, 'unknown', 'a sale into a $100 pool proves nothing');
 {
   // Its v3 pool refuses a payment that arrives short, so the v2 pool answers for it.
-  const r = await testSell(add({ tax: 4 }), cc);
+  const r = await testSell(addToken({ tax: 4 }), cc);
   assert.deepEqual([r.status, r.buyTaxPct, r.sellTaxPct], ['ok', 4, 4]);
 }
 assert.equal((await testSell('0x00000000000000000000000000000000000000ff', cc)).status, 'unknown', 'no pool, so no answer');
 
 // ── What the sources say together. One "no" is enough, and no source can cancel another's.
-const dangers = async (t: Partial<BscToken>): Promise<string> => dangersOf(await screenToken(add(t), cc)).join(' | ');
+const dangers = async (t: Partial<BscToken>): Promise<string> => dangersOf(await screenToken(addToken(t), cc)).join(' | ');
 assert.equal(await dangers({}), '');
 assert.match(await dangers({ trap: true }), /can be bought but not sold back/);
 assert.match(await dangers({ goplus: { is_honeypot: '1' } }), /honeypot by GoPlus/, 'a sale that works today does not clear a reported honeypot');
@@ -70,10 +63,12 @@ const card = await say(trap);
 assert.match(card.last, /BLOCKED: HIGH RISK[\s\S]*not sold back/);
 assert.deepEqual(buys(card), [], 'the card of a blocked token still offers a way in');
 assert.ok(card.buttons.includes(`ca:sell:${trap}`), 'the way out is gone');
-// The same buttons on a card drawn earlier, tapped now.
-for (const b of ['qba:0.05', 'qbp:50', 'hp:0', `ca:buy:${trap}`, `ca:add:${trap}`, `x:bsc:${trap}`]) await refused(b, tap(b));
+// The same buttons on a card drawn earlier, tapped now. Those without an address in them work on
+// their own card only (smoke-onetap.ts), so the block behind them is what a limit order would meet.
+for (const b of ['qba:0.05', 'qbp:50', 'hp:0']) await refused(b, limitTap(b));
+for (const b of [`ca:buy:${trap}`, `ca:add:${trap}`, `x:bsc:${trap}`]) await refused(b, tap(b));
 await refused('/buy', say(`/buy ${trap}`));
-await refused('buy:go', tap('buy:go'));
+await refused('buy:go', limitTap('buy:go'));
 await say(trap);
 assert.doesNotMatch((await tap(`ca:sell:${trap}`)).last, REFUSED);
 {
@@ -136,7 +131,8 @@ Object.assign(solTokens, {
 const solCard = await say(M.creator);
 assert.match(solCard.last, /BLOCKED: HIGH RISK[\s\S]*can freeze your tokens/);
 assert.deepEqual(buys(solCard), []);
-for (const b of [`qsa:100000000:${M.creator}`, `qsp:50:${M.creator}`, 'sollp:0']) await refused(b, tap(b));
+for (const b of [`qsa:100000000:${M.creator}`, `qsp:50:${M.creator}`]) await refused(b, tap(b));
+await refused('sollp:0', limitTap('sollp:0'));
 await tap(`solbuy:${M.creator}`);
 await refused('solbuya', tap('solbuya:100000000'));
 await tap(`solbuy:${M.creator}`);

@@ -14,13 +14,22 @@ import { Telegram } from 'telegraf';
 
 export const ME = 42;
 
-/** Everything the bot told Telegram, in order. */
-export const sent: Array<{ method: string; payload: any }> = [];
+/** Everything the bot told Telegram, in order. `id` is the message it is about. */
+export const sent: Array<{ method: string; payload: any; id?: number }> = [];
+
+/** Set to make Telegram fail: called with every request, and what it throws is what the bot gets. */
+export const telegram: { fail?: (method: string, payload: any) => void } = {};
 
 /** Answers for web requests, asked newest first. Undefined passes to the next; a throw is a network failure. */
 export const web: Array<(url: string, init?: any) => any> = [];
 
-/** Answers for the BSC node: (method, params). Undefined passes to the next; a throw comes back as an RPC error. */
+/** The error of a request that got no answer. Whether it arrived is another matter. */
+export const noAnswer = (): Error => Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+
+/**
+ * Answers for the BSC node: (method, params). Undefined passes to the next; a throw comes back as
+ * an RPC error, except noAnswer(), which breaks the connection.
+ */
 export const bsc: Array<(method: string, params: any[]) => any> = [];
 
 /** Answers for the Solana RPC, the same way. */
@@ -37,6 +46,7 @@ async function rpc(answers: typeof bsc, body: any): Promise<any> {
       }
       throw new Error(`no answer for ${q.method}`);
     } catch (e: any) {
+      if (e.name === 'TimeoutError') throw e; // no answer at all, which is not the same as a no
       return { jsonrpc: '2.0', id: q.id, error: { code: e.code ?? -32000, message: e.message, data: e.data } };
     }
   };
@@ -63,11 +73,18 @@ ethers.FetchRequest.registerGetUrl(async (req) => ({
 }));
 
 let messageId = 100;
+const buttonsOf = (payload: any): string[] => (payload.reply_markup?.inline_keyboard ?? []).flat().map((b: any) => b.callback_data ?? b.url);
+/** The buttons each message shows now, oldest message first. */
+const shown = new Map<number, string[]>();
 // On the class: Telegraf builds a fresh client for every update.
 (Object.getPrototypeOf(Telegram.prototype) as any).callApi = async (method: string, payload: any) => {
-  sent.push({ method, payload });
+  telegram.fail?.(method, payload);
+  const id: number | undefined = /^(send|edit)/.test(method) ? (payload.message_id ?? ++messageId) : undefined;
+  sent.push({ method, payload, id });
   if (method === 'getMe') return { id: 1, is_bot: true, username: 'test' };
-  return /^(send|edit)/.test(method) ? { message_id: ++messageId, date: 1, chat: { id: ME, type: 'private' }, text: payload?.text ?? '' } : true;
+  if (id === undefined) return true;
+  shown.set(id, buttonsOf(payload));
+  return { message_id: id, date: 1, chat: { id: ME, type: 'private' }, text: payload.text ?? '' };
 };
 
 const home = process.cwd();
@@ -100,8 +117,8 @@ const from = { id: ME, is_bot: false, first_name: 'o' };
 const chat = { id: ME, type: 'private', first_name: 'o' };
 let update = 1;
 
-export type Reply = { texts: string[]; toasts: string[]; buttons: string[]; last: string };
-/** Send one update and collect what came back. `buttons` are the callback data on the last card. */
+export type Reply = { texts: string[]; toasts: string[]; buttons: string[]; last: string; id: number };
+/** Send one update and collect what came back. `buttons` are the callback data on the last card, `id` its message. */
 async function send(u: any): Promise<Reply> {
   const n = sent.length;
   await bot.handleUpdate({ update_id: ++update, ...u });
@@ -111,8 +128,9 @@ async function send(u: any): Promise<Reply> {
   return {
     texts,
     toasts: out.filter((s) => s.method === 'answerCallbackQuery' && s.payload.text).map((s) => s.payload.text),
-    buttons: (cards.at(-1)?.payload.reply_markup?.inline_keyboard ?? []).flat().map((b: any) => b.callback_data ?? b.url),
+    buttons: buttonsOf(cards.at(-1)?.payload ?? {}),
     last: texts.at(-1) ?? '',
+    id: cards.at(-1)?.id ?? 0,
   };
 }
 export const say = (text: string): Promise<Reply> =>
@@ -122,8 +140,13 @@ export const say = (text: string): Promise<Reply> =>
       ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.split(' ')[0].length }] } : {}),
     },
   });
-export const tap = (data: string): Promise<Reply> =>
-  send({ callback_query: { id: String(update), from, chat_instance: '1', data, message: { message_id: messageId, date: 1, chat, text: 'x' } } });
+const press = (id: string, data: string, on: number): Promise<Reply> =>
+  send({ callback_query: { id, from, chat_instance: '1', data, message: { message_id: on, date: 1, chat, text: 'x' } } });
+/** Tap a button on message `on`. Left out, it is the newest message that shows the button. */
+export const tap = (data: string, on = [...shown].filter(([, buttons]) => buttons.includes(data)).at(-1)?.[0] ?? messageId): Promise<Reply> =>
+  press(String(update), data, on);
+/** The same button pressed by a limit order. It has no card in front of it, so it gets past every check of the card. */
+export const limitTap = (data: string): Promise<Reply> => press(`lim-${update}`, data, ++messageId);
 
 /** Clean up and leave. The bot holds timers open, so a passing test has to say it is done. */
 export function done(line: string): never {

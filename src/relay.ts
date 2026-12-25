@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
 import { approveExact } from './chain.js';
 import { getChain, type ChainCtx } from './chains.js';
+import { spendOnce, type SwapResult } from './spendOnce.js';
 
 /**
  * Swap a token into native ETH on the same chain through Relay (relay.link).
@@ -203,7 +204,7 @@ async function swapViaUniswap(
   amountWei: bigint,
   slippagePct: number,
   ctx: ChainCtx,
-): Promise<{ txHashes: string[]; outEthWei: bigint }> {
+): Promise<{ txHashes: string[]; outWei: bigint }> {
   const { ethers: e } = await import('ethers');
   const { discoverPools } = await import('./uniswap.js');
   const { wallet, weth } = ctx;
@@ -261,15 +262,9 @@ async function swapViaUniswap(
     await wtx.wait();
     txHashes.push(wtx.hash);
   }
-  return { txHashes, outEthWei: gotWeth };
+  return { txHashes, outWei: gotWeth };
 }
 
-/**
- * A token -> ETH swap built to survive:
- *  1. Relay, retried 3 times (2s/5s backoff), which holds up when the network or API is busy.
- *  2. The Uniswap router as a fallback: slippage 1% -> 2% -> 3%, never beyond.
- * This throws only when every route has failed.
- */
 async function tokenBalance(tokenAddress: string, ctx: ChainCtx): Promise<bigint> {
   const c = new ethers.Contract(
     tokenAddress,
@@ -284,7 +279,7 @@ async function relayVerified(
   tokenAddress: string,
   amountWei: bigint,
   ctx: ChainCtx,
-): Promise<{ txHashes: string[]; outEthWei: bigint }> {
+): Promise<{ txHashes: string[]; outWei: bigint }> {
   const before = await tokenBalance(tokenAddress, ctx);
   const ethBefore = await ctx.provider.getBalance(ctx.wallet.address).catch(() => null);
   const r = await swapTokenToEthViaRelay(tokenAddress, amountWei, ctx);
@@ -297,7 +292,7 @@ async function relayVerified(
   // the close result in the journal. Measure it from the native balance delta instead.
   const ethAfter = await ctx.provider.getBalance(ctx.wallet.address).catch(() => null);
   const measured = ethBefore !== null && ethAfter !== null && ethAfter > ethBefore ? ethAfter - ethBefore : 0n;
-  return { ...r, outEthWei: measured > 0n ? measured : r.outEthWei };
+  return { txHashes: r.txHashes, outWei: measured > 0n ? measured : r.outEthWei };
 }
 
 /**
@@ -310,21 +305,15 @@ export const LIFI_TOL = 0.015; // 1.5%
 export const lifiPreferred = (lifi: bigint, bestOther: bigint): boolean =>
   lifi > 0n && lifi * 1000n >= bestOther * BigInt(Math.floor((1 - LIFI_TOL) * 1000));
 
-/** LI.FI's deadline: a quote or transaction not finished within this counts as "slow" and
- *  falls back to Relay/Uniswap. The same figure covers the sell side and the preview. */
-const LIFI_TIMEOUT_MS = 12_000;
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${label} timed out (${ms}ms)`)), ms)),
-  ]);
-}
-
 /**
  * LI.FI token → `toAddr`, verified: the token balance must really drop, and the
  * output is measured from the destination balance rather than trusted from the
  * quote. `toAddr` = NATIVE swaps to the chain's native coin; any other address is
  * an ERC20 (the stablecoin side uses this too).
+ *
+ * It has no deadline of its own. It used to be left behind after 12 seconds, and could then
+ * still send its swap while the next route was selling the same tokens. A slow quote ends
+ * after 8 seconds inside swapViaLifi, before anything is sent.
  */
 async function lifiVerified(
   tokenAddress: string,
@@ -339,7 +328,7 @@ async function lifiVerified(
     isNative ? ctx.provider.getBalance(ctx.wallet.address) : tokenBalance(toAddr, ctx);
   const before = await tokenBalance(tokenAddress, ctx);
   const outBefore = await outBal().catch(() => null);
-  const r = await withTimeout(swapViaLifi(tokenAddress, toAddr, amountWei, ctx, Math.min(maxSlipPct ?? SLIP_MAX_PCT, SLIP_MAX_PCT)), LIFI_TIMEOUT_MS, 'lifi');
+  const r = await swapViaLifi(tokenAddress, toAddr, amountWei, ctx, Math.min(maxSlipPct ?? SLIP_MAX_PCT, SLIP_MAX_PCT));
   const after = await tokenBalance(tokenAddress, ctx);
   if (before - after < (amountWei * 9n) / 10n) {
     throw new Error(`lifi did not reduce the token balance (before=${before} after=${after})`);
@@ -349,92 +338,69 @@ async function lifiVerified(
   return { txHashes: r.txHashes, outWei: measured > 0n ? measured : r.outWei };
 }
 
+/**
+ * A token -> native swap built to survive: LI.FI, Relay, Uniswap up its slippage ladder, then
+ * through the stablecoin. This throws only when every route has failed, or when one may have
+ * spent the tokens without finishing (spendOnce.ts).
+ */
 export async function swapTokenToEthRobust(
   tokenAddress: string,
   amountWei: bigint,
   ctx: ChainCtx = getChain(),
   maxSlipPct?: number,
 ): Promise<{ txHashes: string[]; outEthWei: bigint; route: string }> {
-  const errors: string[] = [];
-
   // Route 0 (PRIMARY): LI.FI, the deepest and fastest DEX aggregator here. Relay and
   // Uniswap are the fallbacks when LI.FI does not cover the chain, quotes worse than both,
   // or takes too long. The rate is compared first rather than trusted blindly: "primary"
   // means it goes first while its price holds, not that it is used whatever the price.
   const { lifiQuoteOut } = await import('./lifi.js'); // dynamic → hindari circular import
-  const [lifiOutEth, relayOutEth] = await Promise.all([
+  const [{ attempt, errors }, lifiOutEth, relayOutEth] = await Promise.all([
+    spendOnce(tokenAddress, NATIVE, amountWei, ctx),
     lifiQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
     relayQuoteOut(tokenAddress, NATIVE, amountWei, ctx).catch(() => null),
   ]);
-  let lifiEthTried = false;
-  const tryLifiEth = async () => {
-    lifiEthTried = true;
-    try {
-      const r = await lifiVerified(tokenAddress, NATIVE, amountWei, ctx, maxSlipPct);
-      return { txHashes: r.txHashes, outEthWei: r.outWei, route: 'lifi' };
-    } catch (e) {
-      errors.push(`lifi: ${(e as Error).message.slice(0, 80)}`);
-      return null;
-    }
-  };
+  const tryLifi = () => attempt('lifi', () => lifiVerified(tokenAddress, NATIVE, amountWei, ctx, maxSlipPct));
+  const tryRelay = (route: string) => attempt(route, () => relayVerified(tokenAddress, amountWei, ctx));
+  const result = (r: SwapResult) => ({ txHashes: r.txHashes, outEthWei: r.outWei, route: r.route });
   // A failed quote on both sides leaves nothing to compare, and LI.FI still goes first.
-  if (lifiOutEth === null && relayOutEth === null ? true : lifiPreferred(lifiOutEth ?? 0n, relayOutEth ?? 0n)) {
-    const r = await tryLifiEth();
-    if (r) return r;
-  }
+  const lifiFirst = lifiOutEth === null && relayOutEth === null ? true : lifiPreferred(lifiOutEth ?? 0n, relayOutEth ?? 0n);
+  let r = lifiFirst ? await tryLifi() : null;
 
   // Path 1: Relay, an aggregator paying out native ETH directly, and verified.
-  try {
-    const r = await relayVerified(tokenAddress, amountWei, ctx);
-    return { ...r, route: 'relay' };
-  } catch (e) {
-    errors.push(`relay: ${(e as Error).message.slice(0, 80)}`);
-  }
+  r ??= await tryRelay('relay');
 
   // Route 2: the Uniswap router directly (exactInputSingle over the full amountIn), with
   // slippage stepping up.
   for (const slip of slipLadder(maxSlipPct)) {
-    try {
-      const r = await swapViaUniswap(tokenAddress, amountWei, slip, ctx);
-      return { ...r, route: `uniswap(slip ${slip}%)` };
-    } catch (e) {
-      errors.push(`uniswap${slip}%: ${(e as Error).message.slice(0, 80)}`);
-    }
+    r ??= await attempt(`uniswap(slip ${slip}%)`, () => swapViaUniswap(tokenAddress, amountWei, slip, ctx));
   }
 
   // Every fallback failed and LI.FI was never attempted, because its quote lost. Try it
   // now: a worse rate still beats a token stuck in the wallet.
-  if (!lifiEthTried) {
-    const r = await tryLifiEth();
-    if (r) return r;
-  }
+  if (!lifiFirst) r ??= await tryLifi();
+  if (r) return result(r);
 
   // Route 3: a two-hop token -> stablecoin -> native. Required for tokens whose liquidity
   // lives ONLY in a stablecoin pool (币安城/USDT on BSC): they have no WBNB pool, so routes 1
   // and 2 always fail and the token stays stuck for good.
   const stableAddr = ctx.usdtAddress;
   if (tokenAddress.toLowerCase() !== stableAddr.toLowerCase()) {
-    try {
+    r = await attempt('stable-hop', async () => {
       const u = await swapTokenToStableRobust(tokenAddress, amountWei, stableAddr, ctx, maxSlipPct);
       const eth = await swapTokenToEthRobust(stableAddr, u.outWei, ctx, maxSlipPct); // stable→native
       return {
         txHashes: [...u.txHashes, ...eth.txHashes],
-        outEthWei: eth.outEthWei,
+        outWei: eth.outEthWei,
         route: `stable-hop(${u.route}→${eth.route})`,
       };
-    } catch (e) {
-      errors.push(`stable-hop: ${(e as Error).message.slice(0, 80)}`);
-    }
+    });
+    if (r) return result(r);
   }
 
   // Path 4: Relay one more time, in case that outage was transient.
   await sleep(2000);
-  try {
-    const r = await relayVerified(tokenAddress, amountWei, ctx);
-    return { ...r, route: 'relay(retry)' };
-  } catch (e) {
-    errors.push(`relay-retry: ${(e as Error).message.slice(0, 80)}`);
-  }
+  r = await tryRelay('relay(retry)');
+  if (r) return result(r);
   throw new Error('All swap routes failed:\n' + errors.join('\n'));
 }
 
@@ -490,7 +456,8 @@ export async function swapTokenToStableRobust(
   // and never saw an aggregated route.
   // Quote all three first: a backup only wins when LI.FI's rate is actually worse.
   const { lifiQuoteOut } = await import('./lifi.js');
-  const [lifiOut, uniOut, relayOut] = await Promise.all([
+  const [{ attempt, errors }, lifiOut, uniOut, relayOut] = await Promise.all([
+    spendOnce(tokenAddress, stableAddress, amountWei, ctx),
     lifiQuoteOut(tokenAddress, stableAddress, amountWei, ctx).catch(() => null),
     hasDirectPool
       ? new ethers.Contract(ctx.quoterAddress, QUOTER_ABI, wallet)
@@ -505,21 +472,9 @@ export async function swapTokenToStableRobust(
   ]);
   const bestOther = (uniOut ?? 0n) > (relayOut ?? 0n) ? (uniOut ?? 0n) : (relayOut ?? 0n);
   const lifiFirst = lifiPreferred(lifiOut ?? 0n, bestOther);
-  let lifiTried = false;
-  const tryLifi = async (): Promise<{ txHashes: string[]; outWei: bigint; route: string } | null> => {
-    lifiTried = true;
-    try {
-      const r = await lifiVerified(tokenAddress, stableAddress, amountWei, ctx, maxSlipPct);
-      return { ...r, route: 'lifi-stable' };
-    } catch (e) {
-      console.log(`[swap] lifi->stable failed, falling back to uniswap/relay: ${(e as Error).message.slice(0, 80)}`);
-      return null;
-    }
-  };
-  if (lifiFirst) {
-    const r = await tryLifi();
-    if (r) return r;
-  }
+  const tryLifi = () => attempt('lifi-stable', () => lifiVerified(tokenAddress, stableAddress, amountWei, ctx, maxSlipPct));
+  let r = lifiFirst ? await tryLifi() : null;
+  if (r) return r;
 
   const routerAddr = ctx.routerAddress;
   const txHashes: string[] = [];
@@ -528,9 +483,9 @@ export async function swapTokenToStableRobust(
   }
 
   const quoter = new ethers.Contract(ctx.quoterAddress, QUOTER_ABI, wallet);
-  let lastErr = hasDirectPool ? '' : 'no direct token→stablecoin pool';
+  if (!hasDirectPool) errors.push('no direct token→stablecoin pool');
   for (const slip of hasDirectPool ? slipLadder(maxSlipPct) : []) {
-    try {
+    r = await attempt(`uniswap-stable(slip ${slip}%)`, async () => {
       const q = await quoter.quoteExactInputSingle.staticCall({
         tokenIn: tokenAddress,
         tokenOut: stableAddress,
@@ -552,11 +507,9 @@ export async function swapTokenToStableRobust(
       const tx = await call.router.exactInputSingle(call.params);
       await tx.wait();
       txHashes.push(tx.hash);
-      const outWei = (await stable.balanceOf(wallet.address)) - before;
-      return { txHashes, outWei, route: `uniswap-stable(slip ${slip}%)` };
-    } catch (e) {
-      lastErr = (e as Error).message.slice(0, 80);
-    }
+      return { txHashes, outWei: (await stable.balanceOf(wallet.address)) - before };
+    });
+    if (r) return r;
   }
 
   // Fallback: Relay token -> stablecoin, which can route through WETH when the direct
@@ -564,26 +517,21 @@ export async function swapTokenToStableRobust(
   // fallen by at least 90% (Relay sometimes "succeeds" without swapping) and the stablecoin
   // received is measured from the balance delta. This gives the stablecoin path the same
   // resilience as the ETH one, so those positions no longer get stuck without an auto-swap.
-  try {
+  r = await attempt('relay-stable', async () => {
     const beforeTok = await tokenBalance(tokenAddress, ctx);
     const beforeStable: bigint = await stable.balanceOf(wallet.address);
-    const r = await swapTokenViaRelay(tokenAddress, amountWei, stableAddress, ctx);
+    const relayed = await swapTokenViaRelay(tokenAddress, amountWei, stableAddress, ctx);
     const afterTok = await tokenBalance(tokenAddress, ctx);
     if (beforeTok - afterTok < (amountWei * 9n) / 10n) {
       throw new Error('relay did not reduce the token balance');
     }
-    const outWei = (await stable.balanceOf(wallet.address)) - beforeStable;
-    return { txHashes: r.txHashes, outWei, route: 'relay-stable' };
-  } catch (e) {
-    lastErr = `${lastErr} | relay: ${(e as Error).message.slice(0, 60)}`;
-  }
+    return { txHashes: relayed.txHashes, outWei: (await stable.balanceOf(wallet.address)) - beforeStable };
+  });
 
   // LI.FI quoted worse than a backup, but every backup has now failed. Try it anyway
   // before the 2-hop: a worse rate beats a stuck token.
-  if (!lifiTried) {
-    const r = await tryLifi();
-    if (r) return r;
-  }
+  if (!lifiFirst) r ??= await tryLifi();
+  if (r) return r;
 
   // Route 3: a two-hop token -> WETH -> stablecoin. The mirror of the stable hop in
   // swapTokenToEthRobust, and not a theory: measured on 2 Aug 2026 for SESTRI and IF, where
@@ -596,7 +544,7 @@ export async function swapTokenToStableRobust(
   const wethLower = ctx.wethAddress.toLowerCase();
   const tokLower = tokenAddress.toLowerCase();
   if (tokLower !== wethLower && tokLower !== stableAddress.toLowerCase()) {
-    try {
+    r = await attempt('weth-hop', async () => {
       // Imported dynamically: swapRoute.ts imports THIS module, so a static import would
       // close a module cycle. Called at runtime, it is safe.
       const { swapExactInBest } = await import('./swapRoute.js');
@@ -607,10 +555,9 @@ export async function swapTokenToStableRobust(
         outWei: leg2.outWei,
         route: `weth-hop(${leg1.route}→${leg2.route})`,
       };
-    } catch (e) {
-      lastErr = `${lastErr} | weth-hop: ${(e as Error).message.slice(0, 60)}`;
-    }
+    });
+    if (r) return r;
   }
 
-  throw new Error(`token→stablecoin swap failed: ${lastErr}`);
+  throw new Error(`token→stablecoin swap failed: ${errors.join(' | ')}`);
 }

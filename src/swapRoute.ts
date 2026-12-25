@@ -3,6 +3,7 @@ import { getChain, type ChainCtx } from './chains.js';
 import { approveExact } from './chain.js';
 import { NATIVE, SLIP_MAX_PCT, lifiPreferred, relayQuoteOut, slipLadder, swapTokenViaRelay } from './relay.js';
 import { lifiQuoteOut, swapViaLifi } from './lifi.js';
+import { spendOnce } from './spendOnce.js';
 
 /**
  * A generic exact-in swap from -> to (ERC20 -> ERC20) over the BEST route:
@@ -90,7 +91,7 @@ export async function v2Exec(fromAddr: string, toAddr: string, amountInWei: bigi
   );
   await tx.wait();
   txHashes.push(tx.hash);
-  return { outWei: (await bal(toAddr, ctx)) - before, txHashes };
+  return { outWei: (await balAfter(toAddr, ctx, txHashes)) - before, txHashes };
 }
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
   return Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
@@ -237,7 +238,8 @@ async function lifiExec(
 
 /**
  * Execute a from -> to swap over the best route. The slippage floor comes from Uniswap's
- * quoter, every route is verified against the balance, and this throws only if they all fail.
+ * quoter, every route is verified against the balance, and this throws only if they all fail,
+ * or if one may have spent the money without finishing (spendOnce.ts).
  */
 export async function swapExactInBest(
   fromAddr: string,
@@ -247,7 +249,8 @@ export async function swapExactInBest(
   slipPct = SLIP_MAX_PCT,
   maxSlipPct?: number,
 ): Promise<{ outWei: bigint; route: string; txHashes: string[] }> {
-  const [uni, relayOut, lifiOut, v2] = await Promise.all([
+  const [{ attempt, errors }, uni, relayOut, lifiOut, v2] = await Promise.all([
+    spendOnce(fromAddr, toAddr, amountInWei, ctx),
     quoteUniswap(fromAddr, toAddr, amountInWei, ctx),
     relayQuoteOut(fromAddr, toAddr, amountInWei, ctx),
     withTimeout(lifiQuoteOut(fromAddr, toAddr, amountInWei, ctx), LIFI_TIMEOUT_MS),
@@ -257,36 +260,28 @@ export async function swapExactInBest(
   const uniOut = uni?.out ?? 0n;
   const rOut = relayOut ?? 0n;
   const lOut = lifiOut ?? 0n;
-  const errors: string[] = [];
 
-  const tryUni = async (slip: number) => {
-    if (!uni) throw new Error('no Uniswap pool for this pair');
-    const minOut = (uni.out * BigInt(Math.floor((100 - slip) * 100))) / 10000n;
-    return { ...(await uniExec(fromAddr, toAddr, amountInWei, uni.fee, minOut, ctx)), route: `uniswap(slip ${slip}%)` };
-  };
-  const tryRelay = async () => ({ ...(await relayExec(fromAddr, toAddr, amountInWei, ctx)), route: 'relay' });
-  const tryLifi = async () => ({ ...(await lifiExec(fromAddr, toAddr, amountInWei, ctx, maxSlipPct ?? slipPct)), route: 'lifi' });
+  type Step = { route: string; run: () => Promise<{ outWei: bigint; txHashes: string[] }> };
+  const floorAt = (out: bigint, slip: number) => (out * BigInt(Math.floor((100 - slip) * 100))) / 10000n;
+  const relayStep: Step = { route: 'relay', run: () => relayExec(fromAddr, toAddr, amountInWei, ctx) };
+  const lifiStep: Step = { route: 'lifi', run: () => lifiExec(fromAddr, toAddr, amountInWei, ctx, maxSlipPct ?? slipPct) };
 
-  // One band for every swap: 1% -> 2% -> 3%, clamped by `maxSlipPct` when the caller
-  // set a tighter one. Never above 3, so a route can no longer fill far below the
-  // number shown on the confirmation card.
-  const uniSlips = slipLadder(maxSlipPct);
-  const uniSteps = uniSlips.map((s) => () => tryUni(s));
+  // One band for every swap: 1% -> 3% -> 5% -> 10%, clamped by `maxSlipPct` when the caller
+  // set a tighter one.
+  const slips = slipLadder(maxSlipPct);
   // Providers are ordered by quoted output, highest first, which is the deepest liquidity.
   // A route quoting 0 or nothing is dropped: there is no point attempting it. Uniswap with
   // a positive quote brings its whole slippage ladder; Relay and LI.FI get one attempt each.
-  const providers: Array<{ out: bigint; steps: Array<() => Promise<{ outWei: bigint; txHashes: string[]; route: string }>> }> = [
-    { out: uniOut, steps: uniOut > 0n ? uniSteps : [] },
-    { out: rOut, steps: rOut > 0n ? [tryRelay] : [] },
-    { out: lOut, steps: lOut > 0n ? [tryLifi] : [] },
+  const providers: Array<{ out: bigint; steps: Step[] }> = [
+    {
+      out: uniOut,
+      steps: uni ? slips.map((slip) => ({ route: `uniswap(slip ${slip}%)`, run: () => uniExec(fromAddr, toAddr, amountInWei, uni.fee, floorAt(uni.out, slip), ctx) })) : [],
+    },
+    { out: rOut, steps: rOut > 0n ? [relayStep] : [] },
+    { out: lOut, steps: lOut > 0n ? [lifiStep] : [] },
     {
       out: v2Out,
-      steps: v2
-        ? slipLadder(maxSlipPct).map((slip) => async () => ({
-            ...(await v2Exec(fromAddr, toAddr, amountInWei, v2.path, (v2.out * BigInt(Math.floor((100 - slip) * 100))) / 10000n, ctx)),
-            route: `pancake-v2(slip ${slip}%)`,
-          }))
-        : [],
+      steps: v2 ? slips.map((slip) => ({ route: `pancake-v2(slip ${slip}%)`, run: () => v2Exec(fromAddr, toAddr, amountInWei, v2.path, floorAt(v2.out, slip), ctx) })) : [],
     },
   ].sort((a, b) => (b.out > a.out ? 1 : b.out < a.out ? -1 : 0));
   // LI.FI is the PRIMARY router: if its rate is within tolerance and it quoted in time, it
@@ -294,23 +289,15 @@ export async function swapExactInBest(
   // best-of order stands.
   const bestOther = [uniOut, rOut, v2Out].reduce((a, b) => (b > a ? b : a), 0n);
   if (lifiPreferred(lOut, bestOther)) {
-    const idx = providers.findIndex((p) => p.out === lOut && p.steps.length && p.steps[0] === tryLifi);
+    const idx = providers.findIndex((p) => p.steps[0] === lifiStep);
     if (idx > 0) providers.unshift(providers.splice(idx, 1)[0]);
   }
   const order = providers.flatMap((p) => p.steps);
   if (order.length === 0) throw new Error('no route quoted a positive output for this pair');
 
-  for (const step of order) {
-    try {
-      return await step();
-    } catch (e) {
-      const why = (e as Error).message.slice(0, 70);
-      // A route that fails and is covered by the next one still has to be visible. Reported
-      // only when they ALL fail, a repeated failure that the fallback keeps rescuing never
-      // shows up in the log until the day it becomes a total failure.
-      console.log(`[swap] route failed, trying the next one: ${why}`);
-      errors.push(why);
-    }
+  for (const { route, run } of order) {
+    const r = await attempt(route, run);
+    if (r) return r;
   }
   throw new Error('All swap routes failed:\n' + errors.join('\n'));
 }

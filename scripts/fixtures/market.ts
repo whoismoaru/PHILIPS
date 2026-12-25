@@ -1,8 +1,9 @@
 /**
  * A make-believe market for the tests that drive the bot: a few tokens on BSC and on Solana, and
- * what the nodes and the data websites would answer about them. Add a token to `bscTokens` or
- * `solTokens` and it exists. Every price is 1 to 1, except the dollar price of a coin.
+ * what the nodes and the data websites would answer about them. A token exists once addToken made it,
+ * or once it is in `solTokens`. Every price is 1 to 1, except the dollar price of a coin.
  */
+import { createRequire } from 'node:module';
 import { ethers } from 'ethers';
 import { bsc, solana, web } from './bot.js';
 
@@ -30,6 +31,13 @@ export type BscToken = {
   usd?: number;
 };
 export const bscTokens: Record<string, BscToken> = {};
+/** Add a token under an address nobody used yet. */
+export function addToken(t: Partial<BscToken> = {}): string {
+  const n = Object.keys(bscTokens).length + 1;
+  const ca = ethers.getAddress(ethers.toBeHex((BigInt(n) << 32n) | 0xc0den, 20));
+  bscTokens[ca] = { sym: `T${n}`, ...t };
+  return ca;
+}
 export const token = (ca: string): BscToken | undefined => Object.entries(bscTokens).find(([a]) => same(a, ca))?.[1];
 
 /** A pool address says what it is: its kind in the first byte, its token in the rest. */
@@ -46,12 +54,32 @@ const EVM = new ethers.Interface([
   'function approve(address,uint256) returns (bool)',
   'function transfer(address to, uint256 amount) returns (bool)',
   'function deposit() payable',
+  'function withdraw(uint256 amount)',
   'function getPool(address a, address b, uint24 fee) view returns (address)',
   'function getPair(address a, address b) view returns (address)',
   'function getAmountsOut(uint256 amount, address[] path) view returns (uint256[])',
   'function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256 amount, uint256, address[] path, address, uint256)',
   'function exactInputSingle((address tokenIn, address tokenOut, uint24 fee, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum, uint160 sqrtPriceLimitX96) p) payable returns (uint256)',
+  // What an aggregator's transaction does here. The real ones are calldata nobody reads.
+  'function swapAt(address from, address to, uint256 amount) payable',
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function liquidity() view returns (uint128)',
+  'function slot0() view returns (uint160, int24, uint16, uint16, uint16, uint8, bool)',
+  'function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline) p) payable returns (uint256, uint128, uint256, uint256)',
+  'event Transfer(address indexed from, address indexed to, uint256 indexed id)',
 ]);
+/** The events of the transaction being run. */
+let logs: Array<{ address: string; topics: string[]; data: string }> = [];
+
+/** Stands for BNB itself, in the books and in a quote. */
+export const BNB = ethers.ZeroAddress;
+/** What the BNB balances start with. */
+const FUNDS = ethers.parseEther('5');
+const asWrapped = (a: string): string => (same(a, BNB) ? WBNB : a);
+/** What `n` of `a` is worth in `b`. */
+const price = (n: bigint, a: string, b: string): bigint =>
+  same(asWrapped(a), WBNB) && same(b, USDT) ? n * BNB_USD : same(a, USDT) && same(asWrapped(b), WBNB) ? n / BNB_USD : n;
 
 /** One contract call against `moved`, what earlier calls of the same simulation changed. */
 function evm(to: string, data: string, value: bigint, from: string, moved: Map<string, bigint>): string {
@@ -61,6 +89,7 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
   const ret = (...v: unknown[]): string => EVM.encodeFunctionResult(call.fragment, v);
   const key = (t: string, who: string): string => `${lc(t)}:${lc(who)}`;
   const start = (t: string, who: string): bigint => {
+    if (same(t, BNB)) return FUNDS;
     if (!isPool(who)) return token(t)?.held && same(who, wallet) ? token(t)!.held! : 0n;
     const usd = BigInt(Object.entries(bscTokens).find(([ca]) => same(who, poolOf('aa', ca)) || same(who, poolOf('bb', ca)))![1].usd ?? 80_000);
     return ethers.parseEther('1') * (same(t, WBNB) ? usd / BNB_USD : usd);
@@ -76,7 +105,6 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
     add(t, b, arrived);
     return arrived;
   };
-  const price = (n: bigint, a: string, b: string): bigint => (same(a, WBNB) && same(b, USDT) ? n * BNB_USD : same(a, USDT) && same(b, WBNB) ? n / BNB_USD : n);
   const pairOf = (kind: 'aa' | 'bb', a: string, b: string): string => {
     const ca = [a, b].find((x) => token(x));
     return ca && [a, b].some((x) => same(x, token(ca)!.stable ? USDT : WBNB)) ? poolOf(kind, ca) : ethers.ZeroAddress;
@@ -104,6 +132,7 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
     case 'allowance': return ret(ethers.MaxUint256);
     case 'approve': return ret(true);
     case 'deposit': add(to, from, value); return '0x';
+    case 'withdraw': move(to, from, to, args.amount); add(BNB, from, args.amount); return '0x';
     case 'transfer': move(to, from, args.to, args.amount); return ret(true);
     case 'getPool': return ret(args.fee === 2500n ? pairOf('aa', args.a, args.b) : ethers.ZeroAddress);
     case 'getPair': return ret(pairOf('bb', args.a, args.b));
@@ -133,6 +162,29 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
       move(tokenOut, pool, from, out);
       return ret(out);
     }
+    case 'token0': case 'token1': {
+      const ca = Object.keys(bscTokens).find((t) => same(to, poolOf('aa', t)))!;
+      const pair = [ca, token(ca)!.stable ? USDT : WBNB].sort((a, b) => (lc(a) < lc(b) ? -1 : 1));
+      return ret(pair[name === 'token0' ? 0 : 1]);
+    }
+    case 'liquidity': return ret(10n ** 20n);
+    case 'slot0': return ret(2n ** 96n, 0, 0, 1, 1, 0, true);
+    case 'mint': {
+      const p = args.p;
+      const pool = pairOf('aa', p.token0, p.token1);
+      move(p.token0, from, pool, p.amount0Desired);
+      move(p.token1, from, pool, p.amount1Desired);
+      add(to, p.recipient, 1n); // the position NFT
+      const id = 1000n + bal(to, p.recipient);
+      logs.push({ address: to, ...EVM.encodeEventLog('Transfer', [ethers.ZeroAddress, p.recipient, id]) });
+      return ret(id, 1n, p.amount0Desired, p.amount1Desired);
+    }
+    case 'swapAt': {
+      const [a, b, amount] = args as unknown as [string, string, bigint];
+      if (!same(a, BNB)) move(a, from, to, amount); // BNB arrived with the call
+      add(b, from, price(amount, a, b));
+      return '0x';
+    }
   }
   throw new Error('execution reverted');
 }
@@ -141,35 +193,125 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
 const wallet = new ethers.Wallet('0x' + '11'.repeat(32)).address;
 /** Raw transactions the BSC node was handed. A test that expects none checks this. */
 export const broadcast: string[] = [];
+
+/**
+ * The chain behind the node. It turns every transaction down until a test sets `mining`; from then
+ * on each one makes a block, and the swap websites hand out transactions to send.
+ */
+export const chain = {
+  mining: false,
+  /** How many blocks behind the node is that answers for a balance. */
+  behind: 0,
+  /** What every transaction so far changed, one entry per block. */
+  books: [new Map<string, bigint>()],
+  /** `call` is the contract function it called, empty for a plain transfer of BNB. */
+  mined: [] as Array<{ tx: ethers.Transaction; call: string; block: number; ok: boolean; logs: typeof logs }>,
+};
+/** How many transactions of this kind went through. */
+export const count = (call: string): number => chain.mined.filter((m) => m.ok && m.call === call).length;
+const FIRST_BLOCK = 16;
+const GAS = 10n ** 13n;
+const tip = (): number => FIRST_BLOCK + chain.books.length - 1;
+/** The books a read at `tag` sees. */
+function booksAt(tag: string): Map<string, bigint> {
+  const reached = tip() - chain.behind;
+  const block = tag.startsWith('0x') ? Number(tag) : reached;
+  if (block > reached) throw new Error('header not found');
+  return new Map(chain.books[Math.max(0, block - FIRST_BLOCK)]);
+}
+/** What the wallet holds of a token now, or of BNB. */
+export const holding = (t: string): bigint => (chain.books.at(-1)!.get(`${lc(t)}:${lc(wallet)}`) ?? 0n) + (same(t, BNB) ? FUNDS : (token(t)?.held ?? 0n));
+
+/** Run one transaction, keep what it changed, and give its hash. */
+export function mine(raw: string): string {
+  const tx = ethers.Transaction.from(raw);
+  if (tx.nonce !== chain.mined.length) throw new Error(tx.nonce < chain.mined.length ? 'nonce too low' : 'nonce too high');
+  const from = `${lc(BNB)}:${lc(tx.from!)}`;
+  const pay = (books: Map<string, bigint>, n: bigint): unknown => books.set(from, (books.get(from) ?? 0n) - n);
+  let books = new Map(chain.books.at(-1));
+  let ok = true;
+  logs = [];
+  try {
+    if (tx.data !== '0x') evm(tx.to!, tx.data, tx.value, tx.from!, books);
+    pay(books, tx.value);
+  } catch {
+    books = new Map(chain.books.at(-1));
+    logs = [];
+    ok = false;
+  }
+  pay(books, GAS);
+  chain.books.push(books);
+  chain.mined.push({ tx, call: EVM.parseTransaction(tx)?.name ?? '', block: tip(), ok, logs });
+  return tx.hash!;
+}
+const hex = (n: bigint | number): string => ethers.toQuantity(n);
+const minedTx = (hash: string) => chain.mined.find((m) => m.tx.hash === hash);
+
 bsc.push((method, p) => {
   switch (method) {
     case 'eth_chainId': return '0x38';
-    case 'eth_blockNumber': return '0x10';
-    case 'eth_getBalance': return ethers.toBeHex(ethers.parseEther('5'));
+    case 'eth_blockNumber': return hex(tip());
+    case 'eth_getBalance': return hex(FUNDS + (booksAt(p[1]).get(`${lc(BNB)}:${lc(p[0])}`) ?? 0n));
     case 'eth_gasPrice': case 'eth_maxPriorityFeePerGas': return '0x5f5e100';
     case 'eth_getCode': return token(p[0]) ? '0x6000' : '0x';
+    case 'eth_getTransactionCount': return hex(chain.mined.length);
+    case 'eth_estimateGas':
+      if (p[0].data) evm(p[0].to, p[0].data, BigInt(p[0].value ?? 0), p[0].from, booksAt('latest'));
+      return '0x30d40';
     case 'eth_getBlockByNumber':
       return {
-        number: '0x10', hash: ethers.ZeroHash, parentHash: ethers.ZeroHash, timestamp: '0x5', nonce: '0x0000000000000000', difficulty: '0x0',
+        number: hex(tip()), hash: ethers.ZeroHash, parentHash: ethers.ZeroHash, timestamp: '0x5', nonce: '0x0000000000000000', difficulty: '0x0',
         gasLimit: '0x1c9c380', gasUsed: '0x0', miner: ethers.ZeroAddress, extraData: '0x', baseFeePerGas: '0x5f5e100', transactions: [],
       };
-    case 'eth_call': return evm(p[0].to, p[0].data ?? p[0].input, BigInt(p[0].value ?? 0), p[0].from ?? ethers.ZeroAddress, new Map());
-    case 'eth_sendRawTransaction': broadcast.push(p[0]); throw new Error('nothing is ever sent');
+    case 'eth_call': return evm(p[0].to, p[0].data ?? p[0].input, BigInt(p[0].value ?? 0), p[0].from ?? ethers.ZeroAddress, booksAt(p[1]));
+    case 'eth_sendRawTransaction':
+      broadcast.push(p[0]);
+      if (!chain.mining) throw new Error('nothing is ever sent');
+      return mine(p[0]);
+    case 'eth_getTransactionReceipt': {
+      const m = minedTx(p[0]);
+      return m
+        ? {
+            transactionHash: m.tx.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), from: m.tx.from, to: m.tx.to, contractAddress: null,
+            logs: m.logs.map((l, i) => ({ ...l, transactionHash: m.tx.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), logIndex: hex(i), removed: false })),
+            logsBloom: `0x${'00'.repeat(256)}`, cumulativeGasUsed: '0x5208', gasUsed: '0x5208', effectiveGasPrice: '0x5f5e100', status: m.ok ? '0x1' : '0x0', type: '0x2',
+          }
+        : null;
+    }
+    case 'eth_getTransactionByHash': {
+      const m = minedTx(p[0]);
+      return m
+        ? {
+            hash: m.tx.hash, blockHash: ethers.ZeroHash, blockNumber: hex(m.block), transactionIndex: '0x0', type: '0x2', chainId: '0x38', from: m.tx.from, to: m.tx.to, nonce: hex(m.tx.nonce),
+            gas: hex(m.tx.gasLimit), gasPrice: '0x5f5e100', maxFeePerGas: hex(m.tx.maxFeePerGas!), maxPriorityFeePerGas: hex(m.tx.maxPriorityFeePerGas!), value: hex(m.tx.value), input: m.tx.data,
+            accessList: [], r: m.tx.signature!.r, s: m.tx.signature!.s, v: hex(m.tx.signature!.yParity), yParity: hex(m.tx.signature!.yParity),
+          }
+        : null;
+    }
   }
 });
 
 /** The BSC swap quotes asked for, newest last: what each would have bought or sold. */
 export const quotes: string[] = [];
+/** The contract LI.FI's transactions go to. Relay's go wherever Relay says. */
+export const DIAMOND = '0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE';
+const RELAY = '0x00000000000000000000000000000000000be1a7';
+/** An aggregator's transaction: `amount` of `a` into `b`, at the market price. */
+export const swapAt = (to: string, a: string, b: string, amount: bigint) => ({ to, data: EVM.encodeFunctionData('swapAt', [a, b, amount]), value: hex(same(a, BNB) ? amount : 0n) });
 
 web.push((url, init) => {
   const [ca, t] = Object.entries(bscTokens).find(([a]) => lc(url).includes(lc(a))) ?? [];
   if (url.includes('li.quest')) {
     quotes.push(url);
-    return { estimate: { toAmount: '1000000000000000000' } };
+    const q = new URL(url).searchParams;
+    const [a, b, amount] = [q.get('fromToken')!, q.get('toToken')!, BigInt(q.get('fromAmount')!)];
+    return { estimate: { toAmount: String(price(amount, a, b)), approvalAddress: DIAMOND }, transactionRequest: chain.mining ? swapAt(DIAMOND, a, b, amount) : undefined };
   }
   if (url.includes('api.relay.link')) {
     quotes.push(String(init?.body));
-    return { details: { currencyOut: { amount: '1000000000000000000' } }, steps: [] };
+    const q = JSON.parse(init.body);
+    const [a, b, amount] = [q.originCurrency, q.destinationCurrency, BigInt(q.amount)];
+    return { details: { currencyOut: { amount: String(price(amount, a, b)) } }, steps: chain.mining ? [{ items: [{ data: swapAt(RELAY, a, b, amount) }] }] : [] };
   }
   if (!ca || !t) return undefined;
   const usd = t.usd ?? 80_000;
@@ -193,6 +335,7 @@ web.push((url, init) => {
 
 // ── Solana ──────────────────────────────────────────────────────────────────
 export const WSOL = 'So11111111111111111111111111111111111111112';
+const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 export type SolToken = {
   sym: string;
@@ -210,6 +353,19 @@ export const jupiter = { listDown: false };
 export const solQuotes: string[] = [];
 export const solSwaps: string[] = [];
 
+/** Pools the bot asked Meteora to open a position in. Like every Solana transaction here, none gets signed. */
+export const solOpens: string[] = [];
+createRequire(import.meta.url)('@meteora-ag/dlmm').create = async (_: unknown, pool: { toBase58(): string }) => ({
+  lbPair: { binStep: 100, tokenXMint: pool, tokenYMint: { toBase58: () => WSOL } },
+  getActiveBin: async () => ({ binId: 0 }),
+  quoteCreatePosition: async () => ({ positionCost: 0.057, binArrayCost: 0, bitmapExtensionCost: 0 }),
+  refetchStates: async () => {},
+  initializePositionAndAddLiquidityByStrategy: async () => {
+    solOpens.push(pool.toBase58());
+    throw new Error('nothing is ever signed');
+  },
+});
+
 /** The account of a Meteora pool: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
 const lbPair = Buffer.alloc(152);
 lbPair.writeUInt16LE(10_000, 8);
@@ -217,6 +373,7 @@ lbPair.writeUInt16LE(100, 80);
 
 solana.push((method, p) => {
   if (method === 'getBalance') return { value: 5_000_000_000 };
+  if (method === 'getTokenAccountsByOwner') return { value: [] };
   if (method !== 'getAccountInfo') return undefined;
   // Each token has one pool, which sits at the token's own address and is told apart by how it is asked for.
   const t = solTokens[p[0]];
@@ -237,6 +394,8 @@ web.push((url, init) => {
     solSwaps.push(`${q.inputMint} > ${q.outputMint}`);
     return { error: 'nothing is ever signed' };
   }
+  if (url.includes('api.dexscreener.com/tokens/v1/solana/') && url.includes(WSOL))
+    return [{ chainId: 'solana', dexId: 'raydium', baseToken: { address: WSOL, symbol: 'SOL' }, quoteToken: { address: USDC, symbol: 'USDC' }, priceUsd: '150', liquidity: { usd: 1e7 } }];
   const [mint, t] = Object.entries(solTokens).find(([m]) => url.includes(m)) ?? [];
   if (!mint || !t) return undefined;
   if (url.includes('jup.ag/tokens/')) return jupiter.listDown ? undefined : [{ id: mint, isVerified: !!t.verified }];

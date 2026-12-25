@@ -1107,10 +1107,10 @@ export function msgTSwapDone(o: {
 }
 
 export function msgError(where: string, err: unknown): string {
-  // `retryOnce` marks errors whose transaction ALREADY landed. Without the warning
-  // line below, this card says "failed" for a mint that in fact succeeded — and the
-  // owner opens a second position with the same capital.
-  const landed = typeof err === 'object' && err !== null && (err as { landed?: boolean }).landed === true;
+  // `retryOnce` and the swap routes mark errors whose transaction ALREADY landed, or may
+  // still. Without the warning line below, this card says "failed" for a mint that in fact
+  // succeeded — and the owner opens a second position with the same capital.
+  const { landed, unsettled } = (typeof err === 'object' && err !== null ? err : {}) as { landed?: boolean; unsettled?: boolean };
   // An ethers revert is a multi-line block (reason/code/transaction) that buries the
   // "do this" line. Take the first line only; the full detail stays in the service log.
   // Callers may pass a string OR an Error object (the latter is needed for `landed`).
@@ -1133,8 +1133,10 @@ export function msgError(where: string, err: unknown): string {
     `${esc('Reason')} : ${code(first)}`,
     '',
     landed
-      ? note('the transaction DID land on-chain. Check /positions before retrying.')
-      : note('try again. Full details are in the service log.'),
+      ? note('the transaction DID land on-chain. Check /positions and /portfolio before retrying.')
+      : unsettled
+        ? note('it may still land. Check /positions and /portfolio before retrying.')
+        : note('try again. Full details are in the service log.'),
     note(nowWib()),
   ].join('\n');
 }
@@ -1785,9 +1787,10 @@ export function msgSolLpOpened(o: {
   );
 }
 
-export function msgRangeStep(tokenSide = false): string {
+export function msgRangeStep(pool: string, tokenSide = false): string {
   return [
     bold('OPEN LP | Set Price Range'),
+    esc(pool),
     '',
     // The range's direction defines what this whole step means: the base side waits for
     // price to FALL into the token, the token side waits for it to RISE into base. One
@@ -1801,9 +1804,10 @@ export function msgRangeStep(tokenSide = false): string {
 }
 
 
-export function msgLegStep(tokenSym: string, rangePct: number): string {
+export function msgLegStep(pool: string, tokenSym: string, rangePct: number): string {
   return [
     bold('OPEN LP · Bid-Ask · How many legs?'),
+    esc(pool),
     '',
     `More legs means a smoother ladder across the −${rangePct}% range, more ${esc(tokenSym)} bought as it dips.`,
     'All legs open in one batched transaction (auto-split if large).',
@@ -1843,16 +1847,17 @@ export function msgLadderOpened(opened: number, total: number, pair: string, dep
 }
 
 export function msgAmountStep(
+  /** The pool, range and legs. The amount is the last question, so this card is the last look at what opens. */
+  about: string,
   symbol: string,
-  maxLabel: string,
   balanceLabel?: string,
   example = '0.05',
 ): string {
   // The balance is shown here on purpose: picking blind and only being told
   // "INSUFFICIENT" on the plan card wastes a step and a round-trip.
-  void maxLabel; // the per-tx limit lives in /settings; it never changed a choice here
   return [
     bold('OPEN LP | Deposit Amount'),
+    esc(about),
     '',
     `\u{1F4BC} ${bold('Balance')} = ${bold(balanceLabel ?? '?')}`,
     '',

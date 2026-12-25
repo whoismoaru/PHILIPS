@@ -123,7 +123,7 @@ show(
   }),
 );
 
-show('ADD 3/4 (amount + balance)', m.msgAmountStep('WETH', '∞', '0.0376 ETH'));
+show('ADD 3/4 (amount + balance)', m.msgAmountStep('$GPU/$BNB (v4, fee 1%) | -50%', 'BNB', '0.0376 BNB'));
 
 show(
   'BUY CONFIRMATION -- DANGER',

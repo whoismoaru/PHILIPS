@@ -29,6 +29,8 @@ export type ChainCtx = {
   rpcUrl: string;
   /** The active signer. A VoidSigner (address 0x0) when no wallet is connected. */
   wallet: ethers.Wallet | ethers.VoidSigner;
+  /** Every transaction broadcast on this chain since it was built, oldest first (spendOnce.ts). */
+  sent: Array<{ hash: string; nonce: number }>;
   factory: ethers.Contract;
   positionManager: ethers.Contract;
   weth: ethers.Contract;
@@ -192,6 +194,14 @@ function basesOf(d: Def): BaseAsset[] {
  */
 const POLL_MS = 500;
 
+/**
+ * The node read the transaction and turned it down, so it cannot land. A timeout says nothing of
+ * the kind, nor does "already known"; and a used nonce may have been used by this very transaction,
+ * through the relay tried before.
+ */
+const refusedByNode = (e: any): boolean =>
+  e?.code === 'INSUFFICIENT_FUNDS' || e?.code === 'REPLACEMENT_UNDERPRICED' || (typeof e?.error?.message === 'string' && !/already known|known transaction|nonce/i.test(e.error.message));
+
 function build(key: string, d: Def): ChainCtx {
   // staticNetwork: we already know the chainId, so do not spend a round-trip
   // detecting it. batchMaxCount 1: public BSC RPCs reject batched JSON-RPC and
@@ -232,7 +242,9 @@ function build(key: string, d: Def): ChainCtx {
   // will not serve receipt reads. If the private path fails it falls back to a
   // public broadcast so a tx NEVER fails to land. Active when d.privateRpc is set.
   if (d.privateRpc) {
-    const priv = mkJson(d.privateRpc);
+    const req = new ethers.FetchRequest(d.privateRpc);
+    req.timeout = 10_000; // ethers waits 5 minutes by default, and a stalled relay would hold the swap that long
+    const priv = new ethers.JsonRpcProvider(req, d.chainId, jsonOpts);
     const publicBroadcast = provider.broadcastTransaction.bind(provider);
     provider.broadcastTransaction = async (signedTx: string) => {
       let resp;
@@ -246,6 +258,31 @@ function build(key: string, d: Def): ChainCtx {
       resp.wait = (confirms?: number, timeout?: number) =>
         provider.waitForTransaction(resp.hash, confirms, timeout) as ReturnType<typeof resp.wait>;
       return resp;
+    };
+  }
+
+  // What was sent, for a swap route that fails without knowing whether its transaction got out.
+  // Noted before the answer comes: an answer that never comes is the case that matters.
+  const sent: ChainCtx['sent'] = [];
+  {
+    const broadcast = provider.broadcastTransaction.bind(provider);
+    provider.broadcastTransaction = async (signedTx: string) => {
+      const { hash, nonce } = ethers.Transaction.from(signedTx);
+      const tx = { hash: hash!, nonce };
+      sent.push(tx);
+      try {
+        return await broadcast(signedTx);
+      } catch (e) {
+        // One node can take it without answering, and the next then calls its nonce used. That
+        // error made the caller sign it again under a new nonce, which pays twice.
+        for (let i = 0; i < 3; i++) {
+          if (i) await new Promise((r) => setTimeout(r, 700)); // a node a block behind does not know it yet
+          const got = await provider.getTransaction(hash!).catch(() => null);
+          if (got) return got;
+        }
+        if (refusedByNode(e)) sent.splice(sent.indexOf(tx), 1);
+        throw e;
+      }
     };
   }
 
@@ -269,6 +306,7 @@ function build(key: string, d: Def): ChainCtx {
     dexLabel: d.dexLabel,
     provider,
     wallet,
+    sent,
     factory: new ethers.Contract(d.factory, FACTORY_ABI, wallet),
     positionManager: new ethers.Contract(d.pm, POSITION_MANAGER_ABI, wallet),
     weth: new ethers.Contract(d.weth, WETH_ABI, wallet),

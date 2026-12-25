@@ -13,10 +13,11 @@ const src = readFileSync('src/index.ts', 'utf8');
 // One implementation. A second copy of the money path is how the auto and confirmed
 // routes start behaving differently.
 assert.equal((src.match(/async function execTSwap\(/g) ?? []).length, 1, 'execTSwap must exist exactly once');
-assert.ok(/bot\.action\('tswapok', execTSwap\)/.test(src), 'the Confirm button must call the same function');
+assert.ok(/bot\.action\('tswapok', \(ctx\) => execTSwap\(ctx\)\)/.test(src), 'the Confirm button must call the same function');
 
 const auto = src.slice(src.indexOf('if (!shortLabel && !config.safety.dryRun)'), src.indexOf('const kb = shortLabel'));
-assert.ok(/return execTSwap\(auto\)/.test(auto), 'the automatic path must go through execTSwap');
+assert.ok(/return execTSwap\(auto, tflow\)/.test(auto), 'the automatic path must go through execTSwap');
+assert.ok(/tswapFlows\.spend\(/.test(auto), 'the automatic path must use the flow up before it sends');
 assert.ok(/!shortLabel/.test(auto), 'a shortfall must still stop before anything is sent');
 assert.ok(/!config\.safety\.dryRun/.test(auto), 'a dry run must never send');
 // BUY and SELL both run automatically since 16 Sep 2026 -- one behaviour, not two.
@@ -35,7 +36,8 @@ const sd = readFileSync('src/commands/send.ts', 'utf8');
 assert.equal((sd.match(/async function execSend\(/g) ?? []).length, 1, 'execSend must exist exactly once');
 assert.ok(/bot\.action\('sndgo'/.test(sd), 'the withdraw Confirm button must stay registered; the dry run still uses it');
 const sdAuto = sd.slice(sd.indexOf('if (!config.safety.dryRun) {'), sd.indexOf('return ctx.reply(\n    msg.msgSendConfirm'));
-assert.ok(/return execSend\(auto\)/.test(sdAuto), 'the automatic withdrawal must go through execSend');
+assert.ok(/return execSend\(auto, flow\)/.test(sdAuto), 'the automatic withdrawal must go through execSend');
+assert.ok(/flows\.spend\(/.test(sdAuto), 'the automatic withdrawal must use the flow up before it sends');
 // The ceiling is checked before confirm() is ever called; without it an auto-send could
 // leave the wallet unable to pay for its own gas.
 assert.ok(/wei > usableNow/.test(sd), 'the amount must be checked against what may actually be sent');
