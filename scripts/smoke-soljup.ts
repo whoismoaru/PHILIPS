@@ -90,8 +90,8 @@ assert.ok(/not confirmed within/.test(jup), 'a timeout must be said out loud, ne
 // No confirm tap on the live path, matching the EVM swap since 16 Sep 2026.
 const idx = readFileSync('src/index.ts', 'utf8');
 const quoteFn = idx.slice(idx.indexOf('async function solBuyQuoteCard'), idx.indexOf('async function solSpendable'));
-assert.ok(/if \(!config\.safety\.dryRun\)[\s\S]{0,600}executeSwap/.test(quoteFn), 'the buy must execute as soon as the amount is set');
-assert.ok(quoteFn.indexOf('solBuyFlows.delete') < quoteFn.indexOf('executeSwap'), 'the flow must be cleared BEFORE the send, or a second amount buys twice');
+assert.ok(/if \(!config\.safety\.dryRun\)[\s\S]{0,1000}executeSwap/.test(quoteFn), 'the buy must execute as soon as the amount is set');
+assert.ok(/!solBuyFlows\.spend\([^)]*\)\) return;[\s\S]*executeSwap/.test(quoteFn), 'the flow must be used up BEFORE the send, or a second amount buys twice');
 // DRY_RUN keeps the card instead, so the numbers can still be read without a send.
 assert.ok(quoteFn.indexOf('msgSolBuyConfirm') > quoteFn.indexOf('executeSwap'), 'DRY_RUN must fall through to the card, not to a send');
 // Lamports are integers. Percent arithmetic in floats rounds a 9-decimal amount and asks

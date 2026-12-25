@@ -2,7 +2,7 @@ import { Markup, Input } from 'telegraf';
 import { rmSync, writeFileSync } from 'node:fs';
 import { loadImage } from '@napi-rs/canvas';
 import { config } from '../config.js';
-import { bot, html, editProgress, maxEthLabel, registerFlowReset, startKeyboard, startCard } from '../core.js';
+import { bot, html, editProgress, maxEthLabel, registerFlowReset, resetFlows, startKeyboard, startCard } from '../core.js';
 import { getChain, rebuildChains, CHAINS, DEFAULT_CHAIN } from '../chains.js';
 import * as chainToggle from '../chainToggle.js';
 import * as walletStore from '../walletStore.js';
@@ -386,6 +386,8 @@ bot.action(/^pct:(buy|sell|add|stop|bridge|legs|send|solrange|solsize)$/, async 
 
 bot.action(/^pctedit:((?:buy|sell|add)(?:\.evms|\.sol)?|stop|bridge|legs|send|solrange|solsize)$/, async (ctx) => {
   const flow = ctx.match[1] as pctPresets.PctFlow;
+  // The next number typed is for this prompt, not for a buy or LP card left open.
+  resetFlows(ctx.from!.id);
   pctPresets.askEdit(ctx.from!.id, flow);
   await ctx.answerCbQuery();
   const dual = dualOf(flow);

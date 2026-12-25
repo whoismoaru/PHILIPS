@@ -2,6 +2,7 @@ import { Markup } from 'telegraf';
 import { ethers } from 'ethers';
 import { config } from '../config.js';
 import { bot, html, editProgress, mapLimit, POS_CARD_CONCURRENCY } from '../core.js';
+import { bindButtons } from '../flows.js';
 import { ctxOf, CHAINS, DEFAULT_CHAIN } from '../chains.js';
 import { getPositionDetail, collectFeesOnly, removeLiquidityPct } from '../uniswap.js';
 import { v4BaseDecimals, v4BaseSymbol, listPositionsV4, collectFeesV4, invalidateV4ListCache } from '../uniswapV4.js';
@@ -16,6 +17,10 @@ import * as msg from '../messages.js';
  * close path, which already handles the burn, the journal entry and the cash-out. It is
  * reached from the Remove Liquidity button on a position card.
  */
+
+// The second half of a double tap is handled after the first is done, when `claiming` and
+// `removing` below are clear again: a second 50% would come out of what the first one left.
+bindButtons(/^(?:claim|rmok):/);
 
 // ---------- /claim_fees: harvest fees without closing the position ----------
 /** One claimable position, from either protocol. */

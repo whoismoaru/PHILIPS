@@ -11,7 +11,8 @@ import {
   type AddressLookupTableAccount,
 } from '@solana/web3.js';
 import { config } from '../config.js';
-import { bot, html, editProgress, parseAmt, isStaleFlow, registerFlowReset, sendTxNonceSafe } from '../core.js';
+import { bot, html, editProgress, parseAmt, isStaleFlow, sendTxNonceSafe } from '../core.js';
+import { FlowMap } from '../flows.js';
 import { CHAINS, isStableBase, txButtons, type ChainCtx, type BaseKind } from '../chains.js';
 import { TRADE_LIMIT_PCT } from '../tradeLimit.js';
 import { ERC20_ABI } from '../chain.js';
@@ -67,9 +68,8 @@ const GAS_RESERVE_WEI = ethers.parseEther('0.0005');
 
 type Dir = 'in' | 'out'; // in = EVM -> Solana, out = Solana -> EVM
 type Flow = { key: string; dir: Dir; kind: BaseKind; awaitingAmount: boolean; startedAt: number };
-const flows = new Map<number, Flow>();
+const flows = new FlowMap<Flow>(/^brsp:/, 'Expired. Start again with /bridge.');
 const inFlight = new Set<number>();
-registerFlowReset((uid) => flows.delete(uid));
 /** Opening the /bridge menu drops a half-finished Solana bridge, so a typed number cannot reach it. */
 export const clearSolBridge = (uid: number): void => void flows.delete(uid);
 
@@ -259,21 +259,19 @@ export async function handleSolBridgeAmount(ctx: any, raw: string): Promise<bool
 
 async function run(ctx: any, f: Flow, amount: bigint): Promise<void> {
   const uid = ctx.from.id;
-  if (inFlight.has(uid)) return;
   const cc = CHAINS[f.key]!;
-  const prog = await ctx.reply(msg.msgProgress('requesting bridge quote…'), html);
-  if (amount > (await usable(f))) {
-    await editProgress(ctx, prog, msg.msgError('bridge', 'That is more than you can send after the fee reserve.'));
-    return;
-  }
-  if (f.dir === 'in' && f.kind !== 'weth' && (await evmBalance(cc, 'weth')) < GAS_RESERVE_WEI) {
-    await editProgress(ctx, prog, msg.msgError('bridge', `Not enough ${cc.nativeSymbol} for gas on ${cc.label}.`));
-    return;
-  }
+  const refuse = async (why: string) => void (await ctx.reply(msg.msgError('bridge', why), html));
+  if (inFlight.has(uid)) return refuse('Another bridge is still running, so this one was not sent. Start it again when that one is done.');
+  if (amount > (await usable(f))) return refuse('That is more than you can send after the fee reserve.');
+  if (f.dir === 'in' && f.kind !== 'weth' && (await evmBalance(cc, 'weth')) < GAS_RESERVE_WEI) return refuse(`Not enough ${cc.nativeSymbol} for gas on ${cc.label}.`);
+  // Used up before anything is sent: a double tap must not bridge twice, and a Cancel tapped
+  // while the balance was read still counts.
+  if (!flows.spend(uid, f)) return;
   inFlight.add(uid);
-  flows.delete(uid); // before sending: a double tap must not bridge twice
   store.beginMoneyOp();
+  let prog: { message_id: number } | undefined;
   try {
+    prog = (await ctx.reply(msg.msgProgress('requesting bridge quote…'), html)) as { message_id: number };
     const q = await relayQuote(cc, f.dir, f.kind, amount);
     const d = q.details ?? {};
     const impact = d.totalImpact?.percent != null ? Math.abs(Number(d.totalImpact.percent)) : null;

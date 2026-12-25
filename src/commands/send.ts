@@ -1,7 +1,8 @@
 import { Markup } from 'telegraf';
 import { ethers } from 'ethers';
 import { config } from '../config.js';
-import { bot, html, editProgress, parseAmt, isStaleFlow, registerFlowReset, resetFlows } from '../core.js';
+import { bot, html, editProgress, parseAmt, isStaleFlow, resetFlows } from '../core.js';
+import { FlowMap } from '../flows.js';
 import { CHAINS, isStableBase, type ChainCtx, type BaseAsset } from '../chains.js';
 import { ERC20_ABI } from '../chain.js';
 
@@ -57,9 +58,8 @@ type SendFlow = {
   startedAt: number;
 };
 
-const flows = new Map<number, SendFlow>();
+const flows = new FlowMap<SendFlow>(/^(?:snd:\w+|snds|sndpct):|^sndgo$/, 'Expired. Start again with /withdraw.');
 const sending = new Set<number>();
-registerFlowReset((uid) => flows.delete(uid));
 
 /** Native that MUST be left for gas -- sending everything fails the transaction itself. */
 const fmtAmt = (wei: bigint, dec: number) => Number(ethers.formatUnits(wei, dec)).toLocaleString('id-ID', {
@@ -352,13 +352,15 @@ export async function handleSendAmount(ctx: any, raw: string): Promise<boolean> 
 }
 
 async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
-  const cc = CHAINS[flow.chainKey!] ?? (null as unknown as ChainCtx);
+  // One amount per flow, and none after a Cancel tapped while the balance was read.
+  if (flows.get(ctx.from.id) !== flow || !flow.awaitingAmount) return;
   flow.amountWei = wei;
   flow.awaitingAmount = false;
   // No confirm step, matching /swap and /bridge. What the button used to guard is still
   // guarded: the amount was checked against the spendable balance (gas reserve included)
   // before this is reached, and a dry run still sends nothing.
   if (!config.safety.dryRun) {
+    flows.spend(ctx.from.id, flow);
     const prog = await ctx.reply(
       msg.msgProgress(`withdrawing ${fmtAmt(wei, flow.asset!.decimals)} ${flow.asset!.symbol} on ${chainLabelOf(flow.chainKey!)}…`),
       html,
@@ -369,7 +371,7 @@ async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
     auto.answerCbQuery = async () => {};
     auto.editMessageText = (text: string, extra?: any) =>
       ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
-    return execSend(auto);
+    return execSend(auto, flow);
   }
   return ctx.reply(
     msg.msgSendConfirm({
@@ -393,13 +395,14 @@ async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
 /**
  * Send the withdrawal the flow describes. Registered as Confirm, and called directly
  * when an amount is entered -- one implementation, so the two entry points cannot drift
- * on the one path in this bot that sends money OUT of the wallet.
+ * on the one path in this bot that sends money OUT of the wallet. The second hands over
+ * `order`, a flow it has already used up.
  */
-async function execSend(ctx: any) {
+async function execSend(ctx: any, order?: SendFlow) {
   const uid = ctx.from!.id;
-  const flow = flows.get(uid);
+  const flow = order ?? flows.get(uid);
   if (!flow?.amountWei || !flow.asset || !flow.to) return ctx.answerCbQuery('Expired. Start again with /send.');
-  if (sending.has(uid)) return ctx.answerCbQuery('Processing…');
+  if (sending.has(uid)) return ctx.editMessageText(msg.msgError('send', 'Another withdrawal is still running, so this one was not sent. Start it again when that one is done.'), html);
   sending.add(uid);
   store.beginMoneyOp();
   const cc = CHAINS[flow.chainKey!] ?? (null as unknown as ChainCtx);

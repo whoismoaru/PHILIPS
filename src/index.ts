@@ -1,4 +1,5 @@
 import './commands/retiredButtons.js'; // first: its handlers must run before every other button
+import { FlowMap, bindButtons, endWhenFlowOpens, oncePerTap } from './flows.js'; // second: it checks the buttons all the others handle
 import { Markup, Input } from 'telegraf';
 import {
   bot,
@@ -339,7 +340,7 @@ type AddFlow = {
   limitTick?: number;
   startedAt: number; // epoch ms, for session expiry, so a stale number is never consumed
 };
-const flows = new Map<number, AddFlow>();
+const flows = new FlowMap<AddFlow>(/^(?:pick|rng|shape|leg|amt|addamt):|^(?:addok|pool:refresh|back:(?:pool|range|shape|legs|amount))$/, 'Expired. Paste the CA again.');
 
 /**
  * Drop EVERY half-finished flow belonging to a user. The text handler picks its
@@ -354,6 +355,7 @@ const flows = new Map<number, AddFlow>();
  */
 type Hub = { ca: string; chainKey: string; text: string; kb: any; sym: string; dec: number; screenText: string; bahaya: boolean; reasons: string[]; failed: boolean; pools?: explore.TokenPool[] };
 const hubs = new Map<number, Hub>();
+bindButtons(/^(?:hp|qba|qbp):|^hub:back$/, 'Expired. Paste the CA again.', (uid) => hubs.get(uid));
 
 /**
  * The answer of every buy and LP button for a token the screening judged dangerous. A card and
@@ -369,14 +371,7 @@ const poolsOr = async (gecko: Promise<explore.TokenPool[] | null>, krystalToo: (
   return k.length ? k : null;
 };
 
-// Every piece of per-user state is registered with the central cleaner. The text
-// handler picks its destination by static priority, so a stale flow can swallow an
-// amount typed for a new one (a leftover /buy catching the /add_lp wizard's amount).
-registerFlowReset((uid) => {
-  flows.delete(uid);
-  tswapFlows.delete(uid);
-  hubs.delete(uid);
-});
+registerFlowReset((uid) => void hubs.delete(uid));
 // Wizard and swap sessions expire: if a user walks away and types some other number
 // much later, it must not be eaten by a stale flow. 15 minutes.
 
@@ -2333,6 +2328,10 @@ const tightLabel = (p: explore.TokenPool): string => {
 const hookFee = (p: explore.TokenPool): boolean =>
   p.protocol === 'v4' && p.fee === 0 && !!p.poolKey?.hooks && p.poolKey.hooks !== ethers.ZeroAddress;
 
+/** The pool a card is about, named as on the token card: "$GPU/$BNB (v4, fee 1%)". */
+const poolName = (p: explore.TokenPool): string =>
+  `$${p.otherSymbol}/$${p.baseSymbol} (${p.protocol}, ${hookFee(p) ? 'dynamic fee' : `fee ${Number((p.fee / 10_000).toFixed(2))}%`})`;
+
 /** Volume that proves a pool HAS traded, so a zero fee-growth reading means the
  *  fee went somewhere other than the LPs rather than that nothing happened yet. */
 const NO_FEE_VOL_USD = 5_000;
@@ -2408,7 +2407,7 @@ async function renderRangeStep(ctx: any, flow: AddFlow, edit: boolean) {
   const rows = [RANGE_OPTIONS.map((o) => Markup.button.callback(`-${o.pct}%`, `rng:${o.pct}`))];
   rows.push([Markup.button.callback('⬅️ Back', 'back:pool'), Markup.button.callback('❌ Cancel', 'cancel')]);
   rows.push([Markup.button.callback('⬅️ Back to Menu', 'positions_back')]);
-  const text = msg.msgRangeStep();
+  const text = msg.msgRangeStep(poolName(flow.selected!));
   const extra = { ...html, ...Markup.inlineKeyboard(rows) };
   await (edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra));
 }
@@ -2458,7 +2457,8 @@ async function renderAmountStep(ctx: any, flow: AddFlow, edit: boolean) {
   const dec = wizardBase(flow).decimals;
   const raw = await rawBalanceFor(flow).catch(() => null);
   const balLabel = raw === null ? '?' : `${msg.cleanUnits(raw, dec)} ${a.symbol}`;
-  const text = msg.msgAmountStep(a.symbol, a.capLabel, balLabel, a.example);
+  const about = [poolName(flow.selected!), `-${flow.rangePct}%`, ...((flow.legs ?? 1) > 1 ? [`${flow.legs} legs`] : [])].join(' | ');
+  const text = msg.msgAmountStep(about, a.symbol, balLabel, a.example);
   const extra = { ...html, ...Markup.inlineKeyboard(rows) };
   await (edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra));
 }
@@ -2490,9 +2490,9 @@ async function usableFor(flow: AddFlow): Promise<bigint> {
 }
 
 bot.action(/^amt:([\d.]+)$/, async (ctx: any) => {
-  await ctx.answerCbQuery();
   const flow = getFlow(ctx);
-  if (!flow?.awaitingAmount) return;
+  if (!flow?.awaitingAmount) return ctx.answerCbQuery('Expired. Paste the CA again.');
+  await ctx.answerCbQuery();
   if (isStaleFlow(flow.startedAt)) {
     flows.delete(ctx.from.id);
     return ctx.reply(msg.msgSessionExpired(), html);
@@ -2518,17 +2518,15 @@ bot.action(/^amt:([\d.]+)$/, async (ctx: any) => {
   if (capWei !== null && wei > capWei) wei = capWei;
   if (wei <= 0n) return ctx.reply(msg.msgError('amount', 'That percentage rounds to zero.'), html);
 
-  flow.awaitingAmount = false;
-  flow.ethAmount = ethers.formatUnits(wei, dec);
-  await planThenOpen(ctx, flow);
+  await planThenOpen(ctx, flow, ethers.formatUnits(wei, dec));
 });
 
 
 /** A fixed Add LP amount, in the chain's native coin (/settings -> Add LP). */
 bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
-  await ctx.answerCbQuery();
   const flow = getFlow(ctx);
-  if (!flow?.awaitingAmount) return;
+  if (!flow?.awaitingAmount) return ctx.answerCbQuery('Expired. Paste the CA again.');
+  await ctx.answerCbQuery();
   if (isStaleFlow(flow.startedAt)) {
     flows.delete(ctx.from.id);
     return ctx.reply(msg.msgSessionExpired(), html);
@@ -2544,9 +2542,7 @@ bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
   if (wei > usable) {
     return ctx.reply(msg.msgError('amount', `Only ${msg.cleanUnits(usable, base.decimals)} ${base.symbol} is available after the gas reserve.`), html);
   }
-  flow.awaitingAmount = false;
-  flow.ethAmount = ethers.formatUnits(wei, base.decimals);
-  await planThenOpen(ctx, flow);
+  await planThenOpen(ctx, flow, ethers.formatUnits(wei, base.decimals));
 });
 
 /**
@@ -2556,7 +2552,12 @@ bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
  * but as the card the progress then overwrites, not as a screen waiting for a second tap.
  * Every guard the Confirm button used to sit in front of still runs inside execAdd.
  */
-async function planThenOpen(ctx: any, flow: AddFlow) {
+async function planThenOpen(ctx: any, flow: AddFlow, amount: string) {
+  // One amount per flow: the second half of a double tap, still reading the balance when the
+  // first got here, stops now.
+  if (!flow.awaitingAmount) return;
+  flow.awaitingAmount = false;
+  flow.ethAmount = amount;
   // No confirmation card: the amount IS the confirmation. One progress bubble is sent,
   // and every card execAdd writes from here on lands in it.
   const prog = await ctx.reply(msg.msgProgress('preparing the position…'), html);
@@ -2566,15 +2567,22 @@ async function planThenOpen(ctx: any, flow: AddFlow) {
     ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
   point.editMessageReplyMarkup = async (markup?: any) =>
     ctx.telegram.editMessageReplyMarkup(ctx.chat.id, prog.message_id, undefined, markup).catch(() => {});
+  let failed: Error | undefined;
   try {
     // Silent: the plan is still computed and stored on the flow -- execAdd needs the
     // range, the legs and the v4 leg list -- it is simply not shown as a card to tap.
     await renderPlanStep(point, flow, false, true);
   } catch (err) {
-    return void (await point.editMessageText(msg.msgError('plan', (err as Error).message), html));
+    failed = err as Error;
+  }
+  // Cancel or Back was tapped, or another token opened, while the plan was being made.
+  if (getFlow(ctx) !== flow || flow.ethAmount !== amount) return void (await point.editMessageText(msg.msgCancelled(), html));
+  if (failed) {
+    flow.awaitingAmount = true; // nothing was sent, so the amount step is open again
+    return void (await point.editMessageText(msg.msgError('plan', failed.message), html));
   }
   if (config.safety.dryRun) return void (await point.editMessageText(msg.msgDryRunAddDone(), html));
-  return execAdd(point);
+  return execAdd(point, flow);
 }
 
 /** Step 4/4 — compute and show the plan, then confirm. */
@@ -3058,7 +3066,7 @@ bot.action(/^rng:(\d+)$/, async (ctx) => {
 
 /** Choose the leg count for a Bid-Ask ladder (auto-capped to the pool's spacing when planned). */
 async function renderLegStep(ctx: any, flow: AddFlow, edit: boolean) {
-  const text = msg.msgLegStep(flow.selected?.otherSymbol ?? 'token', flow.rangePct ?? 0);
+  const text = msg.msgLegStep(poolName(flow.selected!), flow.selected!.otherSymbol, flow.rangePct ?? 0);
   // The leg choices come from settings (/settings -> Ladder legs), not a hardcoded list.
   const opts = pctPresets.get('legs').map((n) =>
     Markup.button.callback(n >= 15 ? `${n} legs · 💸 paid RPC` : `${n} legs`, `leg:${n}`),
@@ -3122,6 +3130,14 @@ bot.action('pool:refresh', async (ctx: any) => {
   );
 });
 
+/** Back, past the amount step: no amount is being waited for, and one already given no longer counts. */
+function takeBackAmount(flow: AddFlow): void {
+  flow.awaitingAmount = false;
+  flow.ethAmount = undefined;
+  flow.plan = undefined;
+  flow.ladderPlans = undefined;
+}
+
 bot.action('back:pool', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
@@ -3129,7 +3145,7 @@ bot.action('back:pool', async (ctx) => {
   flow.base = undefined;
   flow.fee = undefined;
   flow.rangePct = undefined;
-  flow.plan = undefined;
+  takeBackAmount(flow);
   await ctx.answerCbQuery();
   await renderPoolStep(ctx, flow, true);
 });
@@ -3138,7 +3154,7 @@ bot.action('back:range', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow || flow.fee === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
   flow.rangePct = undefined;
-  flow.plan = undefined;
+  takeBackAmount(flow);
   await ctx.answerCbQuery();
   await renderRangeStep(ctx, flow, true);
 });
@@ -3146,7 +3162,8 @@ bot.action('back:range', async (ctx) => {
 // Buttons on cards sent before the shape step was removed still land somewhere sensible.
 bot.action('back:shape', async (ctx: any) => {
   const flow = flows.get(ctx.from!.id);
-  if (!flow) return ctx.answerCbQuery('Expired. Start again by pasting the CA.');
+  if (!flow?.selected) return ctx.answerCbQuery('Expired. Start again by pasting the CA.');
+  takeBackAmount(flow);
   await ctx.answerCbQuery();
   return renderRangeStep(ctx, flow, true);
 });
@@ -3154,8 +3171,7 @@ bot.action('back:shape', async (ctx: any) => {
 bot.action('back:legs', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow || flow.rangePct === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-  flow.plan = undefined;
-  flow.ladderPlans = undefined;
+  takeBackAmount(flow);
   await ctx.answerCbQuery();
   await renderLegStep(ctx, flow, true);
 });
@@ -3179,8 +3195,7 @@ bot.action('back:amount', async (ctx) => {
  * straight after the deposit amount is set -- one implementation, so the confirmed path
  * and the direct one cannot drift apart.
  */
-async function execAdd(ctx: any) {
-  const flow = getFlow(ctx);
+async function execAdd(ctx: any, flow = getFlow(ctx)) {
   // The last gate before the money, whichever way the flow got here.
   if (flow?.screenBahaya) {
     flows.delete(ctx.from!.id);
@@ -3191,7 +3206,7 @@ async function execAdd(ctx: any) {
     if (!flow.ethAmount || flow.rangePct === undefined || !flow.v4LadderLegs?.length)
       return ctx.answerCbQuery('Expired. Start again with /add_lp.');
     const { selected, ethAmount, chain } = flow;
-    flows.delete(ctx.from!.id);
+    if (!flows.spend(ctx.from!.id, flow)) return;
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3285,7 +3300,7 @@ async function execAdd(ctx: any) {
   if (flow?.selected?.protocol === 'v4') {
     if (!flow.ethAmount || flow.rangePct === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
     const { selected, ethAmount, chain, rangePct } = flow;
-    flows.delete(ctx.from!.id); // idempotency: a double-tap must not open twice
+    if (!flows.spend(ctx.from!.id, flow)) return; // idempotency: a double-tap must not open twice
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3347,7 +3362,7 @@ async function execAdd(ctx: any) {
   if (flow?.shape === 'bidask' && (flow.legs ?? 1) > 1 && flow.strategy === 'base') {
     if (flow.fee === undefined || !flow.ethAmount || flow.rangePct === undefined)
       return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-    flows.delete(ctx.from!.id);
+    if (!flows.spend(ctx.from!.id, flow)) return;
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3417,10 +3432,10 @@ async function execAdd(ctx: any) {
   }
   if (!flow?.plan || flow.fee === undefined || !flow.ethAmount || flow.rangePct === undefined)
     return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-  // Idempotency: the flow is deleted BEFORE execution (synchronously, before the first
+  // Idempotency: the flow is used up BEFORE execution (synchronously, before the first
   // await), so double-tapping Confirm cannot open two positions (and spend twice the ETH).
   // If the open fails the flow is already gone and the user simply runs /add again — safe.
-  flows.delete(ctx.from!.id);
+  if (!flows.spend(ctx.from!.id, flow)) return;
   await ctx.answerCbQuery('Processing…');
   if (config.safety.dryRun) {
     await ctx.editMessageText(msg.msgDryRunAddDone(), html);
@@ -3631,9 +3646,13 @@ type TSwapFlow = {
   route?: string;
   quotedAt?: number;      // when the Preview card's numbers were computed, for the confirmation TTL
   quotedOutWei?: bigint;  // the amount the user SAW, which becomes the minOut floor at execution
+  quick?: boolean;        // tapped on the token card, which stays up: no buy card, so not an open flow
   startedAt: number;
 };
-const tswapFlows = new Map<number, TSwapFlow>();
+const tswapFlows = new FlowMap<TSwapFlow>(
+  /^(?:buychain|buybase|buypct|buyamt|sellpick|sellpct|sellamt):|^(?:buy:go|buyback:\w+|sellback:\w+|tswapok)$/,
+  'Expired. Paste the CA again, or open /swap.',
+);
 const tswapInFlight = new Set<number>();
 
 /** Chains that support token swaps (they have a router and quoter). */
@@ -4230,9 +4249,12 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
  *
  * Jupiter rather than LI.FI: see src/solana/jupiter.ts.
  */
-type SolBuyFlow = { mint: string; symbol: string; decimals: number | null; startedAt: number; lamports?: bigint; quote?: jupiter.Quote };
-const solBuyFlows = new Map<number, SolBuyFlow>();
-registerFlowReset((uid) => solBuyFlows.delete(uid));
+type SolBuyFlow = {
+  mint: string; symbol: string; decimals: number | null; startedAt: number; lamports?: bigint; quote?: jupiter.Quote;
+  /** Tapped on the token card, which stays up: there is no buy card, so nothing is open and no amount is awaited. */
+  quick?: boolean;
+};
+const solBuyFlows = new FlowMap<SolBuyFlow>(/^(?:solamt|solbuya):|^solgo$/, 'Expired. Paste the CA again.');
 
 /** Left behind for fees and the token account's rent, so a 100% buy still lands.
  *  0.01 covers a Jupiter swap's fee many times over; the token account rent is 0.00204. */
@@ -4265,13 +4287,11 @@ async function solRefusal(mint: string): Promise<string | null> {
 type SolPoolPick = { pool: string; pair: string; baseSymbol: string; binStep: number | null; baseFeePct: number | null; mint: string };
 /** What the last CA card offered, per user: the buttons carry an index, not an address. */
 const solPoolPicks = new Map<number, { at: number; pools: SolPoolPick[] }>();
+bindButtons(/^sollp:/, 'Expired. Paste the CA again.', (uid) => solPoolPicks.get(uid));
 /** limitBin: a limit entry's target bin; the range hangs from it (solana/lp.ts binEdges). */
 type SolLpFlow = { pick: SolPoolPick; startedAt: number; rangePct?: number; bins?: number; legs?: number; even?: boolean; limitBin?: number };
-const solLpFlows = new Map<number, SolLpFlow>();
-registerFlowReset((uid) => {
-  solLpFlows.delete(uid);
-  solPoolPicks.delete(uid);
-});
+const solLpFlows = new FlowMap<SolLpFlow>(/^(?:sollpr|sollpl|sollpa|sollpp):|^sollpback$/, 'Expired. Paste the CA again.');
+registerFlowReset((uid) => void solPoolPicks.delete(uid));
 
 /**
  * Held back on an LP: fees AND rent.
@@ -4414,7 +4434,7 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
   const refusal = await solRefusal(f.pick.mint);
   if (refusal) {
-    solLpFlows.delete(ctx.from.id);
+    solLpFlows.spend(ctx.from.id, f);
     return show(refusal);
   }
   const spendable = await solSpendable(kp.publicKey, SOL_LP_RESERVE_LAMPORTS).catch(() => null);
@@ -4437,18 +4457,16 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
   // is refused too -- unknown is not "free".
   const cost = await quoteOpenCost(f.pick.pool, f.rangePct ?? 10, pctPresets.shape(), undefined, f.limitBin).catch(() => null);
   if (!cost || cost.total <= 0 || cost.refundable / cost.total < SOL_LP_MIN_REFUND) {
-    solLpFlows.delete(ctx.from.id);
+    solLpFlows.spend(ctx.from.id, f);
     return show(msg.msgSolLpNonRefund({ pair: f.pick.pair, cost }), {
       ...html,
       ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'positions_back')]]),
     });
   }
-  if (config.safety.dryRun) {
-    solLpFlows.delete(ctx.from.id);
-    return show(msg.msgDryRunAddDone());
-  }
-  // Cleared BEFORE the send: a second tap must not open a second position.
-  solLpFlows.delete(ctx.from.id);
+  // Used up BEFORE the send: a second tap must not open a second position, and a Cancel tapped
+  // while the cost was read still counts.
+  if (!solLpFlows.spend(ctx.from.id, f)) return;
+  if (config.safety.dryRun) return show(msg.msgDryRunAddDone());
   const prog = edit ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id } : undefined;
   const say = (text: string, extra: Record<string, unknown> = html) =>
     prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
@@ -4519,7 +4537,7 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     ? costs.reduce<OpenCostT>((a, c) => ({ refundable: a.refundable + c!.refundable, nonRefundable: a.nonRefundable + c!.nonRefundable, total: a.total + c!.total }), { refundable: 0, nonRefundable: 0, total: 0 })
     : null;
   if (!cost || cost.total <= 0 || cost.refundable / cost.total < SOL_LP_MIN_REFUND) {
-    solLpFlows.delete(ctx.from.id);
+    solLpFlows.spend(ctx.from.id, f);
     return show(msg.msgSolLpNonRefund({ pair: f.pick.pair, cost }), {
       ...html,
       ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'positions_back')]]),
@@ -4532,11 +4550,8 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     return show(msg.msgError('add', `${legs.length} legs need about ${fmtSol(rent)} SOL of rent on top of the deposit (it comes back on close). Lower the amount or the legs.`));
   }
   if (legs.some((l) => l.amount <= 0n)) return show(msg.msgError('add', 'The amount is too small to split across that many legs.'));
-  if (config.safety.dryRun) {
-    solLpFlows.delete(ctx.from.id);
-    return show(msg.msgDryRunAddDone());
-  }
-  solLpFlows.delete(ctx.from.id);
+  if (!solLpFlows.spend(ctx.from.id, f)) return;
+  if (config.safety.dryRun) return show(msg.msgDryRunAddDone());
   const prog = edit ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id } : undefined;
   const say = (text: string, extra: Record<string, unknown> = html) =>
     prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
@@ -4685,7 +4700,7 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   if (lamports <= 0n) return show(msg.msgError('buy', 'That amount rounds to zero.'));
   const refusal = await solRefusal(f.mint);
   if (refusal) {
-    solBuyFlows.delete(ctx.from!.id);
+    solBuyFlows.spend(ctx.from!.id, f);
     return show(refusal);
   }
   let q: jupiter.Quote;
@@ -4709,14 +4724,15 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   // enforced on-chain by Jupiter, the reserve was held back before this point, and the
   // amount was checked against the spendable balance.
   if (!config.safety.dryRun) {
+    // Used up BEFORE the send: a second tap or a second typed amount must not buy twice, and a
+    // Cancel tapped while the quote was read still counts.
+    if (!f.quick && !solBuyFlows.spend(ctx.from!.id, f)) return;
     await show(msg.msgProgress(`buying ${fmtSol(lamports)} SOL of $${f.symbol}…`));
     const prog = edit
       ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id }
       : undefined;
     const say = (text: string, extra: Record<string, unknown> = html) =>
       prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
-    // Cleared BEFORE the send: a second tap or a second typed amount must not buy twice.
-    solBuyFlows.delete(ctx.from!.id);
     try {
       const sig = await jupiter.executeSwap(q, kp);
       const px = await solUsd().catch(() => null);
@@ -4745,7 +4761,12 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
     }
   }
 
-  // DRY_RUN keeps the card and its button, so the numbers can be read without a send.
+  // DRY_RUN keeps the card and its button, so the numbers can be read without a send. A quick
+  // buy has a card from here on, so from here on it is the open flow.
+  if (f.quick) {
+    f.quick = false;
+    solBuyFlows.set(ctx.from!.id, f);
+  }
   return show(
     msg.msgSolBuyConfirm({
       symbol: f.symbol,
@@ -4855,14 +4876,13 @@ async function solQuickBuy(ctx: any, mint: string, lamportsOf: (spendable: bigin
   const lamports = lamportsOf(spendable);
   if (lamports > spendable)
     return ctx.reply(msg.msgError('buy', `Only ${fmtSol(spendable)} SOL is spendable (${fmtSol(SOL_RESERVE_LAMPORTS)} is kept for fees).`), html);
-  const f: SolBuyFlow = { mint, symbol: solCardSym.get(mint) ?? '?', decimals: await mintDecimals(mint), startedAt: Date.now() };
-  solBuyFlows.set(ctx.from!.id, f);
+  const f: SolBuyFlow = { mint, symbol: solCardSym.get(mint) ?? '?', decimals: await mintDecimals(mint), startedAt: Date.now(), quick: true };
   // A new message, so the token card stays up for the next tap.
   return solBuyQuoteCard(ctx, f, lamports, false, kp);
 }
 
-bot.action(/^qsa:(\d+):(\w+)$/, (ctx) => solQuickBuy(ctx, ctx.match[2], () => BigInt(ctx.match[1])));
-bot.action(/^qsp:([\d.]+):(\w+)$/, (ctx) => solQuickBuy(ctx, ctx.match[2], (sp) => pctOf(sp, Number(ctx.match[1]))));
+bot.action(/^qsa:(\d+):(\w+)$/, (ctx) => oncePerTap(ctx, () => solQuickBuy(ctx, ctx.match[2], () => BigInt(ctx.match[1]))));
+bot.action(/^qsp:([\d.]+):(\w+)$/, (ctx) => oncePerTap(ctx, () => solQuickBuy(ctx, ctx.match[2], (sp) => pctOf(sp, Number(ctx.match[1])))));
 
 bot.action(/^solbuya:(\d+)$/, async (ctx) => {
   const f = solBuyFlows.get(ctx.from!.id);
@@ -5121,24 +5141,24 @@ function hubBuyFlow(ctx: any): TSwapFlow | null {
     screenReasons: h.reasons,
     fromHub: true,
     base,
+    quick: true,
     startedAt: Date.now(),
   };
-  tswapFlows.set(ctx.from!.id, flow);
   return flow;
 }
 
-bot.action(/^qba:([\d.]+)$/, async (ctx) => {
+bot.action(/^qba:([\d.]+)$/, (ctx) => oncePerTap(ctx, async () => {
   const flow = hubBuyFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery('Quoting…');
   return buyFromAmount(ctx, flow, ctx.match[1]);
-});
-bot.action(/^qbp:([\d.]+)$/, async (ctx) => {
+}));
+bot.action(/^qbp:([\d.]+)$/, (ctx) => oncePerTap(ctx, async () => {
   const flow = hubBuyFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery('Quoting…');
   return buyFromPct(ctx, flow, Number(ctx.match[1]));
-});
+}));
 
 bot.action('buyback:size', async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
@@ -5363,7 +5383,7 @@ async function sellPreview(ctx: any, flow: TSwapFlow, amountWei: bigint, amtLabe
     ? basesFor(cc).find((b) => isStableBase(b.kind))
     : basesFor(cc).find((b) => b.wrappable);
   if (!dest) {
-    tswapFlows.delete(ctx.from!.id);
+    tswapFlows.spend(ctx.from!.id, flow);
     return editProgress(
       ctx,
       prog,
@@ -5439,11 +5459,9 @@ bot.action('sell:start', async (ctx) => {
 
 // ---------- Solana: token -> SOL through Jupiter, picked from the /swap list ----------
 const solSellLists = new Map<number, SolHolding[]>();
-const solSellPick = new Map<number, SolHolding & { startedAt: number }>();
-registerFlowReset((uid) => {
-  solSellLists.delete(uid);
-  solSellPick.delete(uid);
-});
+bindButtons(/^solsell:/, 'Expired. Open /swap again.', (uid) => solSellLists.get(uid));
+const solSellPick = new FlowMap<SolHolding & { startedAt: number }>(/^(?:solsellp|solsella):|^solselltype$/, 'Expired. Open /swap again.');
+registerFlowReset((uid) => void solSellLists.delete(uid));
 
 bot.action(/^solsell:(\d+)$/, async (ctx) => {
   const h = solSellLists.get(ctx.from!.id)?.[Number((ctx.match as RegExpMatchArray)[1])];
@@ -5478,7 +5496,7 @@ bot.action(/^solsellp:([\d.]+)$/, async (ctx) => {
   // and left dust behind (0.36 NPC, 26 Sep 2026).
   const kp = solWallet.keypair();
   const live = pct === 100 && kp && h.mint !== jupiter.WSOL ? await splHave(kp, h.mint) : null;
-  if (live !== null && live > 0n) return solSellExec(ctx, { ...h, raw: live }, live, true);
+  if (live !== null && live > 0n) return solSellExec(ctx, h, live, true, live);
   return solSellExec(ctx, h, pctOf(h.raw, pct), true);
 });
 
@@ -5520,8 +5538,12 @@ export async function handleSolSellAmount(ctx: any, raw: string): Promise<boolea
   return true;
 }
 
-/** Quote and send one Solana swap: SOL goes to USDC, any other token to SOL. */
-async function solSellExec(ctx: any, h: SolHolding, amount: bigint, edit: boolean): Promise<unknown> {
+/**
+ * Quote and send one Solana swap: SOL goes to USDC, any other token to SOL.
+ * `pick` is the open flow, used up by the send. `held` is a newer balance than the one on its card.
+ */
+async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, amount: bigint, edit: boolean, held = pick.raw): Promise<unknown> {
+  const h = { ...pick, raw: held };
   const kp = solWallet.keypair();
   const say = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
@@ -5533,8 +5555,8 @@ async function solSellExec(ctx: any, h: SolHolding, amount: bigint, edit: boolea
     const max = isSol ? `${fmtSol(h.raw)} SOL (${fmtSol(SOL_RESERVE_LAMPORTS)} is kept for fees)` : `${fmt4(h.amount)} ${h.symbol}`;
     return say(msg.msgError('swap', `That is more than you hold. Max: ${max}.`));
   }
-  // Cleared BEFORE the send: a second tap must not sell twice.
-  solSellPick.delete(ctx.from.id);
+  // Used up BEFORE the send: a second tap must not sell twice.
+  if (!solSellPick.spend(ctx.from.id, pick)) return;
   if (config.safety.dryRun) return say(msg.msgDryRunAddDone());
   const out = isSol ? SOL_USDC : { mint: jupiter.WSOL, symbol: 'SOL', decimals: 9 };
   const sold = isSol ? fmtSol(amount) : fmt4((h.amount * Number(amount)) / Number(h.raw));
@@ -6144,7 +6166,7 @@ async function tswapQuoteConfirm(
   const base = tflow.base!;
   // Every buy passes here, whichever button or typed amount it came from. A sell is never held back.
   if (tflow.buy && tflow.screenBahaya) {
-    tswapFlows.delete(ctx.from!.id);
+    tswapFlows.spend(ctx.from!.id, tflow);
     return refuseRisky(ctx, tflow.screenReasons);
   }
   const prog = prog0 ?? (await ctx.reply(msg.msgProgress('requesting the best-route quote…'), html));
@@ -6156,7 +6178,7 @@ async function tswapQuoteConfirm(
     const cap = stable ? maxStable : maxEth;
     const spend = Number(ethers.formatUnits(amountWei, base.decimals));
     if (spend > cap) {
-      tswapFlows.delete(ctx.from!.id);
+      tswapFlows.spend(ctx.from!.id, tflow);
       return editProgress(
         ctx,
         prog,
@@ -6174,7 +6196,7 @@ async function tswapQuoteConfirm(
   }
   const q = await previewSwapOut(fromAddr, toAddr, amountWei, cc);
   if (!q) {
-    tswapFlows.delete(ctx.from!.id);
+    tswapFlows.spend(ctx.from!.id, tflow);
     return editProgress(ctx, prog, msg.msgError('swap', 'No route (thin pool/liquidity). Try a different amount or token.'));
   }
   // Price impact, capped at 3%: this order's rate against a tiny order's on the same route,
@@ -6185,7 +6207,7 @@ async function tswapQuoteConfirm(
     // 3% to buy, 10% to sell: an exit must stay possible on a thin token.
     const limit = tflow.buy ? MAX_IMPACT_PCT : SELL_IMPACT_PCT;
     if (impact !== null && impact > limit) {
-      tswapFlows.delete(ctx.from!.id);
+      tswapFlows.spend(ctx.from!.id, tflow);
       return editProgress(
         ctx,
         prog,
@@ -6196,13 +6218,6 @@ async function tswapQuoteConfirm(
   const outDec = tflow.buy ? tflow.tokenDec! : base.decimals;
   const outSym = tflow.buy ? tflow.tokenSym! : base.symbol;
   const estOutLabel = `${Number(ethers.formatUnits(q.out, outDec)).toLocaleString('id-ID', { maximumFractionDigits: outDec >= 18 ? 6 : 2 })} ${outSym}`;
-  tflow.amountWei = amountWei;
-  tflow.amountInLabel = amountInLabel;
-  tflow.outLabel = estOutLabel;
-  tflow.route = q.route;
-  tflow.quotedAt = Date.now();
-  tflow.quotedOutWei = q.out;
-  tflow.awaitingAmount = false;
 
   // The balance AT STAKE goes on the card. For a buy with a wrappable base, what funds it
   // is native ETH (the execution path wraps), not the WETH balance.
@@ -6223,12 +6238,23 @@ async function tswapQuoteConfirm(
   } catch {
     /* an unreadable balance hides the balance line rather than blocking */
   }
+  // Cancel was tapped, or another tap or token took over, while the quote was read. Everything
+  // from here to the send happens at once, so one flow makes one swap.
+  if (!tflow.quick && tswapFlows.get(ctx.from!.id) !== tflow) return editProgress(ctx, prog, msg.msgCancelled());
+  tflow.amountWei = amountWei;
+  tflow.amountInLabel = amountInLabel;
+  tflow.outLabel = estOutLabel;
+  tflow.route = q.route;
+  tflow.quotedAt = Date.now();
+  tflow.quotedOutWei = q.out;
+  tflow.awaitingAmount = false;
   // A swap executes as soon as the amount is set -- BUY and SELL alike (the buy side kept
   // its Confirm button until 16 Sep 2026, when the owner asked for one behaviour, not two).
   // The protections that button carried are all still on: quotedOutWei becomes the floor
   // execTSwap holds the fill to, the per-tx limit was checked above, the token was screened
   // before this step, and a shortfall still stops here with a card instead of a send.
   if (!shortLabel && !config.safety.dryRun) {
+    tswapFlows.spend(ctx.from!.id, tflow);
     await editProgress(
       ctx,
       prog,
@@ -6241,9 +6267,14 @@ async function tswapQuoteConfirm(
     auto.answerCbQuery = async () => {};
     auto.editMessageText = (text: string, extra?: any) =>
       ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
-    return execTSwap(auto);
+    return execTSwap(auto, tflow);
   }
 
+  // The card below has buttons, so from here on a quick buy is the open flow too.
+  if (tflow.quick) {
+    tflow.quick = false;
+    tswapFlows.set(ctx.from!.id, tflow);
+  }
   const kb = shortLabel
     ? [[Markup.button.callback('⬅️ Back', tflow.previewBack ?? 'buyback:size'), Markup.button.callback('❌ Cancel', 'cancel')]]
     : [
@@ -6377,11 +6408,12 @@ async function sendSellCard(ctx: any, chain: string, chainLabel: string, ca: str
 /**
  * Execute the swap the flow describes. Registered as the Confirm button, and called
  * directly when a typed amount executes straight away -- one implementation, so the
- * auto path cannot drift from the confirmed one.
+ * auto path cannot drift from the confirmed one. That path hands over `order`, a flow it has
+ * already used up.
  */
-async function execTSwap(ctx: any) {
+async function execTSwap(ctx: any, order?: TSwapFlow) {
   const uid = ctx.from!.id;
-  const flow = tswapFlows.get(uid);
+  const flow = order ?? tswapFlows.get(uid);
   if (!flow || flow.amountWei === undefined || !flow.base || !flow.token) {
     return ctx.answerCbQuery('Expired. Start again with /buy or /sell.');
   }
@@ -6395,7 +6427,10 @@ async function execTSwap(ctx: any) {
       html,
     );
   }
-  if (tswapInFlight.has(uid)) return ctx.answerCbQuery('Processing…');
+  if (tswapInFlight.has(uid)) {
+    await ctx.answerCbQuery('Another swap is still running.');
+    return ctx.editMessageText(msg.msgError('swap', 'Another swap is still running, so this one was not sent. Start it again when that one is done.'), html);
+  }
   tswapInFlight.add(uid);
   store.beginMoneyOp();
   const { chainKey, buy, base, token, tokenSym, tokenDec, amountWei, amountInLabel } = flow;
@@ -6471,19 +6506,22 @@ async function execTSwap(ctx: any) {
     };
 
     // The probe is the input asset's balance. A drop means the swap already ran (at least
-    // partly), so do not retry. When selling native, it is NATIVE that drops. Using the
-    // WBNB balance here would instead RISE from 0 after the wrap, so an attempt that had
-    // landed would read as "not started" and be retried — wrapping twice.
+    // partly), so do not retry. Paid in BNB, that is BNB and WBNB together: the wrap for the
+    // router moves money from one to the other without spending it, so either one alone reads
+    // a landed buy as "not started" and buys twice. Gas moves the sum a little, so only losing
+    // most of the amount counts.
     const sellNative = !buy && token!.toLowerCase() === cc.wethAddress.toLowerCase();
+    const paysNative = sellNative || (buy && base!.wrappable);
     const inC = new ethers.Contract(buy ? base!.address : token!, ERC20_ABI, cc.provider);
-    const probe = sellNative
-      ? () => cc.provider.getBalance(cc.wallet.address)
-      : () => inC.balanceOf(cc.wallet.address) as Promise<bigint>;
+    const inBal = () => inC.balanceOf(cc.wallet.address) as Promise<bigint>;
     const { outLabel, route, outWei, txHashes } = await retryOnce(
       'swap',
-      probe,
+      paysNative ? async () => (await cc.provider.getBalance(cc.wallet.address)) + (await inBal()) : inBal,
       attempt,
-      { onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)) },
+      {
+        moved: paysNative ? (before, after) => before - after > amountWei / 2n : undefined,
+        onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
+      },
     );
     // Gas actually burned, and how far the fill landed from the quote. Both are
     // measured after the fact -- the quote's own fee estimate is a guess, and slippage
@@ -6513,7 +6551,7 @@ async function execTSwap(ctx: any) {
   }
 }
 
-bot.action('tswapok', execTSwap);
+bot.action('tswapok', (ctx) => execTSwap(ctx));
 
 bot.action(/^stop:(\d+)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -7449,6 +7487,9 @@ type LimitDraft =
   | { type: 'tp'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number };
 const limitDrafts = new Map<number, LimitDraft>();
 registerFlowReset((uid) => limitDrafts.delete(uid));
+endWhenFlowOpens((uid) => void limitDrafts.delete(uid));
+// The limit button belongs to the wizard on its card, EVM or Solana. Only one of them can be open.
+bindButtons(/^lim:new$/, 'Expired. Paste the CA again.', (uid) => flows.get(uid) ?? solLpFlows.get(uid));
 
 const limitsKbRow = () => [Markup.button.callback('⏰ Limit Orders', 'limits')];
 
@@ -7470,7 +7511,7 @@ bot.action('lim:new', async (ctx: any) => {
         ca: f.token,
         symbol: f.selected.otherSymbol,
         poolRef: evmPoolRef(f.selected),
-        poolLabel: `$${f.selected.otherSymbol}/$${f.selected.baseSymbol} (${f.selected.protocol}, fee ${Number((f.selected.fee / 10_000).toFixed(2))}%)`,
+        poolLabel: poolName(f.selected),
         rangePct: f.rangePct ?? 10,
         legs: f.shape === 'bidask' ? f.legs : undefined,
         unit: base.wrappable ? wizardCtx(f).nativeSymbol : base.symbol,
@@ -8138,9 +8179,7 @@ async function handleAddAmount(ctx: any, raw: string): Promise<boolean> {
     await ctx.reply(msg.msgOverLimit(capLabel), html);
     return true;
   }
-  flow.awaitingAmount = false;
-  flow.ethAmount = ethers.formatUnits(w, dec); // already normalised, with the extra decimals trimmed
-  await planThenOpen(ctx, flow);
+  await planThenOpen(ctx, flow, ethers.formatUnits(w, dec)); // already normalised, with the extra decimals trimmed
   return true;
 }
 

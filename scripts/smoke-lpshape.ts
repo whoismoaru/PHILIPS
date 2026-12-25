@@ -32,16 +32,16 @@ console.log('ok: the LP shape is a setting, the wizard reads it, and the token s
 // because the direct path calls the SAME execAdd.
 assert.equal((idx.match(/async function execAdd\(/g) ?? []).length, 1, 'execAdd must exist exactly once');
 assert.ok(/bot\.action\('addok'/.test(idx), 'the old Confirm button must stay registered');
-assert.ok(/await planThenOpen\(ctx, flow\)/.test(idx), 'the deposit amount must trigger the open');
-assert.equal((idx.match(/await planThenOpen\(ctx, flow\)/g) ?? []).length, 2,
-  'both amount paths, the percentage buttons and a typed number, must trigger the same thing');
+assert.ok(/await planThenOpen\(ctx, flow, /.test(idx), 'the deposit amount must trigger the open');
+assert.equal((idx.match(/await planThenOpen\(ctx, flow, /g) ?? []).length, 3,
+  'every amount path, both rows of buttons and a typed number, must trigger the same thing');
 const plan = idx.slice(idx.indexOf('async function planThenOpen'), idx.indexOf('async function planThenOpen') + 1800);
 // No confirmation card between the amount and the deposit: the plan is computed silently
 // so execAdd still has the range, the legs and the v4 leg list to work from.
 assert.ok(/renderPlanStep\(point, flow, false, true\)/.test(plan), 'the plan must be computed silently, not shown');
 assert.ok(/msgProgress/.test(plan), 'there must be one progress bubble for the edits to target');
 assert.ok(/config\.safety\.dryRun/.test(plan), 'a dry run must never open a position');
-assert.ok(/return execAdd\(point\)/.test(plan), 'the open must go through execAdd, not a copy of it');
+assert.ok(/return execAdd\(point, flow\)/.test(plan), 'the open must go through execAdd, not a copy of it');
 // execAdd edits the card it was tapped on. A typed amount has no such card, so the plan
 // card's id must be captured and every edit pointed at it -- otherwise the deposit runs
 // but its progress and result are never shown.
