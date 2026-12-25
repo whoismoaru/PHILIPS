@@ -359,9 +359,14 @@ closing, bridging and withdrawing have none.
 the asset to send (BNB or USDT, or SOL), and when sending from Solana, whether to receive
 BNB or USDT.
 
-The result card shows what arrived, the bridge fee, the gas, and buttons to the
-explorer and the bridge's tracker. When Relay can confirm the funds have landed, the
-card says **BRIDGE FILLED**. Until it can, the card says **BRIDGE SENT**.
+Relay answers only with an API key. Create one at [dashboard.relay.link](https://dashboard.relay.link)
+(Apps, Create an App), add it to `.env` as `RELAY_API_KEY`, and restart the bot. Without it
+`/bridge` says what is missing, and swaps on BSC use their other routes.
+
+The result card shows what arrives, the bridge fee, the gas, and buttons to the
+explorer and the bridge's tracker. It says **BRIDGE SENT** as soon as the funds have left, and
+turns into **BRIDGE FILLED** when Relay confirms that they have landed. If that has not happened
+after a minute and a half it stays as it is: follow it in the tracker, and do not send it again.
 
 ---
 

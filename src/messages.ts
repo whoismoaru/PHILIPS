@@ -2653,7 +2653,7 @@ export function msgBridgeDone(o: {
     `${o.dryRun ? '\u26AA' : o.pending ? '\u{1F7E1}' : '\u2705'} ${bold(o.dryRun ? 'DRY RUN' : o.pending ? 'BRIDGE SENT' : 'BRIDGE FILLED')}`,
     '',
     `» Route ${esc(o.fromLabel)} \u2192 ${esc(o.toLabel)}`,
-    `» Received ${bold(`+${o.outLabel}`)}`,
+    `» ${o.pending ? 'Receiving' : 'Received'} ${bold(`+${o.outLabel}`)}`,
     `» Paid ${bold(o.inLabel)} using ${esc(o.via ?? 'Relay')}`,
     ...(o.bridgeFeeUsd != null ? [`» Bridge fee ${bold(usd(o.bridgeFeeUsd))}`] : []),
     ...(o.gasUsd != null ? [`» Gas ${bold(usd(o.gasUsd))}`] : []),
@@ -2664,11 +2664,15 @@ export function msgBridgeDone(o: {
   ].join('\n');
 }
 
-export function msgBridgeUnavailable(): string {
+export function msgBridgeUnavailable(why: 'solana' | 'key'): string {
   return [
     `🌉 ${bold('Bridge Unavailable')}`,
     '',
-    note('the bridge runs between BSC and Solana. Switch Solana on and connect a SOL wallet first (/settings).'),
+    note(
+      why === 'key'
+        ? 'the bridge runs on Relay, which answers only with an API key. Create one at dashboard.relay.link (Apps, Create an App), add it to .env as RELAY_API_KEY, and restart the bot. Never send the key in a chat.'
+        : 'the bridge runs between BSC and Solana. Switch Solana on and connect a SOL wallet first (/settings).',
+    ),
   ].join('\n');
 }
 

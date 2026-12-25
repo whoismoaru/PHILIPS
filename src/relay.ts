@@ -1,17 +1,62 @@
 import { ethers } from 'ethers';
 import { approveExact } from './chain.js';
 import { getChain, type ChainCtx } from './chains.js';
+import { config } from './config.js';
 import { spendOnce, type SwapResult } from './spendOnce.js';
 import { SLIP_MAX_PCT } from './tradeLimit.js';
 
-/**
- * Swap a token into native ETH on the same chain through Relay (relay.link).
- * Relay returns a list of transaction steps, which are executed in order,
- * including the approval where one is needed.
- */
-
-const RELAY_API = 'https://api.relay.link/quote';
 export const NATIVE = '0x0000000000000000000000000000000000000000';
+export const RELAY_API = 'https://api.relay.link';
+
+/** What a wallet has to do for a quote, in order. `data` is the transaction itself. */
+export type RelayStep = { kind: string; status: string; data?: any };
+export type RelayQuote = { requestId: string; steps: RelayStep[]; details?: any };
+
+/** One quote from Relay (relay.link), good to execute. When there is none it throws, with Relay's reason. */
+export async function relayQuote(order: {
+  user: string;
+  recipient: string;
+  originChainId: number;
+  destinationChainId: number;
+  originCurrency: string;
+  destinationCurrency: string;
+  amount: bigint;
+}): Promise<RelayQuote> {
+  if (!config.relay.apiKey) throw new Error('Relay needs RELAY_API_KEY in .env.');
+  const res = await fetch(`${RELAY_API}/quote/v3`, {
+    method: 'POST',
+    // A hung quote must not hold the command until the 90s bot timeout.
+    signal: AbortSignal.timeout(15_000),
+    headers: { 'content-type': 'application/json', 'x-api-key': config.relay.apiKey },
+    body: JSON.stringify({ ...order, amount: order.amount.toString(), tradeType: 'EXACT_INPUT' }),
+  });
+  const q: any = await res.json().catch(() => ({}));
+  // The code goes first: a failed route keeps only the start of its reason, and the monitor looks for it.
+  if (!res.ok || !q.steps) throw new Error(`Relay gave no quote. ${q.errorCode ?? `HTTP ${res.status}`}: ${String(q.message ?? 'no reason given').slice(0, 120)}`);
+  return q;
+}
+
+/**
+ * The transactions a quote still needs, in order: with `to` for BSC, with `instructions` for Solana.
+ * Relay can also ask for a signed message, which this bot does not give. Then nothing is sent,
+ * rather than the part before it.
+ */
+export function relayTxs(q: RelayQuote, field: 'to' | 'instructions'): any[] {
+  const todo = q.steps.filter((s) => s.status !== 'complete');
+  if (!todo.length || todo.some((s) => s.kind !== 'transaction' || !s.data?.[field])) throw new Error('Relay asked for something this bot does not send.');
+  return todo.map((s) => s.data);
+}
+
+/** A swap within one chain, paid by and to the bot's own wallet. */
+const swapOrder = (from: string, to: string, amount: bigint, ctx: ChainCtx) => ({
+  user: ctx.wallet.address,
+  recipient: ctx.wallet.address,
+  originChainId: ctx.chainId,
+  destinationChainId: ctx.chainId,
+  originCurrency: ethers.getAddress(from),
+  destinationCurrency: ethers.getAddress(to),
+  amount,
+});
 
 /** Swap same-chain lewat Relay: token → currency tujuan. */
 export async function swapTokenViaRelay(
@@ -21,52 +66,27 @@ export async function swapTokenViaRelay(
   ctx: ChainCtx = getChain(),
 ): Promise<{ txHashes: string[]; outWei: bigint }> {
   const wallet = ctx.wallet;
-  const body = {
-    user: wallet.address,
-    recipient: wallet.address,
-    originChainId: ctx.chainId,
-    destinationChainId: ctx.chainId,
-    originCurrency: ethers.getAddress(tokenAddress),
-    destinationCurrency,
-    amount: amountWei.toString(),
-    tradeType: 'EXACT_INPUT',
-  };
-
-  const res = await fetch(RELAY_API, {
-    method: 'POST',
-    // A hung quote must not hold the command until the 90s bot timeout.
-    signal: AbortSignal.timeout(15_000),
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    throw new Error(`Relay quote failed (${res.status}): ${await res.text()}`);
-  }
-  const quote: any = await res.json();
+  const quote = await relayQuote(swapOrder(tokenAddress, destinationCurrency, amountWei, ctx));
 
   const txHashes: string[] = [];
-  for (const step of quote.steps ?? []) {
-    for (const item of step.items ?? []) {
-      const d = item?.data;
-      if (!d?.to) continue;
-      // Selling a token on one chain means ERC20 in and NO native. A step carrying
-      // value > 0 is an anomaly -- unexpected relay calldata could drain the native
-      // balance -- so refuse it. The caller has a Uniswap fallback, which makes refusing
-      // here safe rather than fatal.
-      const value = d.value ? BigInt(d.value) : 0n;
-      if (value > 0n) {
-        throw new Error(`relay step unexpectedly requires ${value} native on a token sell: aborted for safety`);
-      }
-      const tx = await sendTxNonceSafe(wallet as ethers.Wallet, { to: d.to, data: d.data, value });
-      const rc = await tx.wait();
-      if (rc) txHashes.push(rc.hash);
+  for (const d of relayTxs(quote, 'to')) {
+    // Selling a token on one chain means ERC20 in and NO native. A step carrying
+    // value > 0 is an anomaly -- unexpected relay calldata could drain the native
+    // balance -- so refuse it. The caller has a Uniswap fallback, which makes refusing
+    // here safe rather than fatal.
+    const value = d.value ? BigInt(d.value) : 0n;
+    if (value > 0n) {
+      throw new Error(`relay step unexpectedly requires ${value} native on a token sell: aborted for safety`);
     }
+    const tx = await sendTxNonceSafe(wallet as ethers.Wallet, { to: d.to, data: d.data, value });
+    const rc = await tx.wait();
+    if (rc) txHashes.push(rc.hash);
   }
 
   // The estimated output from the quote, when it carries one.
   let outWei = 0n;
   try {
-    const raw = quote?.details?.currencyOut?.amount;
+    const raw = quote.details?.currencyOut?.amount;
     if (raw) outWei = BigInt(raw);
   } catch {
     /* ignored */
@@ -92,24 +112,7 @@ export async function relayQuoteOut(
   ctx: ChainCtx = getChain(),
 ): Promise<bigint | null> {
   try {
-    const res = await fetch(RELAY_API, {
-      method: 'POST',
-      signal: AbortSignal.timeout(15_000),
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        user: ctx.wallet.address,
-        recipient: ctx.wallet.address,
-        originChainId: ctx.chainId,
-        destinationChainId: ctx.chainId,
-        originCurrency: fromCurrency === NATIVE ? NATIVE : ethers.getAddress(fromCurrency),
-        destinationCurrency: toCurrency === NATIVE ? NATIVE : ethers.getAddress(toCurrency),
-        amount: amountWei.toString(),
-        tradeType: 'EXACT_INPUT',
-      }),
-    });
-    if (!res.ok) return null;
-    const q: any = await res.json();
-    const raw = q?.details?.currencyOut?.amount;
+    const raw = (await relayQuote(swapOrder(fromCurrency, toCurrency, amountWei, ctx))).details?.currencyOut?.amount;
     return raw ? BigInt(raw) : null;
   } catch {
     return null;

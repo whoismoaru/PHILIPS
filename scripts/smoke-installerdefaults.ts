@@ -23,6 +23,12 @@ assert.ok(/\^https\?:\/\//.test(env), 'the RPC URL is no longer shape-checked');
 for (const key of readFileSync('src/config.ts', 'utf8').match(/MAX_\w+_PER_TX/g)!)
   assert.match(env, new RegExp(`^${key}=\\$MAX`, 'm'), `${key} is not written to .env`);
 
+// So are the API keys, and running the setup again does not lose them.
+for (const [, key] of readFileSync('src/config.ts', 'utf8').matchAll(/optional\('(\w+_API_KEY)'/g)) {
+  assert.match(env, new RegExp(`^${key}=\\$\\w+`, 'm'), `${key} is not written to .env`);
+  assert.ok(env.includes(`keep ${key}`), `${key} is lost when the setup runs again`);
+}
+
 // The endpoint is written as BSC's, so it has to answer as BSC (chain id 56) first.
 assert.ok(/BSC_RPC_URL/.test(env), 'the BSC endpoint is no longer written');
 assert.ok(/check_bsc_rpc/.test(env) && /0x38/.test(sh), 'the endpoint is no longer checked to be a BSC one');

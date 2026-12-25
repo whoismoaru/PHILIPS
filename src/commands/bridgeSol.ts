@@ -15,6 +15,7 @@ import { bot, html, editProgress, parseAmt, isStaleFlow, sendTxNonceSafe } from 
 import { FlowMap } from '../flows.js';
 import { CHAINS, isStableBase, txButtons, type ChainCtx, type BaseKind } from '../chains.js';
 import { TRADE_LIMIT_PCT } from '../tradeLimit.js';
+import { RELAY_API, relayQuote, relayTxs, type RelayQuote } from '../relay.js';
 import { ERC20_ABI } from '../chain.js';
 import * as store from '../store.js';
 import * as pctPresets from '../pctPresets.js';
@@ -58,7 +59,6 @@ async function solGasUsd(sigs: string[]): Promise<number | null> {
  * 3% impact limit, one in flight per user.
  */
 
-const RELAY_API = 'https://api.relay.link/quote';
 const SOL_CHAIN_ID = 792703809;
 const SOL_NATIVE = '11111111111111111111111111111111';
 const EVM_NATIVE = '0x0000000000000000000000000000000000000000';
@@ -89,36 +89,28 @@ async function evmBalance(cc: ChainCtx, kind: BaseKind): Promise<bigint> {
   return new ethers.Contract(baseOf(cc, kind).address, ERC20_ABI, cc.provider).balanceOf(cc.wallet.address).catch(() => 0n);
 }
 
-async function relayQuote(cc: ChainCtx, dir: Dir, kind: BaseKind, amount: bigint): Promise<any> {
+function bridgeQuote(cc: ChainCtx, dir: Dir, kind: BaseKind, amount: bigint): Promise<RelayQuote> {
   const sol = solWallet.address()!;
   const evm = cc.wallet.address;
-  const body =
+  return relayQuote(
     dir === 'in'
-      ? { user: evm, recipient: sol, originChainId: cc.chainId, destinationChainId: SOL_CHAIN_ID, originCurrency: evmCurrency(cc, kind), destinationCurrency: SOL_NATIVE }
-      : { user: sol, recipient: evm, originChainId: SOL_CHAIN_ID, destinationChainId: cc.chainId, originCurrency: SOL_NATIVE, destinationCurrency: evmCurrency(cc, kind) };
-  const res = await fetch(RELAY_API, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...body, amount: amount.toString(), tradeType: 'EXACT_INPUT' }),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const j: any = await res.json().catch(() => ({}));
-  if (!res.ok || !j.steps) throw new Error(`Relay has no route right now: ${String(j.message ?? res.status).slice(0, 120)}`);
-  return j;
+      ? { user: evm, recipient: sol, originChainId: cc.chainId, destinationChainId: SOL_CHAIN_ID, originCurrency: evmCurrency(cc, kind), destinationCurrency: SOL_NATIVE, amount }
+      : { user: sol, recipient: evm, originChainId: SOL_CHAIN_ID, destinationChainId: cc.chainId, originCurrency: SOL_NATIVE, destinationCurrency: evmCurrency(cc, kind), amount },
+  );
 }
 
 /**
  * Wait for Relay to report the fill on the destination chain: up to 90s, since most land
- * in seconds. false means not confirmed yet, not failed.
+ * in seconds. false means not confirmed yet, not failed. A 'failure' is not the end either:
+ * Relay tries again after one, or refunds.
  */
-async function relayFilled(originTx: string): Promise<boolean> {
+async function relayFilled(requestId: string): Promise<boolean> {
   for (let i = 0; i < 30; i++) {
-    const j: any = await fetch(`https://api.relay.link/requests/v2?hash=${originTx}`, { signal: AbortSignal.timeout(8_000) })
+    const j: any = await fetch(`${RELAY_API}/intents/status/v3?requestId=${requestId}`, { signal: AbortSignal.timeout(8_000) })
       .then((r) => r.json())
       .catch(() => null);
-    const st = j?.requests?.[0]?.status;
-    if (st === 'success') return true;
-    if (st === 'failure' || st === 'refund') return false;
+    if (j?.status === 'success') return true;
+    if (j?.status === 'refund') return false;
     await new Promise((r) => setTimeout(r, 3_000));
   }
   return false;
@@ -272,10 +264,15 @@ async function run(ctx: any, f: Flow, amount: bigint): Promise<void> {
   let prog: { message_id: number } | undefined;
   try {
     prog = (await ctx.reply(msg.msgProgress('requesting bridge quote…'), html)) as { message_id: number };
-    const q = await relayQuote(cc, f.dir, f.kind, amount);
+    const q = await bridgeQuote(cc, f.dir, f.kind, amount);
     const d = q.details ?? {};
-    const impact = d.totalImpact?.percent != null ? Math.abs(Number(d.totalImpact.percent)) : null;
-    if (impact !== null && impact > TRADE_LIMIT_PCT) {
+    // Relay leaves it out when it has no dollar price for one side: unknown, which is not zero.
+    if (d.totalImpact?.percent == null) {
+      await editProgress(ctx, prog, msg.msgError('bridge', `Relay has no dollar price for this right now, so the ${TRADE_LIMIT_PCT}% impact limit cannot be checked. Nothing was sent. Try again in a few minutes.`));
+      return;
+    }
+    const impact = Math.abs(Number(d.totalImpact.percent));
+    if (impact > TRADE_LIMIT_PCT) {
       await editProgress(ctx, prog, msg.msgError('bridge', `Price impact is ${impact.toFixed(1)}%, above the ${TRADE_LIMIT_PCT}% limit. Nothing was sent. Try a larger amount.`));
       return;
     }
@@ -289,33 +286,34 @@ async function run(ctx: any, f: Flow, amount: bigint): Promise<void> {
     }
     await editProgress(ctx, prog, msg.msgProgress(`bridging ${inLabel} → ${outLabel}…`));
     const hashes: string[] = [];
-    for (const st of q.steps) {
-      for (const it of st.items ?? []) {
-        if (f.dir === 'out') {
-          hashes.push(await sendSolDeposit(it.data));
-        } else if (it.data?.to) {
-          const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, { to: it.data.to, data: it.data.data, value: BigInt(it.data.value ?? '0') });
-          const rc = await tx.wait();
-          hashes.push(rc?.hash ?? tx.hash);
-        }
+    for (const t of relayTxs(q, f.dir === 'out' ? 'instructions' : 'to')) {
+      if (f.dir === 'out') {
+        hashes.push(await sendSolDeposit(t));
+      } else {
+        const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, { to: t.to, data: t.data, value: BigInt(t.value ?? '0') });
+        const rc = await tx.wait();
+        hashes.push(rc?.hash ?? tx.hash);
       }
     }
     console.log(`[bridge-sol] ${a}→${b} ${inLabel} → ${outLabel} tx ${hashes.join(',')}`);
-    const inUsd = Number(d.currencyIn?.amountUsd), outUsd = Number(d.currencyOut?.amountUsd);
+    const inUsd = Number(d.currencyIn?.amountUsd ?? NaN), outUsd = Number(d.currencyOut?.amountUsd ?? NaN);
     const bridgeFeeUsd = isFinite(inUsd) && isFinite(outUsd) ? Math.max(0, inUsd - outUsd) : null;
-    await editProgress(ctx, prog, msg.msgProgress(`sent, waiting for ${b} to receive it…`));
-    const [gasUsd, filled] = await Promise.all([
-      f.dir === 'out' ? solGasUsd(hashes) : evmGasUsd(cc, hashes),
-      relayFilled(hashes[hashes.length - 1]),
-    ]);
-    await editProgress(ctx, prog, msg.msgBridgeDone({ fromLabel: a, toLabel: b, inLabel, outLabel, txHashes: hashes, dryRun: false, bridgeFeeUsd, gasUsd, pending: !filled }), {
-      ...html,
-      ...Markup.inlineKeyboard([
-        ...txButtons(f.dir === 'out' ? 'solana' : cc.key, hashes).map((r) => r.map((x) => Markup.button.url(x.text, x.url))),
-        // Relay's page follows the fill to the destination chain as well.
-        ...(hashes[0] ? [[Markup.button.url('🌉 Track on Relay', `https://relay.link/transaction/${hashes[hashes.length - 1]}`)]] : []),
-      ]),
-    });
+    const gasUsd = await (f.dir === 'out' ? solGasUsd(hashes) : evmGasUsd(cc, hashes));
+    const card = (pending: boolean) =>
+      editProgress(ctx, prog, msg.msgBridgeDone({ fromLabel: a, toLabel: b, inLabel, outLabel, txHashes: hashes, dryRun: false, bridgeFeeUsd, gasUsd, pending }), {
+        ...html,
+        ...Markup.inlineKeyboard([
+          ...txButtons(f.dir === 'out' ? 'solana' : cc.key, hashes).map((r) => r.map((x) => Markup.button.url(x.text, x.url))),
+          // Relay's page follows the fill to the destination chain as well.
+          ...(hashes[0] ? [[Markup.button.url('🌉 Track on Relay', `https://relay.link/transaction/${hashes[hashes.length - 1]}`)]] : []),
+        ]),
+      });
+    await card(true);
+    // The tap does not wait for the arrival. Telegraf gives up on a tap after 90 seconds, and the bot
+    // then says "TRANSACTION ERROR, try again" about money that is already on its way.
+    void relayFilled(q.requestId)
+      .then((filled) => (filled ? card(false) : undefined))
+      .catch((e) => console.error('[bridge-sol] the card could not be updated:', (e as Error).message));
   } catch (e) {
     await editProgress(ctx, prog, msg.msgError('bridge', (e as Error).message));
   } finally {

@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { ME, bsc, done, noAnswer, say, sent, start, tap, web, type Reply } from './fixtures/bot.js';
-import { BNB, USDT, WBNB, addToken, broadcast, chain, count, holding, receive } from './fixtures/market.js';
+import { BNB, USDT, WBNB, addToken, broadcast, chain, count, holding, receive, relayQuotes } from './fixtures/market.js';
 
 // The bot gives a chain seconds to catch up. Here a second takes 50 ms.
 const FAST = 20;
@@ -51,17 +51,24 @@ bsc.push((method) => (method === 'eth_blockNumber' ? ethers.toQuantity(head++) :
 /** The bridge is paid in one transaction, and for USDT there is an approval before it. Then Relay is asked how it went. */
 const bridge = { asked: 0 };
 web.push((url, init) => {
-  if (url.includes('api.relay.link/requests')) return bridge.asked++, { requests: [{ status: 'success' }] };
+  if (url.includes('api.relay.link/intents/status/v3')) return bridge.asked++, { status: 'success' };
   if (!url.includes('api.relay.link') || !String(init?.body).includes('11111111111111111111111111111111')) return undefined;
-  const q = JSON.parse(init.body);
-  const usdt = q.originCurrency.toLowerCase() === USDT.toLowerCase();
-  const to = `0x${'77'.repeat(20)}`;
-  const approve = { to: USDT, data: new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [to, q.amount]) };
-  const pay = { to, data: '0x', value: usdt ? '0' : q.amount };
-  const side = (symbol: string) => ({ amountFormatted: '1', amountUsd: '600', currency: { symbol } });
-  return { details: { currencyIn: side(usdt ? 'USDT' : 'BNB'), currencyOut: side('SOL') }, steps: (usdt ? [approve, pay] : [pay]).map((data) => ({ items: [{ data }] })) };
+  return relayQuotes(url, init, (q) => {
+    const usdt = q.originCurrency.toLowerCase() === USDT.toLowerCase();
+    const to = `0x${'77'.repeat(20)}`;
+    const approve = { to: USDT, data: new ethers.Interface(['function approve(address,uint256)']).encodeFunctionData('approve', [to, q.amount]) };
+    const pay = { to, data: '0x', value: usdt ? '0' : q.amount };
+    const side = (symbol: string) => ({ amountFormatted: '1', amountUsd: '600', currency: { symbol } });
+    return { details: { currencyIn: side(usdt ? 'USDT' : 'BNB'), currencyOut: side('SOL'), totalImpact: { usd: '0', percent: '0' } }, send: usdt ? [approve, pay] : [pay] };
+  });
 });
 const bridged = () => [count(''), bridge.asked];
+/** The tap is over once the deposit is sent, and the card turns to filled a moment later. */
+const bridgeOver = async (kind: string): Promise<Reply> => {
+  const r = await walk('/bridge', 'brs:bsc:in', `brsa:bsc:in:${kind}`, 'brsp:25');
+  await new Promise((over) => setTimeout(over, 1_000));
+  return { ...r, texts: [...r.texts, String(sent.filter((s) => s.id === r.id).at(-1)!.payload.text)] };
+};
 
 /** Go through the buttons of a wizard, and give its last card. */
 const walk = async (first: string, ...buttons: string[]): Promise<Reply> => {
@@ -100,8 +107,8 @@ const claims = { v3: open('v3', A, WBNB, COIN), v4: open('v4', V, WBNB, COIN) };
 for (const [what, call, run, went] of [
   ['a withdrawal of BNB', '', () => withdraw('native'), () => count('')],
   ['a withdrawal of USDT', 'transfer', () => withdraw(USDT), () => count('transfer')],
-  ['a bridge of BNB', '', () => walk('/bridge', 'brs:bsc:in', 'brsa:bsc:in:weth', 'brsp:25'), bridged],
-  ['a bridge of USDT', 'approve', () => walk('/bridge', 'brs:bsc:in', 'brsa:bsc:in:usdt', 'brsp:25'), bridged],
+  ['a bridge of BNB', '', () => bridgeOver('weth'), bridged],
+  ['a bridge of USDT', 'approve', () => bridgeOver('usdt'), bridged],
   ['a v3 LP', 'mint', () => lp(A, 'spot'), v3Ids],
   ['a v4 LP', 'modifyLiquidities', () => lp(V, 'spot'), v4Ids],
   ['a v3 ladder', 'multicall', () => lp(A, 'bidask', 8), v3Ids],

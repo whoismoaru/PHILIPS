@@ -202,13 +202,15 @@ function setup_env() {
   echo
   echo "  --- Solana (optional) ---"
   echo "  Meteora DLMM on Solana needs a keyed Solana RPC (Helius, QuickNode, Triton)."
-  ask "Enable Solana? (y/N)" "N"; local SOL="false" SOL_RPC="" JUP=""
+  ask "Enable Solana? (y/N)" "N"; local SOL="false" SOL_RPC="" JUP="" RELAY=""
   if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
     ask "SOLANA_RPC_URL" ""; SOL_RPC="$REPLY_VAL"
     if [[ "$SOL_RPC" =~ ^https?:// ]]; then
       SOL="true"
       echo "  A free Jupiter key (developers.jup.ag/portal) keeps swaps off the shared rate limit."
       ask "JUP_API_KEY (Enter = none)" ""; JUP="$REPLY_VAL"
+      echo "  /bridge to and from BSC needs a Relay key (dashboard.relay.link, Apps, Create an App)."
+      ask "RELAY_API_KEY (Enter = none)" ""; RELAY="$REPLY_VAL"
     else
       warn "No valid Solana RPC given, so Solana stays off."
     fi
@@ -240,6 +242,7 @@ function setup_env() {
   # end the installer on the spot, silently.
   keep() { [ -n "$old_env" ] && grep -m1 "^$1=" "$old_env" 2>/dev/null | cut -d= -f2-; return 0; }
   [ -z "$JUP" ] && JUP="$(keep JUP_API_KEY)"
+  [ -z "$RELAY" ] && RELAY="$(keep RELAY_API_KEY)"
   # Read BEFORE the heredoc: its redirect truncates $f, which may be the file read from.
   local GMGN_K KRYSTAL_K; GMGN_K="$(keep GMGN_API_KEY)"; KRYSTAL_K="$(keep KRYSTAL_API_KEY)"
 
@@ -259,6 +262,7 @@ MAX_SOL_PER_TX=$MAXSOL
 SOLANA_ENABLED=$SOL
 SOLANA_RPC_URL=$SOL_RPC
 JUP_API_KEY=$JUP
+RELAY_API_KEY=$RELAY
 
 # Keep this true until you have checked /status and /positions.
 DRY_RUN=true
