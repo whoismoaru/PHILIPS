@@ -2,7 +2,7 @@ import { Markup, Input } from 'telegraf';
 import { rmSync, writeFileSync } from 'node:fs';
 import { loadImage } from '@napi-rs/canvas';
 import { config } from '../config.js';
-import { bot, html, editProgress, maxEthLabel, registerFlowReset, resetFlows, startKeyboard, startCard } from '../core.js';
+import { CAPS, bot, capLabel, html, editProgress, registerFlowReset, resetFlows, startKeyboard, startCard } from '../core.js';
 import { getChain, rebuildChains, CHAINS, DEFAULT_CHAIN } from '../chains.js';
 import * as chainToggle from '../chainToggle.js';
 import * as walletStore from '../walletStore.js';
@@ -321,7 +321,8 @@ function chainMenu(evm: boolean) {
         [shapeBtn, legsBtn],
         [Markup.button.callback('⬅️ Back', 'settings')],
       ];
-  return { text: msg.msgPresetMenu(evm, maxEthLabel, sh, pctPresets.get('legs').join('/')), extra: { ...html, ...Markup.inlineKeyboard(rows) } };
+  const limits = (evm ? [CAPS.native, CAPS.stable] : [CAPS.sol]).map(capLabel).join(' or ');
+  return { text: msg.msgPresetMenu(evm, limits, sh, pctPresets.get('legs').join('/')), extra: { ...html, ...Markup.inlineKeyboard(rows) } };
 }
 
 bot.action(/^presets:(evm|sol)$/, async (ctx) => {

@@ -216,9 +216,11 @@ function setup_env() {
 
   echo
   echo "  --- Safety limits ---"
-  echo "  The most one transaction may spend. 'off' removes the cap."
+  echo "  The most one buy or LP may spend. 'off' removes the cap. Selling has none."
   ask "Max native per tx (BNB)" "0.05"; local MAXETH="$REPLY_VAL"
   ask "Max stablecoin per tx (USD)"      "250";  local MAXSTABLE="$REPLY_VAL"
+  local MAXSOL=1
+  if [ "$SOL" = "true" ]; then ask "Max SOL per tx" "1"; MAXSOL="$REPLY_VAL"; fi
 
   local SECRET="" SECRET_NOTE="A WALLET_SECRET was generated for you."
   for old in "$f" "$f".bak-*; do
@@ -252,6 +254,7 @@ BSC_RPC_URL=$BSC_RPC
 
 MAX_ETH_PER_TX=$MAXETH
 MAX_STABLE_PER_TX=$MAXSTABLE
+MAX_SOL_PER_TX=$MAXSOL
 
 SOLANA_ENABLED=$SOL
 SOLANA_RPC_URL=$SOL_RPC

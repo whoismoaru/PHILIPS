@@ -4,6 +4,7 @@
  * or once it is in `solTokens`. Every price is 1 to 1, except the dollar price of a coin.
  */
 import { createRequire } from 'node:module';
+import { PublicKey } from '@solana/web3.js';
 import { ethers } from 'ethers';
 import { bsc, solana, web } from './bot.js';
 
@@ -424,10 +425,11 @@ web.push((url, init) => {
   }
   if (!ca || !t) return undefined;
   const usd = t.usd ?? 80_000;
+  const [quote, quoteSym] = t.v4 ? [BNB, 'BNB'] : t.stable ? [USDT, 'USDT'] : [WBNB, 'WBNB'];
   if (url.includes('api.dexscreener.com'))
     return {
       pairs: [{
-        chainId: 'bsc', dexId: 'pancakeswap', pairAddress: poolOf('aa', ca), baseToken: { address: ca, symbol: t.sym, name: t.sym }, quoteToken: { address: WBNB, symbol: 'WBNB' },
+        chainId: 'bsc', dexId: 'pancakeswap', pairAddress: poolOf('aa', ca), baseToken: { address: ca, symbol: t.sym, name: t.sym }, quoteToken: { address: quote, symbol: quoteSym },
         priceUsd: String(BNB_USD), priceNative: '1', liquidity: { usd }, volume: { h24: 90_000 }, txns: { h24: { buys: 300, sells: 250 } }, marketCap: 1e6, pairCreatedAt: Date.now() - 5 * 86_400_000,
       }],
     };
@@ -436,8 +438,8 @@ web.push((url, init) => {
   if (url.includes('api.geckoterminal.com') && url.includes('/pools'))
     return {
       data: [{
-        attributes: { name: `${t.sym} / ${t.v4 ? 'BNB' : 'WBNB'} 0.25%`, reserve_in_usd: String(usd), volume_usd: { h24: '9000' }, address: t.v4 ? v4Id(ca) : poolOf('aa', ca), pool_created_at: new Date().toISOString() },
-        relationships: { dex: { data: { id: t.v4 ? 'uniswap-v4-bsc' : 'pancakeswap-v3-bsc' } }, base_token: { data: { id: `bsc_${lc(ca)}` } }, quote_token: { data: { id: `bsc_${lc(t.v4 ? BNB : WBNB)}` } } },
+        attributes: { name: `${t.sym} / ${quoteSym} 0.25%`, reserve_in_usd: String(usd), volume_usd: { h24: '9000' }, address: t.v4 ? v4Id(ca) : poolOf('aa', ca), pool_created_at: new Date().toISOString() },
+        relationships: { dex: { data: { id: t.v4 ? 'uniswap-v4-bsc' : 'pancakeswap-v3-bsc' } }, base_token: { data: { id: `bsc_${lc(ca)}` } }, quote_token: { data: { id: `bsc_${lc(quote)}` } } },
       }],
     };
 });
@@ -518,10 +520,14 @@ dlmm.getAllLbPairPositionsByUser = async (conn: any, owner: Key) => {
   return pools;
 };
 
-/** The account of a Meteora pool: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
-const lbPair = Buffer.alloc(152);
-lbPair.writeUInt16LE(10_000, 8);
-lbPair.writeUInt16LE(100, 80);
+/** The account of a token's Meteora pool against SOL: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
+function lbPair(mint: string): string {
+  const data = Buffer.alloc(152);
+  data.writeUInt16LE(10_000, 8);
+  data.writeUInt16LE(100, 80);
+  [mint, WSOL].forEach((m, i) => new PublicKey(m).toBuffer().copy(data, 88 + 32 * i));
+  return data.toString('base64');
+}
 
 solana.push((method, p) => {
   if (method === 'getBalance') return { value: 5_000_000_000 };
@@ -533,7 +539,7 @@ solana.push((method, p) => {
   // Each token has one pool, which sits at the token's own address and is told apart by how it is asked for.
   const t = solTokens[p[0]];
   if (!t) return { context: { slot: 1 }, value: null };
-  if (p[1]?.encoding !== 'jsonParsed') return { value: { data: [lbPair.toString('base64'), 'base64'] } };
+  if (p[1]?.encoding !== 'jsonParsed') return { value: { data: [lbPair(p[0]), 'base64'] } };
   if (t.unreadable) throw new Error('rate limited');
   return { value: { data: { parsed: { type: 'mint', info: { decimals: 6, supply: '1000000000000000', mintAuthority: null, freezeAuthority: null, extensions: [], ...t.mint } } } } };
 });

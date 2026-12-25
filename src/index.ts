@@ -4,9 +4,8 @@ import { Markup, Input } from 'telegraf';
 import {
   bot,
   html,
-  capLabelFor,
-  maxEth,
-  maxStable,
+  CAPS,
+  overCap,
   sleep,
   isGoneErr,
   isStaleFlow,
@@ -2356,19 +2355,16 @@ const wizardBase = (flow: AddFlow): BaseAsset => baseOf(getChain(flow.chain), fl
 /** The wizard's ctx is the CHOSEN pool's chain and venue (Uniswap v3 on BSC has its own factory). */
 const wizardCtx = (flow: AddFlow): ChainCtx => venueCtx(getChain(flow.chain), flow.selected?.venue);
 
+/** The per-tx limit for what is paid with this base. */
+const capOf = (base: BaseAsset) => (isStableBase(base.kind) ? CAPS.stable : CAPS.native);
+
 /** Base-aware amount context: presets (from per-asset /size), symbol, limits, examples. */
 function amountCtx(flow: AddFlow) {
   const base = wizardBase(flow);
   const stable = isStableBase(base.kind);
   // Each denomination has its own limit: BNB uses MAX_ETH_PER_TX, USDT uses
   // MAX_STABLE_PER_TX (a dollar figure, and not interchangeable).
-  const cap = stable ? maxStable : maxEth;
-  return {
-    symbol: base.symbol,
-    cap,
-    capLabel: capLabelFor(cap, base.symbol),
-    example: stable ? '50' : '0.02',
-  };
+  return { symbol: base.symbol, cap: capOf(base), example: stable ? '50' : '0.02' };
 }
 
 async function renderAmountStep(ctx: any, flow: AddFlow, edit: boolean) {
@@ -2450,9 +2446,9 @@ bot.action(/^amt:([\d.]+)$/, async (ctx: any) => {
 
   let wei = pctOf(usable, pct);
 
-  // The per-tx limit still applies to the buttons, exactly as it does to a typed amount.
-  const a = amountCtx(flow);
-  const capWei = a.cap === Infinity ? null : ethers.parseUnits(String(a.cap), dec);
+  // A share of the balance above the per-tx limit is brought down to it.
+  const { max } = amountCtx(flow).cap;
+  const capWei = max === Infinity ? null : ethers.parseUnits(String(max), dec);
   if (capWei !== null && wei > capWei) wei = capWei;
   if (wei <= 0n) return ctx.reply(msg.msgError('amount', 'That percentage rounds to zero.'), html);
 
@@ -2494,6 +2490,10 @@ async function planThenOpen(ctx: any, flow: AddFlow, amount: string) {
   // One amount per flow: the second half of a double tap, still reading the balance when the
   // first got here, stops now.
   if (!flow.awaitingAmount) return;
+  // Every amount for an LP on BSC comes through here, tapped, typed or for a limit entry. One
+  // that is refused leaves the step open for a lower one.
+  const over = overCap(amountCtx(flow).cap, Number(amount));
+  if (over) return ctx.reply(msg.msgError('add', over), html);
   flow.awaitingAmount = false;
   flow.ethAmount = amount;
   // No confirmation card: the amount IS the confirmation. One progress bubble is sent,
@@ -4379,6 +4379,8 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
   const spendable = await solSpendable(kp.publicKey, SOL_LP_RESERVE_LAMPORTS).catch(() => null);
   if (spendable === null) return show(msg.msgError('add', 'The SOL balance could not be read (RPC busy). Try again in a moment.'));
   if (lamports <= 0n) return show(msg.msgError('add', 'That amount rounds to zero.'));
+  const over = overCap(CAPS.sol, Number(lamports) / jupiter.LAMPORTS);
+  if (over) return show(msg.msgError('add', over));
   if (lamports > spendable) {
     // The reserve is named here rather than on the card, so the number appears exactly
     // where it stops something happening.
@@ -4637,6 +4639,8 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   const show = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
   if (lamports <= 0n) return show(msg.msgError('buy', 'That amount rounds to zero.'));
+  const over = overCap(CAPS.sol, Number(lamports) / jupiter.LAMPORTS);
+  if (over) return show(msg.msgError('buy', over));
   const refusal = await solRefusal(f.mint);
   if (refusal) {
     solBuyFlows.spend(ctx.from!.id, f);
@@ -6115,26 +6119,10 @@ async function tswapQuoteConfirm(
   // amounts elsewhere went unchecked. Each denomination carries its own limit (consistent
   // with amountCtx). It is a limit on what a buy SPENDS: a sell's amount is in the token
   // itself, and held against 0.05 BNB it stopped every sell above 0.05 tokens.
-  if (tflow.buy) {
-    const stable = isStableBase(base.kind);
-    const cap = stable ? maxStable : maxEth;
-    const spend = Number(ethers.formatUnits(amountWei, base.decimals));
-    if (spend > cap) {
-      tswapFlows.spend(ctx.from!.id, tflow);
-      return editProgress(
-        ctx,
-        prog,
-        // Name the knob. "Lower the amount" alone leaves the owner guessing where a
-        // number they never chose came from -- it is set in .env, not in /settings,
-        // which only displays it.
-        msg.msgError(
-          'swap',
-          `Above the ${capLabelFor(cap, base.symbol)}/tx limit. Lower the amount, or raise ${
-            isStableBase(base.kind) ? 'MAX_STABLE_PER_TX' : 'MAX_ETH_PER_TX'
-          } in .env ('off' removes it) and restart.`,
-        ),
-      );
-    }
+  const over = tflow.buy && overCap(capOf(base), Number(ethers.formatUnits(amountWei, base.decimals)));
+  if (over) {
+    tswapFlows.spend(ctx.from!.id, tflow);
+    return editProgress(ctx, prog, msg.msgError('buy', over));
   }
   const q = await previewSwapOut(fromAddr, toAddr, amountWei, cc);
   if (!q) {
@@ -8113,22 +8101,15 @@ async function handleAddAmount(ctx: any, raw: string): Promise<boolean> {
     await ctx.reply(msg.msgInvalidAmount(), html);
     return true;
   }
-  const num = Number(ethers.formatUnits(w, dec));
-  // The ceiling is the CAPITAL ACTUALLY HELD, not a policy number: for a wrappable base
+  // The first ceiling is the CAPITAL ACTUALLY HELD, not a policy number: for a wrappable base
   // it is the native balance minus the gas reserve (spend it all and the tx itself goes
   // unpaid), for a stablecoin the balance in full. The base side used to lean on the
-  // per-tx limit instead, so the moment that limit was switched off nothing held it back.
-  // A failed read falls back to amountCtx's limit rather than blocking over a flaky RPC.
-  let cap = a.cap;
-  let capLabel = a.capLabel;
+  // per-tx limit alone, so the moment that limit was switched off nothing held it back.
+  // A failed read leaves that limit, planThenOpen's, rather than blocking over a flaky RPC.
   const balWei = await usableFor(flow).catch(() => null);
-  if (balWei !== null) {
+  if (balWei !== null && w > balWei) {
     const sym = wizardBase(flow).wrappable ? wizardCtx(flow).nativeSymbol : a.symbol;
-    cap = Number(ethers.formatUnits(balWei, dec));
-    capLabel = `${cap.toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${sym}`;
-  }
-  if (num > cap) {
-    await ctx.reply(msg.msgOverLimit(capLabel), html);
+    await ctx.reply(msg.msgOverLimit(`${Number(ethers.formatUnits(balWei, dec)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${sym}`), html);
     return true;
   }
   await planThenOpen(ctx, flow, ethers.formatUnits(w, dec)); // already normalised, with the extra decimals trimmed
