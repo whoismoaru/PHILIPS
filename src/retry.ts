@@ -17,7 +17,8 @@
  * Where gas moves the number as well, `moved` says how much counts.
  *
  * A swap has asked the chain itself (spendOnce.ts). Its error arrives marked `landed`, or
- * `unsettled` when the transaction may still land, and is never retried either.
+ * `unsettled` when the transaction may still land, and is never retried either. Nor is one marked
+ * `refused`: nothing was sent, by choice, and that choice would be the same again (swapRoute.ts).
  */
 import { explainRevert } from './revert.js';
 
@@ -35,8 +36,8 @@ export async function retryOnce<T>(
   try {
     return await run();
   } catch (first) {
-    const { landed, unsettled } = first as { landed?: boolean; unsettled?: boolean };
-    if (landed || unsettled) throw first;
+    const { landed, unsettled, refused } = first as { landed?: boolean; unsettled?: boolean; refused?: boolean };
+    if (landed || unsettled || refused) throw first;
     // A position that is GONE reverts the same way every time, so a retry can only fail
     // again -- and each failure is another error card for the owner. Give up at once.
     if (/invalid token id|NOT_MINTED|nonexistent token/i.test((first as Error).message ?? '')) throw first;

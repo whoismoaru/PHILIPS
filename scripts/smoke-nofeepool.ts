@@ -11,6 +11,8 @@ import assert from 'node:assert';
 import { ethers } from 'ethers';
 import { readFeeGrowth, poolHealthV4, poolIdV4 } from '../src/uniswapV4.js';
 import { getChain, type ChainCtx } from '../src/chains.js';
+import type { TokenPool } from '../src/explore.js';
+import { v4PoolProblem } from '../src/poolCheck.js';
 
 // The PoolManager, answered from here: liquidity sits at slot +3 and is always there, while
 // the two fee-growth slots (+1, +2) read whatever the pool under test has accrued.
@@ -39,10 +41,11 @@ assert.ok(h.liquidity > 0n, 'the pool is alive, so that is not why it was droppe
 // pool rather than the ones that take the fee.
 assert.equal((await poolHealthV4(poolWith(7n), PK)).paysLps, true, 'a pool with fee growth must pass');
 
-// The source guard: the drop must require volume, or a brand-new honest pool
-// (which also reads zero) would be thrown away for never having traded yet.
-const src = await import('node:fs/promises').then((f) => f.readFile('src/index.ts', 'utf8'));
-assert.ok(/!h\.paysLps && \(p\.vol24hUsd \?\? 0\) >= NO_FEE_VOL_USD/.test(src),
-  'dropping a pool must require volume, not just a zero feeGrowth');
+// It is refused for that only once it has traded: a brand-new honest pool reads zero as well.
+const verdict = (growth: bigint, vol24hUsd: number) =>
+  v4PoolProblem(poolWith(growth), { poolKey: PK, base: 'usdt', baseIsCurrency0: true, vol24hUsd } as TokenPool);
+assert.match((await verdict(0n, 3_400_000))!, /pays its liquidity providers no trading fees/);
+assert.equal(await verdict(0n, 100), null, 'a pool must not be refused for never having traded yet');
+assert.equal(await verdict(7n, 3_400_000), null);
 
 console.log('smoke-nofeepool OK');

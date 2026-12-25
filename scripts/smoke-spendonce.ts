@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { bsc, done, noAnswer, say, start, tap, telegram, web } from './fixtures/bot.js';
-import { BNB, DIAMOND, USDT, WBNB, addToken, broadcast, chain, count, holding, mine, swapAt } from './fixtures/market.js';
+import { BNB, DIAMOND, USDT, WBNB, addToken, broadcast, chain, count, holding, mine, pools, swapAt } from './fixtures/market.js';
 
 // The bot gives a chain seconds to catch up. Here a second takes 50 ms.
 const FAST = 20;
@@ -20,8 +20,7 @@ Date.now = () => t0 + (now() - t0) * FAST;
 await start();
 chain.mining = true;
 const { getChain } = await import('../src/chains.js');
-const { swapExactInBest } = await import('../src/swapRoute.js');
-const { swapTokenToEthRobust, swapTokenToStableRobust } = await import('../src/relay.js');
+const { swapBest } = await import('../src/swapRoute.js');
 const cc = getChain('bsc');
 const COIN = 10n ** 18n;
 const TKN = addToken({ held: 100n * COIN });
@@ -29,7 +28,11 @@ const OTHER = addToken();
 await (await cc.weth.deposit({ value: COIN })).wait();
 
 // ── What can go wrong. Each fault works on the first swap sent, LI.FI's.
-const isSwap = (raw: string): boolean => ethers.Transaction.from(raw).data.startsWith(ethers.id('swapAt(address,address,uint256)').slice(0, 10));
+const isSwap = (raw: string): boolean => SWAP.test(ethers.Transaction.from(raw).data);
+/** The functions that swap: an aggregator's, PancakeSwap v2's and v3's, for one pool and for a path. */
+const SWAP = /^0x(800403d9|5c11d795|414bf389|c04b8d59)/;
+/** Swaps that went through. */
+const swapped = (): number => chain.mined.filter((m) => m.ok && SWAP.test(m.tx.data)).length;
 let node: ((method: string, p: any[]) => any) | undefined;
 let lifi: ((q: { from: string; to: string; amount: bigint }) => any) | undefined;
 bsc.push((method, p) => node?.(method, p));
@@ -106,9 +109,9 @@ const reset = () => {
 const AMOUNT = COIN / 100n;
 const GAS = COIN / 1000n; // far more than these cost
 const SWAPS = [
-  { name: 'a buy', from: WBNB, to: TKN, run: () => swapExactInBest(WBNB, TKN, AMOUNT, cc) },
-  { name: 'a sell', from: TKN, to: BNB, run: async () => swapTokenToEthRobust(TKN, AMOUNT, cc).then((r) => ({ ...r, outWei: r.outEthWei })) },
-  { name: 'a sell into USDT', from: TKN, to: USDT, run: () => swapTokenToStableRobust(TKN, AMOUNT, USDT, cc) },
+  { name: 'a buy', from: WBNB, to: TKN, run: () => swapBest(WBNB, TKN, AMOUNT, cc) },
+  { name: 'a sell', from: TKN, to: BNB, run: () => swapBest(TKN, BNB, AMOUNT, cc, { exit: true }) },
+  { name: 'a sell into USDT', from: TKN, to: USDT, run: () => swapBest(TKN, USDT, AMOUNT, cc, { exit: true }) },
 ];
 /** Swaps handed to the nodes, each counted once. */
 const swapsSent = () => new Set(broadcast.filter(isSwap)).size;
@@ -117,17 +120,16 @@ const has = (t: string) => holding(t) + (t === BNB ? holding(WBNB) : 0n);
 
 for (const { name, from, to, run } of SWAPS) {
   for (const [fault, set] of [...LANDED, ...NOT_SPENT]) {
-    const [paid, got, swaps] = [has(from), has(to), count('swapAt')];
+    const [paid, got, swaps] = [has(from), has(to), swapped()];
     set();
     const r = await run();
     reset();
     assert.equal(paid - has(from), AMOUNT, `${name}, ${fault}: spent ${ethers.formatEther(paid - has(from))}`);
-    assert.equal(count('swapAt') - swaps, 1, `${name}, ${fault}`);
+    assert.equal(swapped() - swaps, 1, `${name}, ${fault}`);
     const gain = has(to) - got;
     assert.ok(gain > 0n && r.outWei - gain <= GAS && gain - r.outWei <= GAS, `${name}, ${fault}: said ${r.outWei}, got ${gain}`);
   }
   for (const [fault, set, flag, sold] of STOPPED) {
-    if (from === TKN && /something else/.test(fault)) continue; // a sell that sees nothing come in goes by LI.FI's figure
     const [paid, sent] = [has(from), swapsSent()];
     set();
     await assert.rejects(run(), (e: any) => e[flag] === true, `${name}, ${fault}`);
@@ -137,27 +139,32 @@ for (const { name, from, to, run } of SWAPS) {
   }
 }
 {
-  // The way out through USDT gets halfway: the token is sold, and must not be sold again.
-  const [paid, usdt] = [has(TKN), has(USDT)];
-  lifi = ({ from, to, amount }) => answer(amount, to === USDT ? swapAt(DIAMOND, from, to, amount) : undefined);
-  web.push((url) => (url.includes('relay.link') ? {} : undefined));
-  await assert.rejects(swapTokenToEthRobust(TKN, AMOUNT, cc), { landed: true });
-  assert.deepEqual([paid - has(TKN), has(USDT) - usdt], [AMOUNT, AMOUNT]);
-
-  // When its first half cannot be told, that has been waited for once already. A button gets 90
-  // seconds in all, so it is not waited for again.
-  const wait = async (run: () => Promise<unknown>): Promise<number> => {
-    onSwap((raw) => ethers.Transaction.from((late = raw)).hash);
-    const from = Date.now();
-    await assert.rejects(run(), { unsettled: true });
-    return Date.now() - from;
+  // A token with nothing but USDT pools, and nobody but those pools to sell it to. The way to BNB is
+  // two swaps in one transaction, so it cannot stop at the USDT.
+  const ca = addToken({ stable: true, held: 1_000n * COIN });
+  web.push((url) => (/li\.quest|relay\.link/.test(url) ? {} : undefined));
+  const sell = async (set: () => void) => {
+    const before = [holding(ca), has(BNB), holding(USDT)];
+    set();
+    const r = await swapBest(ca, BNB, 60n * COIN, cc, { exit: true });
+    reset();
+    chain.fails = () => false;
+    assert.deepEqual([before[0] - holding(ca), holding(USDT) - before[2], holding(WBNB)], [60n * COIN, 0n, wbnb]);
+    assert.ok(r.outWei > (COIN * 98n) / 1000n && has(BNB) - before[1] > (COIN * 98n) / 1000n, `60 of it brought in ${r.outWei}`);
+    return r.route;
   };
-  const half = await wait(() => swapTokenToStableRobust(TKN, AMOUNT, USDT, cc));
-  mine(late!);
-  const whole = await wait(() => swapTokenToEthRobust(TKN, AMOUNT, cc));
-  assert.ok(whole - half < 10_000, `waited ${whole - half} ms longer than for the half that is in doubt`);
+  const wbnb = holding(WBNB);
+  assert.match(await sell(() => {}), /pancakeswap-v2/);
+  // v2 fails on the chain at every slippage. v3 takes the same path.
+  assert.match(await sell(() => void (chain.fails = (call) => call.startsWith('swapExact'))), /pancakeswap-v3/);
+  for (const [fault, set] of LANDED.slice(1)) assert.match(await sell(set), /pancakeswap-v2/, fault);
+  // Every route is down: nothing is sold, and nothing is left halfway.
+  pools.open = false;
+  const all = holding(ca);
+  await assert.rejects(swapBest(ca, BNB, COIN, cc, { exit: true }), /No route has a quote/);
+  assert.equal(holding(ca), all);
+  pools.open = true;
   web.pop();
-  reset();
 }
 
 // ── The whole buy, paid in BNB. After a failure it is tried again, unless the money is gone.

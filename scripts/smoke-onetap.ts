@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { TelegramError } from 'telegraf';
 import { ME, bsc, done, limitTap, noAnswer, say, sent, solana, start, tap, telegram, web, type Reply } from './fixtures/bot.js';
-import { BNB, addToken, chain, count, holding, mine, solOpens, solSwaps, solTokens } from './fixtures/market.js';
+import { BNB, addToken, chain, count, holding, mine, pools, solOpens, solSwaps, solTokens } from './fixtures/market.js';
 
 await start();
 chain.mining = true;
@@ -356,12 +356,9 @@ for (const [name, open, spend, when] of [
   const card = await say(A);
   const before = out();
   web.push((url) => (/li\.quest|relay\.link/.test(url) ? {} : undefined));
-  const gone = { on: true };
-  bsc.push((method, p) => {
-    if (gone.on && method === 'eth_call' && String(p[0].data).startsWith('0xd06ca61f')) throw new Error('execution reverted'); // no v2 quote either
-  });
+  pools.open = false;
   assert.match((await tap('qba:0.005', card.id)).last, /No route/);
-  gone.on = false;
+  pools.open = true;
   web.pop();
   assert.match((await say('0.01')).last, /UNKNOWN/);
   assert.deepEqual(out(), before);

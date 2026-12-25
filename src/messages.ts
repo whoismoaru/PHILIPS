@@ -1475,18 +1475,21 @@ export function msgJournal(
     recovery: 'swept',
   };
   const header = ['id', 'token', 'pnl', 'pnl %', 'age'];
+  // A swept entry is money too: what the tokens of an earlier close sold for afterwards.
+  const paid = (r: (typeof items)[number]) => r.reason === 'cashed' || r.reason === 'recovery';
   const rows = items.map((r) => [
     r.tokenId,
     r.symbol.length > 10 ? r.symbol.slice(0, 9) + '…' : r.symbol,
-    r.reason === 'cashed' ? (r.pnlEth >= 0 ? '+' : '') + r.pnlEth.toFixed(5) : reasonId[r.reason] ?? r.reason,
-    r.reason === 'cashed' ? fmtPct(r.pnlPct) : '—',
+    paid(r) ? (r.pnlEth >= 0 ? '+' : '') + r.pnlEth.toFixed(5) : reasonId[r.reason] ?? r.reason,
+    r.reason === 'cashed' ? fmtPct(r.pnlPct) : r.reason === 'recovery' ? reasonId.recovery : '—',
     r.closedAt ? fmtAge(Date.now() - r.closedAt) : '—',
   ]);
   // pnlEth on a USDT entry is DOLLARS, on a Solana entry SOL, and on a removed chain that
   // chain's coin. Only BNB entries are summed; the rest are counted, not mixed in.
+  const inBnb = (r: (typeof items)[number]) => (r.baseKind ?? 'weth') === 'weth' && r.chain === 'bsc';
   const cashed = items.filter((r) => r.reason === 'cashed');
-  const sameBase = cashed.filter((r) => (r.baseKind ?? 'weth') === 'weth' && r.chain === 'bsc');
-  const net = sameBase.reduce((a, r) => a + r.pnlEth, 0);
+  const sameBase = cashed.filter(inBnb);
+  const net = items.filter((r) => paid(r) && inBnb(r)).reduce((a, r) => a + r.pnlEth, 0);
   const otherCount = cashed.length - sameBase.length;
   // The table stays monospace (number columns have to line up); status uses a dynamic
   // emoji on the summary line rather than inside the table, where emoji break column width.
@@ -1990,14 +1993,6 @@ export function msgPlanStepV4(opts: {
   return body.join('\n');
 }
 
-/** A v4 pool was picked but its base is wrapped, not native BNB (not supported for opening yet). */
-export function msgV4BaseUnsupported(): string {
-  return card(`ℹ️ ${title('V4 POOL USES WRAPPED BNB')}`, [
-    note('this v4 pool pairs WBNB (not native BNB), not supported yet.'),
-    note('pick a native-BNB / USDT v4 pool, or a v3 pool from the list.'),
-  ]);
-}
-
 export function msgPairPicker(n: number): string {
   return [
     `💧 ${bold('Open Single-Side Liquidity')}`,
@@ -2423,6 +2418,7 @@ export function msgCashOut(opts: {
   baseSymbol?: string; // the asset cashed out into, which decides the closing sentence
   native?: boolean; // the proceeds were unwrapped into the chain's native asset, not a stablecoin
   leftover?: boolean; // some of the token could not be sold and is on the monitor's list
+  impact?: number; // that was by choice: selling it would have moved its price by this many %
   pair?: string; // "$富贵/USDT": the same label the position card uses
   protocol?: 'V3' | 'V4' | 'DLMM';
 }): string {
@@ -2471,10 +2467,44 @@ export function msgCashOut(opts: {
       : `The paired token was swapped into ${bold(sym)} and is in your wallet.`,
   );
   if (opts.leftover) {
-    out.push('', note('Some of the token could not be sold and stays in your wallet. The monitor will retry that amount, or swap it yourself.'));
+    out.push(
+      '',
+      opts.impact === undefined
+        ? note('Some of the token could not be sold and stays in your wallet. The monitor will retry that amount, or swap it yourself.')
+        : `⏸️ ${bold('TOKEN NOT SOLD')}: selling it now would push its price down ${opts.impact.toFixed(1)}%, and the limit is ${SELL_IMPACT_PCT}%. It stays in your wallet. The bot looks again every 30 minutes and sells it once the drop is within the limit, or sell it now with the button below. What it brings in is added to this PnL.`,
+    );
   }
   out.push('', note(nowWib()));
   return out.join('\n');
+}
+
+/** The answer to the sell button of a close card when nothing was sold. See sellLeftover() in cashOut.ts. */
+export function msgNotSold(why: 'gone' | 'busy' | 'unclear'): string {
+  return note(
+    {
+      gone: 'There is nothing left to sell: what that close left is not in your wallet any more.',
+      busy: 'That token is being sold already. Its own card will say how it ended.',
+      unclear: 'The last sale may still go through, so nothing was sold twice. Try again in a minute.',
+    }[why],
+  );
+}
+
+/**
+ * The token side of a v4 position refuses to leave the pool, and it is worth more than crumbs. Closing
+ * then means giving that side up, so it is asked first. Not a closed card, and it must not read as
+ * one: a take profit looks for "POSITION CLOSED" to know that it is done.
+ */
+export function msgStuckToken(o: { tokenId: string; symbol: string; worth: string | null; base: string }): string {
+  return [
+    `⚠️ ${bold('TOKEN CANNOT BE MOVED')} | #${esc(o.tokenId)}`,
+    '',
+    `${bold(`$${o.symbol}`)} refuses to be transferred, so the pool cannot pay it out. Nothing was sent and the position is still open.`,
+    '',
+    `» You can close it and get the ${bold(o.base)} side only`,
+    `» The token side is then gone for good. ${o.worth === null ? 'What it is worth could not be read.' : `At the pool's price it is worth ${bold(o.worth)}.`}`,
+    '',
+    note(nowWib()),
+  ].join('\n');
 }
 
 // ─── monitor ───────────────────────────────────────────────────────

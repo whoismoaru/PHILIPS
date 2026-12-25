@@ -1045,14 +1045,6 @@ async function poolsForBase(
   return out;
 }
 
-/** The WETH/token pool — used on money paths (swap fallback, USD holdings valuation). */
-export async function discoverPools(
-  tokenAddress: string,
-  ctx: ChainCtx = getChain(),
-): Promise<PoolOption[]> {
-  return poolsForBase(tokenAddress, baseOf(ctx, 'weth'), ctx);
-}
-
 /** Pools for EVERY base (WBNB and USDT) — used by the /add wizard. */
 export async function discoverAllPools(
   tokenAddress: string,

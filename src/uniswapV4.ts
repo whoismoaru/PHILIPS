@@ -1,8 +1,8 @@
 import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
-import { heldBefore, sellProceeds } from './cashOut.js';
-import { sendTxNonceSafe, mapLimit } from './core.js';
+import { cashOut, type CashOut } from './cashOut.js';
+import { sendTxNonceSafe, mapLimit, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
 
@@ -92,7 +92,7 @@ export async function v4Liquidity(cc: ChainCtx, tokenId: string): Promise<bigint
  * REVERTED. The card carried its hash, the position was dropped from tracking, and
  * the position stayed alive with 9179.88 units of liquidity still owned by the
  * wallet: money in a live LP that PHILIPS no longer knew about. The only reason the bot
- * believed it had closed was that closePositionV4 returned without throwing.
+ * believed it had closed was that the close returned without throwing.
  *
  * So returning is not evidence. The burn is evidence. This reads the liquidity back and
  * refuses to call anything closed while it is still there, whatever the transaction
@@ -137,7 +137,6 @@ export type V4Position = {
   inRange: boolean | null;
   currentTick: number | null; // the pool's current tick; the card uses it for the "now" mcap
   converted: boolean; // out-of-range & 100% token seberang (target tercapai)
-  impliedTokenEthPrice: number | null; // the token price in ETH according to THIS pool's slot0, used to spot a dying pool
   // How much of the OTHER token this position holds. `valueBaseWei` marks it at the
   // current pool price, and that is NOT what you would receive: selling it moves the
   // price. The card uses this figure to request a real quote before calling anything
@@ -189,14 +188,13 @@ async function tokenDecimals(addr: string, cc: ChainCtx): Promise<number> {
   const key = `${cc.key}:${addr.toLowerCase()}`;
   const hit = decCache.get(key);
   if (hit !== undefined) return hit;
-  let v: number;
   try {
-    v = Number(await new ethers.Contract(addr, ['function decimals() view returns (uint8)'], cc.provider).decimals());
+    const v = Number(await new ethers.Contract(addr, ['function decimals() view returns (uint8)'], cc.provider).decimals());
+    decCache.set(key, v);
+    return v;
   } catch {
-    v = 18;
+    return 18; // a guess, so not kept: the next read may go through
   }
-  decCache.set(key, v);
-  return v;
 }
 
 /**
@@ -228,12 +226,8 @@ const V4_WRITE_ABI = [
   'function modifyLiquidities(bytes unlockData, uint256 deadline) payable',
 ];
 
-/** Note attached to the close card when a v4 burn had to run without a price floor. */
-export const V4_UNPROTECTED_NOTE = (ids: string) =>
-  `⚠️ #${ids} withdrawn WITHOUT a price floor: the pool could not be priced, so sandwich protection was off for this close.`;
-
 /**
- * amount0Min/amount1Min for BURN_POSITION.
+ * amount0Min/amount1Min for BURN_POSITION. A burn never goes out without them.
  *
  * Both were once 0, on the reasoning that "a burn withdraws your own funds, it is not
  * a swap". That reasoning does NOT hold for concentrated liquidity: price can be
@@ -252,37 +246,28 @@ export const V4_UNPROTECTED_NOTE = (ids: string) =>
  * 0.2% price move was enough to trigger `MinimumAmountInsufficient` (0x12816f22) and
  * fail a close over and over with no attacker anywhere near it.
  *
- * If it cannot be computed: {0,0} plus an `unprotected` flag (the user's funds
- * outrank the MEV risk), and that flag is CARRIED UP so it appears on the card, not
- * just in the server log.
+ * A node that cannot say the price cannot send the close either, so there is nothing to
+ * gain from going on without one: it is asked again, and then the close stops.
  */
-async function burnMinsV4(
-  cc: ChainCtx,
-  pm: ethers.Contract,
-  tokenId: string,
-  pk: PoolKeyV4,
-): Promise<{ min0: bigint; min1: bigint; unprotected: boolean }> {
-  try {
-    const [, info] = await pm.getPoolAndPositionInfo(tokenId);
-    const liquidity: bigint = await pm.getPositionLiquidity(tokenId);
-    // Zero liquidity means no principal that price can steal; not a hole.
-    if (liquidity === 0n) return { min0: 0n, min1: 0n, unprotected: false };
-    const tickLower = signExt24((BigInt(info) >> 8n) & 0xffffffn);
-    const tickUpper = signExt24((BigInt(info) >> 32n) & 0xffffffn);
-    const { sqrtPriceX96 } = await readPoolState(cc, pk);
-    return { ...withdrawFloors(sqrtPriceX96, sqrtAtTick(tickLower), sqrtAtTick(tickUpper), liquidity), unprotected: false };
-  } catch (e) {
-    console.log(`[v4] ⚠️ no slippage floor available (#${tokenId}), burning without price protection:`, (e as Error).message.slice(0, 80));
-    return { min0: 0n, min1: 0n, unprotected: true };
+async function burnMinsV4(cc: ChainCtx, pm: ethers.Contract, tokenId: string, pk: PoolKeyV4): Promise<{ min0: bigint; min1: bigint }> {
+  for (let i = 1; ; i++) {
+    try {
+      const [, info] = await pm.getPoolAndPositionInfo(tokenId);
+      const liquidity: bigint = await pm.getPositionLiquidity(tokenId);
+      // Zero liquidity means no principal that price can steal; not a hole.
+      if (liquidity === 0n) return { min0: 0n, min1: 0n };
+      const tickLower = signExt24((BigInt(info) >> 8n) & 0xffffffn);
+      const tickUpper = signExt24((BigInt(info) >> 32n) & 0xffffffn);
+      const { sqrtPriceX96 } = await readPoolState(cc, pk);
+      if (sqrtPriceX96 === 0n) throw new Error('the pool shows no price');
+      return withdrawFloors(sqrtPriceX96, sqrtAtTick(tickLower), sqrtAtTick(tickUpper), liquidity);
+    } catch (e) {
+      if (i >= 3) throw new Error(`The price of v4 position #${tokenId} could not be read (${(e as Error).message.slice(0, 80)}), so there is no minimum to close it at. Nothing was sent.`);
+      await sleep(800);
+    }
   }
 }
 
-/**
- * Close (burn) a v4 position: withdraw ALL liquidity plus fees, take both tokens to
- * the wallet, and burn the NFT — in a single modifyLiquidities (BURN_POSITION +
- * TAKE_PAIR). A staticCall simulation is MANDATORY first; a revert aborts before
- * anything is sent. dryRun simulates only.
- */
 /**
  * A revert that means "this token will not move".
  *
@@ -297,129 +282,138 @@ function isTransferBlocked(e: unknown): boolean {
   return data.startsWith('0x90bfb865') && data.includes('a9059cbb');
 }
 
-/** What the cash-out after a v4 burn did, for the close card. */
-type CashOutV4 = { notes: string[]; cashTxHashes: string[]; leftover: boolean };
-const NOTHING_SOLD: CashOutV4 = { notes: [], cashTxHashes: [], leftover: false };
+/** A token side worth no more than this is given up without asking when it cannot be moved. About $1. */
+const CRUMBS = { ETH: 1_500_000_000_000_000n, USDG: 10n ** 18n };
 
-/** After a burn: sell the tokens it returned into the base. */
-async function cashOutV4(
-  c: { tokenId: string; symbol: string; base: 'ETH' | 'USDG' | null; other: string | null; before: bigint | null; closeTx: string },
-  cc: ChainCtx,
-): Promise<CashOutV4> {
-  const { base, other } = c;
-  if (!base) return NOTHING_SOLD;
-  const notes: string[] = [];
-  let sold: { txHashes: string[]; leftover: boolean } = { txHashes: [], leftover: false };
-  if (other && other !== ethers.ZeroAddress) sold = await sellProceeds({ ...c, token: other, baseKind: base === 'ETH' ? 'weth' : 'usdt' }, cc, notes);
+/**
+ * The token of a v4 position refuses to be transferred, and its side is worth more than crumbs. The
+ * position can only be closed by giving that side up, which is for the owner to say.
+ */
+export type StuckToken = { symbol: string; worthWei: bigint | null; base: 'ETH' | 'USDG' };
+export const stuckTokenOf = (e: unknown): StuckToken | undefined => (e as { stuck?: StuckToken })?.stuck;
 
-  // ETH base: Uniswap's fallback route yields WETH, so unwrap to native ETH and make
-  // "everything to ETH" actually true (matching v3's stopAndCashOut).
-  if (base === 'ETH') {
-    try {
-      const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
-      if (wbal > 0n) {
-        await (await cc.weth.withdraw(wbal)).wait();
-        notes.push(`Unwrap W${cc.nativeSymbol} → ${cc.nativeSymbol}`);
-      }
-    } catch {
-      /* WETH stays in the wallet — not fatal, it can be unwrapped manually */
-    }
-  }
-  return { notes, cashTxHashes: sold.txHashes, leftover: sold.leftover };
-}
-
-export async function closePositionV4(
-  tokenId: string,
-  cc: ChainCtx,
-  opts: { dryRun: boolean },
-): Promise<CashOutV4 & {
+export type ClosedV4 = CashOut & {
   dryRun?: boolean;
   txHash?: string;
+  notes: string[];
   sym0: string;
   sym1: string;
   base: 'ETH' | 'USDG' | null;
   other?: string; // the non-base token address, used by the journal
-  unprotected?: boolean; // the burn was forced through without a price floor
-  /** The symbol of a side that had to be FORFEITED because the token refuses transfers. */
-  forfeited?: string;
-}> {
+  tokenSym: string; // and its symbol
+  gone: string[]; // legs that turned out not to exist on the chain
+};
+
+/**
+ * Close (burn) one v4 position or every leg of a ladder: withdraw ALL liquidity plus fees, take
+ * both tokens to the wallet, burn the NFTs (n x BURN_POSITION + 1 x TAKE_PAIR in one
+ * modifyLiquidities), and sell the token side into the base.
+ *
+ * A staticCall simulation is MANDATORY first; a revert aborts before anything is sent. dryRun
+ * simulates only. 'gone': there was nothing left to close.
+ */
+export async function closeV4(tokenIds: string[], cc: ChainCtx, opts: { dryRun: boolean; giveUpToken?: boolean }): Promise<ClosedV4 | 'gone'> {
   const pmAddr = V4_PM[cc.key];
   if (!pmAddr) throw new Error(`Uniswap v4 is not supported on ${cc.label}.`);
   const pm = new ethers.Contract(pmAddr, V4_WRITE_ABI, cc.wallet);
-  const owner: string = await pm.ownerOf(tokenId);
-  if (owner.toLowerCase() !== cc.wallet.address.toLowerCase()) {
-    throw new Error(`v4 position #${tokenId} is not owned by this wallet.`);
+  const me = cc.wallet.address;
+
+  // Legs that ALREADY vanished have to be filtered out first. BURN_POSITION on an id
+  // that was never minted, or no longer is, reverts with 'NOT_MINTED', and since this
+  // is ONE multicall the whole batch fails with it — eight legs left unclosable
+  // because of a single ghost id. Only an ownership revert counts as "gone"; any
+  // other read failure is rethrown, so a flaky RPC is never again read as "the
+  // position does not exist".
+  const alive: string[] = [];
+  const gone: string[] = [];
+  for (const id of tokenIds) {
+    let owner: string;
+    try {
+      owner = await pm.ownerOf(id);
+    } catch (e) {
+      const m = (e as Error).message ?? '';
+      if (!/NOT_MINTED|invalid token id|nonexistent/i.test(m)) throw new Error(`Could not read v4 position #${id} (${m.slice(0, 80)}). Nothing was closed.`);
+      gone.push(id);
+      continue;
+    }
+    if (owner.toLowerCase() !== me.toLowerCase()) throw new Error(`v4 position #${id} is not owned by this wallet.`);
+    alive.push(id);
   }
-  const [pk] = await pm.getPoolAndPositionInfo(tokenId);
-  const coder = ethers.AbiCoder.defaultAbiCoder();
-  const actions = ethers.concat([Uint8Array.of(BURN_POSITION), Uint8Array.of(TAKE_PAIR)]);
-  const mins = await burnMinsV4(cc, pm, tokenId, pk);
-  const pBurn = coder.encode(['uint256', 'uint128', 'uint128', 'bytes'], [tokenId, mins.min0, mins.min1, '0x']);
-  const pTake = coder.encode(['address', 'address', 'address'], [pk.currency0, pk.currency1, cc.wallet.address]);
-  const unlockData = coder.encode(['bytes', 'bytes[]'], [actions, [pBurn, pTake]]);
-  const deadline = Math.floor(Date.now() / 1000) + 600;
+  if (alive.length === 0) return 'gone';
+  tokenIds = alive;
+
+  // Every leg of a ladder is in the same pool.
+  const [pk] = await pm.getPoolAndPositionInfo(tokenIds[0]);
+  const { base, baseIsCurrency0 } = pairBase(cc, pk.currency0, pk.currency1);
+  const [baseCur, token]: string[] = baseIsCurrency0 ? [pk.currency0, pk.currency1] : [pk.currency1, pk.currency0];
   const [sym0, sym1] = await Promise.all([tokenSymbol(pk.currency0, cc), tokenSymbol(pk.currency1, cc)]);
+  const tokenSym = baseIsCurrency0 ? sym1 : sym0;
 
-  // Pick the cash-out asset: a native pair gives BNB, a stablecoin pair gives USDT, anything else none.
-  const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
-  const st = stableOf(cc);
-  const isStable = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
-  let base: 'ETH' | 'USDG' | null = null;
-  let other: string | null = null;
-  if (isEth(pk.currency0) || isEth(pk.currency1)) {
-    base = 'ETH';
-    other = isEth(pk.currency0) ? pk.currency1 : pk.currency0;
-  } else if (isStable(pk.currency0) || isStable(pk.currency1)) {
-    base = 'USDG';
-    other = isStable(pk.currency0) ? pk.currency1 : pk.currency0;
-  }
-
-  // Simulation is MANDATORY (burn+take): a revert here cancels before a tx goes out.
-  let payload = unlockData;
-  let forfeited: string | undefined;
-  try {
-    await pm.modifyLiquidities.staticCall(payload, deadline, { from: cc.wallet.address });
-  } catch (e) {
-    // A token that REFUSES to be transferred out of the pool traps the whole position.
-    // A token named STANDARD did exactly this: a 0-wei transfer succeeds, any real amount
-    // reverts, so TAKE_PAIR -- which moves BOTH sides -- can never complete and $350 of
-    // stablecoin sat behind a few cents of untransferable dust.
-    //
-    // The escape hatch forfeits that side (CLEAR_OR_TAKE) and takes the base outright. It
-    // is used ONLY when the base really is the base: nothing here can forfeit the asset
-    // the position was opened with, and the simulation still has to pass before anything
-    // is sent.
-    const baseCur = base === 'ETH' ? (isEth(pk.currency0) ? pk.currency0 : pk.currency1) : isStable(pk.currency0) ? pk.currency0 : pk.currency1;
-    const otherCur = baseCur === pk.currency0 ? pk.currency1 : pk.currency0;
-    if (!base || !isTransferBlocked(e)) throw e;
-    const alt = coder.encode(
-      ['bytes', 'bytes[]'],
-      [
-        ethers.concat([Uint8Array.of(BURN_POSITION), Uint8Array.of(CLEAR_OR_TAKE), Uint8Array.of(TAKE)]),
-        [
-          pBurn,
-          coder.encode(['address', 'uint256'], [otherCur, ethers.MaxUint256]), // forfeit whatever is owed
-          coder.encode(['address', 'address', 'uint256'], [baseCur, cc.wallet.address, 0n]), // 0 = the whole delta
-        ],
-      ],
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const notes: string[] = [];
+  /** What to send, simulated with prices of this moment. */
+  const prepare = async (): Promise<{ data: string; deadline: number }> => {
+    const deadline = Math.floor(Date.now() / 1000) + 600;
+    // Each leg has its own range, so floors are computed per leg rather than once.
+    const burns = await Promise.all(
+      tokenIds.map(async (id) => {
+        const { min0, min1 } = await burnMinsV4(cc, pm, id, pk);
+        return coder.encode(['uint256', 'uint128', 'uint128', 'bytes'], [id, min0, min1, '0x']);
+      }),
     );
-    // If THIS reverts too, the original error is the honest one to report.
-    await pm.modifyLiquidities.staticCall(alt, deadline, { from: cc.wallet.address }).catch(() => {
-      throw e;
-    });
-    payload = alt;
-    forfeited = await tokenSymbol(otherCur, cc).catch(() => 'the token side');
-    console.log(`[v4] #${tokenId}: ${forfeited} cannot be transferred out of the pool; closing by forfeiting its dust and taking the ${base}`);
-  }
-  const closing = { sym0, sym1, base, other: other ?? undefined, unprotected: mins.unprotected, forfeited };
-  if (opts.dryRun) return { ...NOTHING_SOLD, ...closing, dryRun: true };
+    const simulated = async (...take: Array<[action: number, params: string]>) => {
+      const actions = [...burns.map(() => BURN_POSITION), ...take.map(([action]) => action)];
+      const data = coder.encode(['bytes', 'bytes[]'], [Uint8Array.from(actions), [...burns, ...take.map(([, params]) => params)]]);
+      await pm.modifyLiquidities.staticCall(data, deadline, { from: me });
+      return { data, deadline };
+    };
+    try {
+      return await simulated([TAKE_PAIR, coder.encode(['address', 'address', 'address'], [pk.currency0, pk.currency1, me])]);
+    } catch (e) {
+      // A token that REFUSES to be transferred out of the pool traps the whole position.
+      // A token named STANDARD did exactly this: a 0-wei transfer succeeds, any real amount
+      // reverts, so TAKE_PAIR -- which moves BOTH sides -- can never complete and $350 of
+      // stablecoin sat behind a few cents of untransferable dust.
+      //
+      // The way out gives that side up (CLEAR_OR_TAKE) and takes the base outright. It is there
+      // ONLY when the base really is the base: nothing here can give up the asset the position
+      // was opened with.
+      if (!base || !isTransferBlocked(e)) throw e;
+      // If THIS reverts too, the original error is the honest one to report.
+      const baseOnly = await simulated(
+        [CLEAR_OR_TAKE, coder.encode(['address', 'uint256'], [token, ethers.MaxUint256])],
+        [TAKE, coder.encode(['address', 'address', 'uint256'], [baseCur, me, 0n])], // 0 = the whole delta
+      ).catch(() => {
+        throw e;
+      });
+      const legs = await Promise.all(tokenIds.map((id) => checkV4Status(cc, id)));
+      const worthWei = legs.every((l) => l.val) ? legs.reduce((sum, l) => sum + l.val!.tokenSideWei, 0n) : null;
+      if (!opts.giveUpToken && (worthWei === null || worthWei > CRUMBS[base])) {
+        const stuck: StuckToken = { symbol: tokenSym, worthWei, base };
+        throw Object.assign(new Error(`$${tokenSym} refuses to be transferred out of the pool, so the position can only be closed without it. Nothing was sent.`), { refused: true, stuck });
+      }
+      notes.push(`Gave up the ${tokenSym} side: the token refuses to be transferred`);
+      console.log(`[v4] #${tokenIds.join(', #')}: ${tokenSym} cannot be transferred out of the pool; closing without it`);
+      return baseOnly;
+    }
+  };
 
-  // Tokens of the same kind held before the burn are not this position's, and stay.
-  const before = other ? await heldBefore(other, cc) : null;
-  const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(payload, deadline));
-  const rc = await tx.wait();
-  const txHash = rc?.hash ?? tx.hash;
-  return { ...closing, txHash, ...(await cashOutV4({ tokenId, symbol: `${sym0}/${sym1}`, base, other, before, closeTx: txHash }, cc)) };
+  const closing = { notes, sym0, sym1, base, other: base ? token : undefined, tokenSym, gone };
+  if (opts.dryRun) {
+    await prepare();
+    return { ...closing, dryRun: true, outWei: null, txHashes: [] };
+  }
+  let txHash: string | undefined;
+  const close = async (): Promise<string> => {
+    const { data, deadline } = await prepare();
+    const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(data, deadline));
+    return (txHash = (await tx.wait())?.hash ?? tx.hash);
+  };
+  // A pair without BNB or USDT has nothing to be sold into. Both sides go to the wallet.
+  const result = base
+    ? await cashOut({ base: baseCur, baseKind: base === 'ETH' ? 'weth' : 'usdt', token, symbol: `${sym0}/${sym1}`, tokenId: tokenIds[0], close }, cc, notes)
+    : await close().then(() => ({ outWei: null, txHashes: [] }));
+  return { ...closing, ...result, txHash };
 }
 
 /**
@@ -483,89 +477,6 @@ export async function collectFeesV4(
   };
 }
 
-/**
- * BATCH close of a v4 ladder: burn EVERY leg plus take (N x BURN_POSITION + 1 x
- * TAKE_PAIR) in one modifyLiquidities, then a SINGLE token->base swap and unwrap.
- * Returns the measured total baseOut (the base balance delta) for the caller to
- * split across legs.
- */
-export async function closeLadderV4(
-  tokenIds: string[],
-  cc: ChainCtx,
-  opts: { dryRun: boolean },
-): Promise<CashOutV4 & { dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; unprotected?: string[]; gone?: string[] }> {
-  const pmAddr = V4_PM[cc.key];
-  if (!pmAddr) throw new Error(`Uniswap v4 is not supported on ${cc.label}.`);
-  const pm = new ethers.Contract(pmAddr, V4_WRITE_ABI, cc.wallet);
-  const [pk] = await pm.getPoolAndPositionInfo(tokenIds[0]);
-  const coder = ethers.AbiCoder.defaultAbiCoder();
-  const [sym0, sym1] = await Promise.all([tokenSymbol(pk.currency0, cc), tokenSymbol(pk.currency1, cc)]);
-  const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
-  const st = stableOf(cc);
-  const isStable = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
-  let base: 'ETH' | 'USDG' | null = null;
-  let other: string | null = null;
-  if (isEth(pk.currency0) || isEth(pk.currency1)) { base = 'ETH'; other = isEth(pk.currency0) ? pk.currency1 : pk.currency0; }
-  else if (isStable(pk.currency0) || isStable(pk.currency1)) { base = 'USDG'; other = isStable(pk.currency0) ? pk.currency1 : pk.currency0; }
-
-  // Measure the base balance BEFORE (the delta is the result). 'ETH' means native; 'USDG' the stablecoin.
-  const readBase = async (): Promise<bigint> =>
-    base === 'USDG' && stableOf(cc)
-      ? ((await new ethers.Contract(stableOf(cc)!.addr, ['function balanceOf(address) view returns (uint256)'], cc.provider).balanceOf(cc.wallet.address).catch(() => 0n)) as bigint)
-      : ((await cc.provider.getBalance(cc.wallet.address).catch(() => 0n)) as bigint);
-  const beforeWei = await readBase();
-
-  // Legs that ALREADY vanished have to be filtered out first. BURN_POSITION on an id
-  // that was never minted, or no longer is, reverts with 'NOT_MINTED', and since this
-  // is ONE multicall the whole batch fails with it — eight legs left unclosable
-  // because of a single ghost id. Only an ownership revert counts as "gone"; any
-  // other read failure is rethrown, so a flaky RPC is never again read as "the
-  // position does not exist".
-  const alive: string[] = [];
-  const gone: string[] = [];
-  for (const id of tokenIds) {
-    try {
-      await pm.ownerOf(id);
-      alive.push(id);
-    } catch (e) {
-      const m = (e as Error).message ?? '';
-      if (/NOT_MINTED|invalid token id|nonexistent/i.test(m)) gone.push(id);
-      else throw new Error(`Could not read v4 position #${id} (${m.slice(0, 80)}). Nothing was closed.`);
-    }
-  }
-  if (alive.length === 0) {
-    throw new Error(
-      `None of these ${tokenIds.length} legs exist on-chain, so there was nothing to close. ` +
-        'They no longer exist on-chain and have been dropped from tracking.',
-    );
-  }
-  tokenIds = alive;
-
-  const actionBytes = [...tokenIds.map(() => BURN_POSITION), TAKE_PAIR];
-  // Each leg has its own range, so floors are computed per leg rather than once.
-  const legMins = await Promise.all(tokenIds.map((id) => burnMinsV4(cc, pm, id, pk)));
-  const unprotectedIds = tokenIds.filter((_, i) => legMins[i].unprotected);
-  const params = [
-    ...tokenIds.map((id, i) => coder.encode(['uint256', 'uint128', 'uint128', 'bytes'], [id, legMins[i].min0, legMins[i].min1, '0x'])),
-    coder.encode(['address', 'address', 'address'], [pk.currency0, pk.currency1, cc.wallet.address]),
-  ];
-  const unlockData = coder.encode(['bytes', 'bytes[]'], [ethers.hexlify(new Uint8Array(actionBytes)), params]);
-  const deadline = Math.floor(Date.now() / 1000) + 600;
-  await pm.modifyLiquidities.staticCall(unlockData, deadline, { from: cc.wallet.address });
-  const closing = { base, other: other ?? undefined, sym0, sym1, unprotected: unprotectedIds, gone };
-  if (opts.dryRun) return { ...NOTHING_SOLD, ...closing, dryRun: true, baseOutWei: 0n };
-
-  const before = other ? await heldBefore(other, cc) : null;
-  const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(unlockData, deadline));
-  const rc = await tx.wait();
-  const txHash = rc?.hash ?? tx.hash;
-  // The token proceeds of every leg are sold in one go.
-  const sold = await cashOutV4({ tokenId: tokenIds[0], symbol: `${sym0}/${sym1}`, base, other, before, closeTx: txHash }, cc);
-  const afterWei = await readBase();
-  const baseOutWei = afterWei > beforeWei ? afterWei - beforeWei : 0n;
-  return { ...closing, ...sold, txHash, baseOutWei };
-}
-
 // Per-chain cache of the v4 list (short TTL): several commands (/status,
 // /positions and others) call it back to back, and without a cache each one
 // re-fetches every leg.
@@ -627,23 +538,6 @@ async function listFresh(cc: ChainCtx, onlyLive: boolean, ck: string): Promise<V
         } catch {
           /* leave it null */
         }
-        // The token's price in ETH according to THIS pool's slot0, used to spot a
-        // dying pool by comparing it with DexScreener's market price on the card.
-        // ETH pairs only.
-        let impliedTokenEthPrice: number | null = null;
-        const pb = pairBase(cc, pk.currency0, pk.currency1);
-        if (val && pb.base === 'ETH') {
-          try {
-            const tokenAddr = pb.baseIsCurrency0 ? pk.currency1 : pk.currency0;
-            const tokDec = await tokenDecimals(tokenAddr, cc);
-            const P = Math.pow(1.0001, val.currentTick); // currency1_raw / currency0_raw
-            const factor = pb.baseIsCurrency0 ? 1 / P : P; // ETH_raw per token_raw
-            const px = factor * Math.pow(10, tokDec - 18);
-            if (isFinite(px) && px > 0) impliedTokenEthPrice = px;
-          } catch {
-          /* leave it null */
-          }
-        }
         return {
           tokenId: id,
           sym0,
@@ -666,8 +560,7 @@ async function listFresh(cc: ChainCtx, onlyLive: boolean, ck: string): Promise<V
           rangePctLow: val ? val.rangePctLow : null,
           inRange: val ? val.inRange : null,
           converted: val ? val.converted : false,
-          base: pb.base,
-          impliedTokenEthPrice,
+          base: pairBase(cc, pk.currency0, pk.currency1).base,
         };
       } catch {
         return null;
@@ -733,37 +626,28 @@ export async function resolvePoolKeyV4(
 }
 
 /**
- * v4 pool health for an OPEN decision: on-chain active liquidity plus the token's
- * price (in ETH) according to this pool's slot0. The wizard uses it to filter out
- * dying pools and prices that have drifted from the market before offering them.
- * impliedTokenEthPrice is for ETH pairs only (null otherwise, or on a read failure).
+ * What a v4 pool looks like on-chain right now, for the decision to OPEN a position in it (poolCheck.ts).
+ * tokenPrice is one token in the pool's base, null when that cannot be told. Throws when the pool
+ * cannot be read: unread is not empty.
  */
 export async function poolHealthV4(
   cc: ChainCtx,
   pk: PoolKeyV4,
-): Promise<{ liquidity: bigint; impliedTokenEthPrice: number | null; paysLps: boolean }> {
-  const liquidity = await readPoolLiquidity(cc, pk).catch(() => 0n);
-  // A pool that has never accrued fee growth pays its LPs nothing. Unreadable is
-  // NOT the same as zero: a failed read must not condemn a healthy pool, so it
-  // fails open to `true`.
-  const fg = await readFeeGrowth(cc, pk).catch(() => null);
+): Promise<{ liquidity: bigint; tokenPrice: number | null; paysLps: boolean }> {
+  const { base, baseIsCurrency0 } = pairBase(cc, pk.currency0, pk.currency1);
+  const [liquidity, { tick }, fg, tokDec] = await Promise.all([
+    readPoolLiquidity(cc, pk),
+    readPoolState(cc, pk),
+    // A pool that has never accrued fee growth pays its LPs nothing. Unreadable is
+    // NOT the same as zero: a failed read must not condemn a healthy pool, so it
+    // fails open to `true`.
+    readFeeGrowth(cc, pk).catch(() => null),
+    tokenDecimals(baseIsCurrency0 ? pk.currency1 : pk.currency0, cc),
+  ]);
   const paysLps = fg === null ? true : fg.g0 > 0n || fg.g1 > 0n;
-  let impliedTokenEthPrice: number | null = null;
-  const pb = pairBase(cc, pk.currency0, pk.currency1);
-  if (pb.base === 'ETH') {
-    try {
-      const { tick } = await readPoolState(cc, pk);
-      const tokenAddr = pb.baseIsCurrency0 ? pk.currency1 : pk.currency0;
-      const tokDec = await tokenDecimals(tokenAddr, cc);
-      const P = Math.pow(1.0001, tick);
-      const factor = pb.baseIsCurrency0 ? 1 / P : P;
-      const px = factor * Math.pow(10, tokDec - 18);
-      if (isFinite(px) && px > 0) impliedTokenEthPrice = px;
-    } catch {
-      /* leave it null */
-    }
-  }
-  return { liquidity, impliedTokenEthPrice, paysLps };
+  const raw = Math.pow(1.0001, baseIsCurrency0 ? -tick : tick); // the base per token, both in their smallest unit
+  const price = base ? raw * Math.pow(10, tokDec - v4BaseDecimals(cc, base)) : NaN;
+  return { liquidity, tokenPrice: isFinite(price) && price > 0 ? price : null, paysLps };
 }
 
 async function ensurePermit2(cc: ChainCtx, token: string, spender: string, amount: bigint): Promise<void> {
@@ -1205,6 +1089,7 @@ export type V4Valuation = {
   baseIsCurrency0: boolean;
   valueBaseWei: bigint; // the position's value in base units (raw, base decimals): PRINCIPAL only
   feesBaseWei: bigint; // unclaimed fees, valued in the base (0 when no tokenId is given)
+  tokenSideWei: bigint; // what of those two is in the other token, valued in the base
   rangePctHigh: number; // the near end as a % of the current price
   rangePctLow: number;
   inRange: boolean;
@@ -1230,6 +1115,7 @@ export async function valuePositionV4(cc: ChainCtx, pk: PoolKeyV4, tickLower: nu
     : a1 + (a0 * p2) / (Q96 * Q96);
   const valueBaseWei = inBase(amount0, amount1);
   const feesBaseWei = inBase(fee0, fee1);
+  const tokenSideWei = baseIsCurrency0 ? inBase(0n, amount1 + fee1) : inBase(amount0 + fee0, 0n);
   const sgn = baseIsCurrency0 ? -1 : 1;
   const pctOf = (tk: number) => (Math.pow(1.0001, sgn * (tk - tick)) - 1) * 100;
   const pcts = [pctOf(tickUpper), pctOf(tickLower)].sort((a, b) => b - a);
@@ -1244,6 +1130,7 @@ export async function valuePositionV4(cc: ChainCtx, pk: PoolKeyV4, tickLower: nu
     baseIsCurrency0,
     valueBaseWei,
     feesBaseWei,
+    tokenSideWei,
     rangePctHigh: pcts[0],
     rangePctLow: pcts[1],
     inRange,

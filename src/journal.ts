@@ -354,6 +354,7 @@ export function statsFor(sinceMs = 0, chain?: string, usdOf?: (unit: string) => 
   // add another way to get it wrong.
   type Score = { e: JournalEntry; unit: string; value: number; cost: number };
   const scores: Score[] = [];
+  const recoveries: Score[] = [];
   for (const e of all) {
     if (e.resultEthWei === undefined) { untracked++; continue; }
     if (BigInt(e.resultEthWei) === 0n) { excluded++; continue; }
@@ -387,11 +388,18 @@ export function statsFor(sinceMs = 0, chain?: string, usdOf?: (unit: string) => 
     // REAL (it belongs in net and profit), but it is not a trade of its own —
     // counting it as one would inflate the trade count and falsify the winrate.
     if (e.reason === 'recovery') {
-      bookOf(unit).grossWin += value;
+      recoveries.push({ e, unit, value, cost });
       recovered++;
       continue;
     }
     scores.push({ e, unit, value, cost });
+  }
+  // It belongs to the position the tokens came from. Closed with its tokens still unsold, that one
+  // was booked as a loss, and what they brought in later decides whether it was one.
+  for (const r of recoveries) {
+    const from = scores.find((s) => s.unit === r.unit && samePosition(s.e, r.e));
+    if (from) from.value += r.value;
+    else bookOf(r.unit).grossWin += r.value; // it closed before this period
   }
   // Step 2 — score by POSITION, not by leg. An 8-leg ladder is one trade; scoring
   // it per leg splits the PnL into eighths so each piece falls under the dust
@@ -443,6 +451,10 @@ export function statsFor(sinceMs = 0, chain?: string, usdOf?: (unit: string) => 
     books,
   };
 }
+
+/** Position ids are counted per DEX, so the token has to match as well. */
+const samePosition = (a: JournalEntry, b: JournalEntry): boolean =>
+  a.tokenId === b.tokenId && chainOf(a) === chainOf(b) && (!a.ca || !b.ca || a.ca.toLowerCase() === b.ca.toLowerCase());
 
 /**
  * Largest gap between legs of one ladder closed together. Legs are journalled in a

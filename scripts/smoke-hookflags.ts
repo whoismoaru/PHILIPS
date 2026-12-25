@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert';
 import { ethers } from 'ethers';
-import { decodeHookFlags } from '../src/hookflags.js';
+import { decodeHookFlags, hookGrip } from '../src/hookflags.js';
 
 const SHROOM_HOOK = '0xe5e702641ea86f4ae6cc3cdaed2b886f976be044';
 const h = decodeHookFlags(SHROOM_HOOK);
@@ -32,5 +32,16 @@ assert.equal(mixed?.powers[0].severe, true, 'the severe one belongs at the top')
 assert.equal(decodeHookFlags(ethers.ZeroAddress), null);
 assert.equal(decodeHookFlags('not an address'), null);
 assert.equal(decodeHookFlags(null), null);
+
+// What reaches into a deposit or a withdrawal keeps the bot out of a pool. Swap permissions only set
+// the fee, so a hook with those alone is no reason.
+const hook = (...bits: number[]) => ethers.toBeHex((0xabn << 152n) | BigInt(bits.reduce((sum, bit) => sum | (1 << bit), 0)), 20);
+for (const [bit, grip] of [[9, /block a withdrawal/], [8, /block a withdrawal/], [0, /part of a withdrawal/], [1, /part of a deposit/]] as const) {
+  assert.match(hookGrip(hook(bit))!, grip, `bit ${bit}`);
+  assert.match(hookGrip(hook(bit, 7, 6))!, grip, `bit ${bit} next to swap permissions`);
+}
+assert.equal(hookGrip(hook(2, 3, 4, 5, 6, 7, 10, 11, 12, 13)), null, 'everything else');
+assert.equal(hookGrip(SHROOM_HOOK), null);
+assert.equal(hookGrip(ethers.ZeroAddress), null);
 
 console.log('smoke-hookflags OK');

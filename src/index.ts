@@ -30,7 +30,7 @@ import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
 import { mayLand } from './solana/land.js';
-import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SLIP_MAX_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
+import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
 import { USDC as SOL_USDC } from './solana/bases.js';
 import * as solStore from './solana/store.js';
 import * as limits from './limits.js';
@@ -73,12 +73,12 @@ import {
   loadPool,
 } from './uniswap.js';
 import { tickAtRatio } from './lpmath.js';
-import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closePositionV4, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, openPositionV4, planLadderV4, openLadderV4, closeLadderV4, V4_UNPROTECTED_NOTE, v4BaseSymbol, v4BaseDecimals, currentTickV4, getPoolKeyV4, resolvePoolKeyV4, poolHealthV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
+import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closeV4, stuckTokenOf, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, openPositionV4, planLadderV4, openLadderV4, v4BaseSymbol, v4BaseDecimals, currentTickV4, resolvePoolKeyV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
-import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
-import { swapTokenToEthRobust, swapTokenToStableRobust, NATIVE } from './relay.js';
-import { heldBefore, sellProceeds } from './cashOut.js';
+import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd } from './screening.js';
+import { NATIVE } from './relay.js';
+import { cashOut, onceSold, sellLeftover, type CashOut } from './cashOut.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
 import { cutOff, finish, inBackground, stopping, told } from './running.js';
@@ -126,7 +126,9 @@ import {
   pairLabel,
   EXPLORER_TX,
 } from './chains.js';
-import { swapExactInBest, previewSwapOut } from './swapRoute.js';
+import { held, type SwapResult } from './spendOnce.js';
+import { previewSwapOut, swapBest, swapImpactPct } from './swapRoute.js';
+import { MIN_POOL_TVL_USD, v4PoolProblem } from './poolCheck.js';
 
 // The position has been burned or no longer exists on chain (the NFT is gone).
 
@@ -163,20 +165,6 @@ const HOLDINGS_CAND_MAX = 20;
 /** Run fn over items with a concurrency cap (to stay within RPC rate limits). */
 
 
-/**
- * Wait until the RPC answering reads has the block holding `hash` (one address can stand for
- * many nodes, some a block behind). Replaces fixed 1.5s "settle" sleeps: usually
- * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
- */
-async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
-  if (!hash) return void (await sleep(1500));
-  const until = Date.now() + 2000;
-  while (Date.now() < until) {
-    const rc = await cc.provider.getTransactionReceipt(hash).catch(() => null);
-    if (rc && (await cc.provider.getBlockNumber().catch(() => 0)) >= rc.blockNumber) return;
-    await sleep(250);
-  }
-}
 /** The last tx hash written into a step's notes ("... (tx 0xabc…)"). */
 const lastTx = (notes: string[]): string | undefined => notes.join(' ').match(/0x[0-9a-fA-F]{64}/g)?.pop();
 
@@ -345,7 +333,7 @@ const NEEDS_WALLET = /^\/(add_lp|stop|claim_fees|buy|sell|swap|unwrap|bridge|sen
 // typing /buy, or an old start card left in the chat becomes a way around the guard
 // after the wallet is disconnected.
 const NEEDS_WALLET_CB =
-  /^(addok|tswapok|qba:|qbp:|close:|closev4go:|claim:|rmok:|unwrap:go|br:go|sndgo|cmd:(stop|claim_fees|buy|sell|swap|unwrap|bridge|send|withdraw)$)/;
+  /^(addok|tswapok|qba:|qbp:|close:|closev4go:|heldsell:|claim:|rmok:|unwrap:go|br:go|sndgo|cmd:(stop|claim_fees|buy|sell|swap|unwrap|bridge|send|withdraw)$)/;
 bot.use((ctx: any, next: any) => {
   const t = ctx.message?.text ?? '';
   const cb = ctx.callbackQuery?.data ?? '';
@@ -2227,9 +2215,6 @@ function fillTightnessPct(p: explore.TokenPool): number {
 // A top pool can have coarse spacing (slower single-sided fill), which is why the
 // 'fills<=x%' figure is printed on its card: the trade-off is visible before you tap.
 //
-// Depth threshold: a pool below this is not worth putting capital into, whatever its
-// volume. Volume is NOT a substitute for depth — it is easy to fake.
-export const MIN_POOL_TVL_USD = 1_000;
 // Volume's weight in the ranking. TVL and volume are different units (a stock against a
 // flow) and 24h volume routinely runs 10-30x TVL, so adding them raw makes the ranking
 // effectively volume-only: it happened in production, where a $429k-TVL pool (with
@@ -2270,10 +2255,6 @@ const hookFee = (p: explore.TokenPool): boolean =>
 /** The pool a card is about, named as on the token card: "$GPU/$BNB (v4, fee 1%)". */
 const poolName = (p: explore.TokenPool): string =>
   `$${p.otherSymbol}/$${p.baseSymbol} (${p.protocol}, ${hookFee(p) ? 'dynamic fee' : `fee ${Number((p.fee / 10_000).toFixed(2))}%`})`;
-
-/** Volume that proves a pool HAS traded, so a zero fee-growth reading means the
- *  fee went somewhere other than the LPs rather than that nothing happened yet. */
-const NO_FEE_VOL_USD = 5_000;
 
 const poolSummaries = (pools: explore.TokenPool[]) =>
   pools.slice(0, POOL_PICK_MAX).map((p) => ({
@@ -2785,41 +2766,17 @@ async function continueAddlp(
 
   // Krystal first (correct TVL and a verified poolKey), then the gateway.
   let pools = [...kPools, ...gwFixed];
-  // Drop DYING v4 ETH pools: the gateway's TVL is often zero or wrong for v4, and a pool
-  // with ~$0 liquidity has a price stuck far from the market, so a deposit vanishes
-  // straight into a fake price (exactly the PEPE case in a $25 pool). Filter on on-chain
-  // active liquidity plus the price gap against the market (DexScreener).
-  {
-    const tokMkt = await getTokenEthPrice(token, cc).catch(() => null);
-    pools = (
-      await Promise.all(
-        pools.map(async (p) => {
-          if (p.protocol !== 'v4' || !p.poolKey) return p;
-          const h = await poolHealthV4(cc, p.poolKey).catch(() => null);
-          // Zero ACTIVE liquidity means a dead pool (the gateway's TVL often lies: BULL
-          // at fee 30000 read "TVL $173" with activeLiq 0). Minting there gives
-          // 'liquidity 0' or traps the funds. Drop it whatever the base (BNB and USDT alike).
-          if (!h || h.liquidity === 0n) return null;
-          // A pool that has never accrued fee growth DESPITE real volume pays its
-          // LPs nothing: the hook takes the swap fee and routes it away. Providing
-          // liquidity there carries the full impermanent-loss risk for zero income,
-          // which is strictly worse than not opening at all — so it is dropped, not
-          // merely flagged. The volume test matters: a brand-new pool also reads
-          // zero, and that means "has not traded yet", not "will never pay".
-          if (!h.paysLps && (p.vol24hUsd ?? 0) >= NO_FEE_VOL_USD) {
-            console.log(`[pools] ${p.baseSymbol}/${p.otherSymbol} fee=${p.fee} dropped: LPs earn no fee here (vol $${Math.round(p.vol24hUsd ?? 0).toLocaleString()}, feeGrowth 0)`);
-            return null;
-          }
-          // For ETH pairs there is a market reference, so also drop anything off by >25%.
-          if (p.base === 'weth' && tokMkt && h.impliedTokenEthPrice) {
-            const r = h.impliedTokenEthPrice / tokMkt;
-            if (r > 1.25 || r < 0.8) return null;
-          }
-          return p;
-        }),
-      )
-    ).filter((p): p is explore.TokenPool => p !== null);
-  }
+  // A v4 pool is offered only when it could be opened: the sources list dead, off-market and
+  // hooked ones too, with whatever TVL they made of them.
+  pools = (
+    await Promise.all(
+      pools.map(async (p) => {
+        const problem = p.protocol === 'v4' ? await v4PoolProblem(cc, p) : null;
+        if (problem) console.log(`[pools] ${p.baseSymbol}/${p.otherSymbol} fee=${p.fee} left out: ${problem}`);
+        return problem ? null : p;
+      }),
+    )
+  ).filter((p): p is explore.TokenPool => p !== null);
   // SINGLE-SIDE guarantee: only pools whose base this chain genuinely supports (BNB/USDT
   // on BSC). The base arrives from three different sources, so this
   // is the last guard ensuring every pool offered can actually be opened one-sided.
@@ -2924,16 +2881,8 @@ bot.action(/^hp:(\d)$/, async (ctx) => {
     return refuseRisky(ctx, h.reasons);
   }
   const cc = getChain(h.chainKey);
-  if (sel.protocol === 'v4') {
-    if (!sel.poolKey) return ctx.answerCbQuery('This pool could not be verified, so it cannot be opened.', { show_alert: true });
-    const baseCur = sel.baseIsCurrency0 ? sel.poolKey.currency0 : sel.poolKey.currency1;
-    if (sel.base === 'weth' && baseCur !== ethers.ZeroAddress) {
-      await ctx.answerCbQuery();
-      return ctx.reply(msg.msgV4BaseUnsupported(), html);
-    }
-    const health = await poolHealthV4(cc, sel.poolKey).catch(() => null);
-    if (!health || health.liquidity === 0n) return ctx.answerCbQuery('This pool has no active liquidity right now.', { show_alert: true });
-  }
+  const problem = sel.protocol === 'v4' ? await v4PoolProblem(cc, sel) : null;
+  if (problem) return ctx.answerCbQuery(problem, { show_alert: true });
   await ctx.answerCbQuery();
   const flow: AddFlow = {
     token: ethers.getAddress(h.ca),
@@ -2957,16 +2906,10 @@ bot.action(/^pick:(\d+)$/, async (ctx) => {
   if (!flow) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
   const sel = flow.pools[Number(ctx.match[1])];
   if (!sel) return ctx.answerCbQuery('Invalid choice. Start again with /add_lp.');
-  // v4: supports a native-BNB base and USDT. Wrapped WBNB is skipped — the wallet holds
-  // native BNB, so it could not fund it.
-  if (sel.protocol === 'v4') {
-    const pk = sel.poolKey!;
-    const baseCur = sel.baseIsCurrency0 ? pk.currency0 : pk.currency1;
-    if (sel.base === 'weth' && baseCur !== ethers.ZeroAddress) {
-      await ctx.answerCbQuery();
-      return ctx.reply(msg.msgV4BaseUnsupported(), html);
-    }
-  }
+  // The list may be minutes old, or the CA card's, which nothing has checked.
+  const problem = sel.protocol === 'v4' ? await v4PoolProblem(getChain(flow.chain), sel) : null;
+  if (problem) return ctx.answerCbQuery(problem, { show_alert: true });
+  if (getFlow(ctx) !== flow) return ctx.answerCbQuery('Cancelled.'); // cancelled, or another token opened, meanwhile
   flow.selected = sel;
   flow.base = sel.base;
   flow.fee = sel.fee;
@@ -3140,6 +3083,13 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
   if (flow?.screenBahaya) {
     flows.delete(ctx.from!.id);
     return refuseRisky(ctx);
+  }
+  if (flow?.selected?.protocol === 'v4') {
+    const problem = await v4PoolProblem(getChain(flow.chain), flow.selected);
+    if (problem) {
+      flow.awaitingAmount = true; // nothing was sent, so the amount step is open again
+      return ctx.editMessageText(msg.msgError('add v4', problem), html);
+    }
   }
   // --- v4 LADDER path (batched modifyLiquidities: N legs in 1 atomic tx) ---
   if (flow?.selected?.protocol === 'v4' && flow.shape === 'bidask' && (flow.legs ?? 1) > 1) {
@@ -5303,9 +5253,9 @@ function sellAmountStep(ctx: any, flow: TSwapFlow, edit: boolean) {
  * 2 Aug 2026: automatic selection between bases made /sell sometimes land in a stablecoin
  * unasked, and mixed PnL across two denominations.
  *
- * A token whose liquidity is only in a USDT pool is still served: swapTokenToEthRobust
- * carries a 2-hop token->USDT->BNB route internally. So this does not narrow what can be
- * sold, it only fixes where it ends up.
+ * A token whose liquidity is only in a USDT pool is still served: the pools are also asked by
+ * way of USDT (swapRoute.ts). So this does not narrow what can be sold, it only fixes where it
+ * ends up.
  */
 async function sellPreview(ctx: any, flow: TSwapFlow, amountWei: bigint, amtLabel: string) {
   const cc = CHAINS[flow.chainKey]!;
@@ -6073,30 +6023,6 @@ async function sendSolProfitCard(ctx: any, e: solStore.SolEntry, outRaw: bigint,
 /** Price impact when buying. Slippage has its own ceiling, SLIP_MAX_PCT. */
 const MAX_IMPACT_PCT = TRADE_LIMIT_PCT;
 
-/**
- * Price impact alone, in %: how much worse this order's rate is than a tenth-sized order's on the
- * same route. Both quotes carry the same pool fee and the same pricing, so those cancel and
- * only the size effect is left.
- *
- * It used to compare the fill against a market price feed, which folded the pool fee in:
- * on 24 Sep 2026 ten buys in a row were refused at exactly "3.1%", whatever the amount --
- * a 3% fee pool can never pass a 3% limit measured that way.
- */
-async function swapImpactPct(cc: ChainCtx, fromAddr: string, toAddr: string, inWei: bigint, outWei: bigint): Promise<number | null> {
-  // A TENTH, not a thousandth: aggregator routes carry fixed costs that make a dust-sized
-  // quote read worse per unit than the real one (measured -15% at 1/1000 on LI.FI), while at
-  // 1/10 the figure tracks size as it should (0.15% at 0.05 BNB, 2.33% at 1 BNB on $GPU).
-  const small = inWei / 10n;
-  if (small <= 0n || outWei <= 0n) return null;
-  const ref = await previewSwapOut(fromAddr, toAddr, small, cc).catch(() => null);
-  if (!ref || ref.out <= 0n) return null;
-  // Rates as out-per-in; the small order is the reference, scaled up by the same 10x.
-  const refOut = ref.out * 10n;
-  if (refOut <= 0n) return null;
-  const pct = (Number(refOut - outWei) / Number(refOut)) * 100;
-  return Math.max(0, pct);
-}
-
 async function tswapQuoteConfirm(
   ctx: any,
   tflow: TSwapFlow,
@@ -6128,14 +6054,14 @@ async function tswapQuoteConfirm(
     tswapFlows.spend(ctx.from!.id, tflow);
     return editProgress(ctx, prog, msg.msgError('swap', 'No route (thin pool/liquidity). Try a different amount or token.'));
   }
-  // Price impact, capped at 3%: this order's rate against a tiny order's on the same route,
-  // so the pool fee is not counted as impact. A reference quote that cannot be had skips
-  // the check rather than blocking on a guess.
+  // Price impact: this order's rate against that of one a tenth the size, so the pool fee is
+  // not counted as impact. A reference quote that cannot be had skips the check rather than
+  // blocking on a guess.
   {
-    const impact = await swapImpactPct(cc, fromAddr, toAddr, amountWei, q.out).catch(() => null);
+    const impact = await swapImpactPct(fromAddr, toAddr, amountWei, q.out, cc);
     // 3% to buy, 10% to sell: an exit must stay possible on a thin token.
     const limit = tflow.buy ? MAX_IMPACT_PCT : SELL_IMPACT_PCT;
-    if (impact !== null && impact > limit) {
+    if (impact > limit) {
       tswapFlows.spend(ctx.from!.id, tflow);
       return editProgress(
         ctx,
@@ -6286,9 +6212,6 @@ async function recoverStrayWeth(cc: ChainCtx, why: string): Promise<void> {
 }
 
 const TSWAP_QUOTE_TTL_MS = 120_000;
-/** Maximum slippage for /buy and /sell: the bot-wide ceiling, the same as for a close and a
- *  sweep. */
-const MAX_SLIP_PCT = SLIP_MAX_PCT;
 
 async function wrapWithGasReserve(cc: ChainCtx, wrapWei: bigint): Promise<void> {
   const [nativeBal, buffer] = await Promise.all([
@@ -6375,63 +6298,31 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
       return;
     }
     await ctx.editMessageText(msg.msgProgress('swapping via the best route…'), html);
-    // The price floor is the number the user ACTUALLY saw on the Preview card, minus 3%.
-    // The execution route re-quotes itself and may fill up to MAX_SLIP_PCT below its own quote;
-    // without this comparison nothing ties that quote back to the figure the user agreed to.
-    // The check runs BEFORE the first tx, so aborting here costs 1 RPC.
-    if (flow.quotedOutWei && flow.quotedOutWei > 0n) {
-      const [qFrom, qTo] = buy ? [base!.address, token!] : [token!, base!.address];
-      const fresh = await previewSwapOut(qFrom, qTo, amountWei, cc).catch(() => null);
-      const floor = (flow.quotedOutWei * 97n) / 100n;
-      if (fresh && fresh.out < floor) {
-        throw new Error(
-          `Price moved against you since the preview (quoted ${flow.outLabel}, now ~${Number(
-            ethers.formatUnits(fresh.out, buy ? tokenDec! : base!.decimals),
-          ).toFixed(6)}). Nothing was swapped — run /${buy ? 'buy' : 'sell'} again.`,
-        );
-      }
-    }
-    const attempt = async (): Promise<{ outLabel: string; route: string; outWei: bigint; txHashes: string[] }> => {
-      if (buy) {
-        // base -> token. With a BNB base: wrap what is needed first (the router wants WBNB).
-        if (base!.wrappable) {
-          const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
-          if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
-        }
-        const r = await swapExactInBest(base!.address, token!, amountWei, cc, MAX_SLIP_PCT, MAX_SLIP_PCT);
-        return {
-          outLabel: `${Number(ethers.formatUnits(r.outWei, tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${tokenSym}`,
-          route: r.route,
-          outWei: r.outWei,
-          txHashes: r.txHashes,
-        };
-      }
-      // Selling the NATIVE balance: the sell list records it under the wrapped-native address,
-      // but the money is still native and has never been wrapped. Without this step every
-      // route tries to pull WBNB with a zero balance ("STF", "did not reduce the token
-      // balance"). Selling native goes to the stablecoin, not to native: native into native
-      // is a swap into itself.
-      if (token!.toLowerCase() === cc.wethAddress.toLowerCase()) {
+    // Paid in BNB: that is wrapped first, because the routers want WBNB. The sell list has the
+    // native balance under the wrapped address, and that one is sold for the stablecoin: native
+    // into native is a swap into itself.
+    const sellNative = !buy && token!.toLowerCase() === cc.wethAddress.toLowerCase();
+    const paysNative = sellNative || (buy && base!.wrappable);
+    // Selling an ordinary token ends in the native coin (owner's request, 2 Aug 2026).
+    const [from, to] = buy ? [base!.address, token!] : [token!, sellNative ? base!.address : NATIVE];
+    const amount = (wei: bigint): string => {
+      if (buy) return `${Number(ethers.formatUnits(wei, tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${tokenSym}`;
+      if (sellNative) return `${Number(ethers.formatUnits(wei, base!.decimals)).toFixed(2)} ${base!.symbol}`;
+      return `${Number(ethers.formatEther(wei)).toFixed(6)} ${cc.nativeSymbol}`;
+    };
+    const attempt = async (): Promise<SwapResult> => {
+      if (paysNative) {
         const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
         if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
-        const r = await swapTokenToStableRobust(token!, amountWei, base!.address, cc, MAX_SLIP_PCT);
-        return {
-          outLabel: `${Number(ethers.formatUnits(r.outWei, base!.decimals)).toFixed(2)} ${base!.symbol}`,
-          route: r.route,
-          outWei: r.outWei,
-          txHashes: r.txHashes,
-        };
       }
-      // Selling an ordinary token ends in the native coin (owner's request, 2 Aug 2026).
-      // A token with only a USDT pool is still served, through swapTokenToEthRobust's internal 2-hop
-      // route (token→USDT→BNB).
-      const r = await swapTokenToEthRobust(token!, amountWei, cc, MAX_SLIP_PCT);
-      return {
-        outLabel: `${Number(ethers.formatEther(r.outEthWei)).toFixed(6)} ${cc.nativeSymbol}`,
-        route: r.route,
-        outWei: r.outEthWei,
-        txHashes: r.txHashes,
-      };
+      // The price floor is the number the user ACTUALLY saw on the Preview card, minus 3%. The swap
+      // asks for quotes of its own, and without this nothing ties those back to the figure the user
+      // agreed to.
+      return swapBest(from, to, amountWei, cc, { exit: !buy, minQuote: ((flow.quotedOutWei ?? 0n) * 97n) / 100n }).catch(async (e) => {
+        if (e.best === undefined) throw e;
+        await recoverStrayWeth(cc, 'swap').catch(() => {});
+        throw Object.assign(new Error(`Price moved against you since the preview (quoted ${flow.outLabel}, now ~${amount(e.best)}). Nothing was swapped — run /${buy ? 'buy' : 'sell'} again.`), e);
+      });
     };
 
     // The probe is the input asset's balance. A drop means the swap already ran (at least
@@ -6439,19 +6330,11 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
     // router moves money from one to the other without spending it, so either one alone reads
     // a landed buy as "not started" and buys twice. Gas moves the sum a little, so only losing
     // most of the amount counts.
-    const sellNative = !buy && token!.toLowerCase() === cc.wethAddress.toLowerCase();
-    const paysNative = sellNative || (buy && base!.wrappable);
-    const inC = new ethers.Contract(buy ? base!.address : token!, ERC20_ABI, cc.provider);
-    const inBal = () => inC.balanceOf(cc.wallet.address) as Promise<bigint>;
-    const { outLabel, route, outWei, txHashes } = await retryOnce(
-      'swap',
-      paysNative ? async () => (await cc.provider.getBalance(cc.wallet.address)) + (await inBal()) : inBal,
-      attempt,
-      {
-        moved: paysNative ? (before, after) => before - after > amountWei / 2n : undefined,
-        onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
-      },
-    );
+    const { route, outWei, txHashes } = await retryOnce('swap', () => held(paysNative ? NATIVE : from, cc), attempt, {
+      moved: paysNative ? (before, after) => before - after > amountWei / 2n : undefined,
+      onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
+    });
+    const outLabel = amount(outWei);
     // Gas actually burned, and how far the fill landed from the quote. Both are
     // measured after the fact -- the quote's own fee estimate is a guess, and slippage
     // that is not compared against a real fill is just the slippage cap restated.
@@ -6598,6 +6481,118 @@ async function sendProfitCard(
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${tokenId}.png`));
 }
 
+const sumWei = (amounts: string[]): string => amounts.reduce((sum, a) => sum + BigInt(a), 0n).toString();
+
+/**
+ * What each leg of a close came to, in proportion to the capital put into it, for the journal. One
+ * position counts as a ladder of one leg.
+ *
+ * The journal reads a missing result as unknown, and a 0 as a placeholder to leave out. So nothing
+ * is given when the result could not be measured, and a close that has brought in nothing YET,
+ * because its tokens are still to be sold, is booked with 1 wei. What they bring in is added later.
+ */
+function legResults(capital: string[], r: CashOut): Array<{ resultEthWei?: bigint }> {
+  const out = r.outWei;
+  if (out === null) return capital.map(() => ({}));
+  const total = BigInt(sumWei(capital));
+  let given = 0n;
+  return capital.map((c, i) => {
+    const share = i === capital.length - 1 ? out - given : total > 0n ? (out * BigInt(c)) / total : 0n;
+    given += share;
+    if (share > 0n) return { resultEthWei: share };
+    return r.unsold ? { resultEthWei: 1n } : {};
+  });
+}
+
+/** The button that sells what a close left in the wallet. It goes as far as the price impact it names, and no further. */
+function heldSellButton(chain: string, ca: string, impact: number | undefined) {
+  const upTo = impact === undefined ? SELL_IMPACT_PCT : Math.min(100, Math.ceil((impact + 3) / 5) * 5);
+  const label = impact === undefined ? '🔁 Try Selling Again' : `💱 Sell Anyway · up to ${upTo}% impact`;
+  return Markup.button.callback(label, `heldsell:${chain}:${ca}:${upTo}`);
+}
+
+/**
+ * The end of every BSC close, v3 and v4, one position or a ladder: the card with its steps, hashes
+ * and result, and the PnL image.
+ */
+async function reportClose(
+  ctx: any,
+  c: {
+    cc: ChainCtx;
+    protocol: 'V3' | 'V4';
+    legs: string[]; // token ids
+    kind: BaseKind;
+    symbol: string; // the paired token
+    notes: string[];
+    result: CashOut;
+    rec: store.PosRecord | undefined; // for the image: the deposit, and when it was opened
+    feesWei?: bigint;
+    shape?: 'spot' | 'bidask';
+  },
+): Promise<void> {
+  const { cc, legs } = c;
+  const { outWei, unsold, txHashes } = c.result;
+  const base = baseOf(cc, c.kind);
+  const sym = base.wrappable ? cc.nativeSymbol : base.symbol;
+  // Unmeasured means inventing nothing: '—' is honest, while '0' reads as a total loss.
+  const outLabel = outWei === null ? '—' : `${base.wrappable ? msg.fmtEth(outWei) : msg.cleanUnits(outWei, base.decimals)} ${sym}`;
+  await ctx.reply(
+    msg.msgCashOut({
+      tokenId: legs[0],
+      legs: legs.length,
+      pair: `$${msg.posPair(`${sym} / ${c.symbol}`, sym)}`,
+      protocol: c.protocol,
+      notes: c.notes,
+      ethOut: outLabel,
+      txHashes,
+      baseSymbol: sym,
+      native: base.wrappable,
+      leftover: !!unsold,
+      impact: unsold?.impact,
+    }),
+    {
+      ...html,
+      ...Markup.inlineKeyboard([
+        ...(unsold ? [[heldSellButton(cc.key, unsold.ca, unsold.impact)]] : []),
+        [Markup.button.callback('📊 View Other Positions', 'positions')],
+        [Markup.button.callback('💧 Open a New LP', 'howto:add')],
+      ]),
+    },
+  );
+  // A result that is not known would be drawn as -100% while the money is intact. Better no card
+  // than a lying one.
+  if (outWei === null || (outWei === 0n && !unsold)) {
+    await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
+    return;
+  }
+  // One image for a whole ladder: what the user deposited is ONE position, not 8.
+  const id = legs.length > 1 ? `${legs[0]} +${legs.length - 1}` : legs[0];
+  const draw = (more: bigint) =>
+    void sendProfitCard(ctx, id, c.rec, outWei + more, c.feesWei, c.shape).catch((e) =>
+      console.log('[profit-card] failed:', (e as Error).message.slice(0, 120)),
+    );
+  if (unsold) onceSold(cc.key, unsold, draw);
+  else draw(0n);
+}
+
+/** Sell what a close left in the wallet, from the button on its card. */
+bot.action(/^heldsell:(\w+):(0x[0-9a-fA-F]{40}):(\d+)$/, async (ctx) => {
+  const [, chain, ca, upTo] = ctx.match;
+  await ctx.answerCbQuery('Selling…');
+  if (config.safety.dryRun) return ctx.reply(msg.note('DRY RUN: nothing is sold.'), html);
+  const prog = await ctx.reply(msg.msgProgress('selling what the close left in your wallet…'), html);
+  store.beginMoneyOp();
+  try {
+    const sold = await sellLeftover(chain, ca, Number(upTo));
+    return await editProgress(ctx, prog, typeof sold === 'string' ? msg.msgNotSold(sold) : msg.msgSwept({ ...sold, dryRun: false }));
+  } catch (e) {
+    const { impact } = e as { impact?: number };
+    return await editProgress(ctx, prog, msg.msgError('sell', e), { ...html, ...Markup.inlineKeyboard([[heldSellButton(chain, ca, impact)]]) });
+  } finally {
+    store.endMoneyOp();
+  }
+});
+
 /**
  * Close every leg of a ladder group as a BATCH: remove+collect+burn all legs through
  * multicall (~1 tx per chunk), then ONE aggregate token->base swap. Proceeds are split
@@ -6629,55 +6624,31 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
     if (!p) throw new Error('All ladder legs already closed on-chain.');
     const base = detectBase(cc, p.token0, p.token1);
     if (!base) throw new Error('This pool is not paired with WBNB/USDT. Close it on the DEX it was opened on.');
-    const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
-    const baseC = base.wrappable ? cc.weth : new ethers.Contract(base.address, ERC20_ABI, cc.wallet);
-    // Balances, fees and the progress edit all run at once: none depends on another.
-    // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds.
-    const [baseBefore, otherBefore, feeList] = await Promise.all([
-      baseC.balanceOf(cc.wallet.address) as Promise<bigint>,
-      heldBefore(otherAddr, cc),
-      Promise.all(tokenIds.map((id) => getPositionDetail(id, cc).then((dd) => dd.feesBaseWei).catch(() => 0n))),
-      ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg ladder (batched)…`), html).catch(() => {}),
-    ]);
+    const token = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
+    const { symbol, tokenId } = legs[0];
+    const fees = Promise.all(tokenIds.map((id) => getPositionDetail(id, cc).then((dd) => dd.feesBaseWei).catch(() => 0n)));
+    await ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg ladder (batched)…`), html).catch(() => {});
     const notes: string[] = [];
-    const feesWei = feeList.reduce((a, b) => a + b, 0n);
-    const { notes: closeNotes, failed } = await executeRemoveBatch(tokenIds, cc);
-    notes.push(...closeNotes);
-    // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
-    // mark LIVE positions as closed and then delete their records — exactly what happened
-    // on 28 Aug 2026.
-    if (!notes.some((n) => n.startsWith('Batch close ') && n.includes('tx '))) {
-      throw new Error(
-        'No withdrawal transaction was sent, so nothing was closed. Your positions are untouched. Try again.',
-      );
-    }
-    const closeTx = lastTx(notes);
-    await settled(cc, closeTx);
-    const sw = await sellProceeds(
-      { token: otherAddr, symbol: legs[0].symbol, tokenId: legs[0].tokenId, baseKind: base.kind, before: otherBefore, closeTx },
-      cc,
-      notes,
-    );
-
-    let totalOut: bigint;
-    if (base.wrappable) {
-      // The legs pay their base side out as WBNB, while every sale of the token pays native
-      // BNB. The result is both together: the rise in WBNB, and what the token sold for.
-      const wethBal: bigint = await cc.weth.balanceOf(cc.wallet.address).catch(() => 0n);
-      totalOut = (wethBal > baseBefore ? wethBal - baseBefore : 0n) + sw.baseOut;
-      if (wethBal > 0n) {
-        try {
-          await (await cc.weth.withdraw(wethBal)).wait();
-        } catch (e) {
-          console.error(`[unwrap] failed to close ladder ${groupId}: ${(e as Error).message.slice(0, 120)}`);
-        }
+    const batch: { feesWei?: bigint; failed?: Error } = {};
+    const close = async (): Promise<string | undefined> => {
+      // Read BEFORE the burn: afterwards the fees have merged into the cash-out proceeds.
+      batch.feesWei = (await fees).reduce((a, b) => a + b, 0n);
+      const closed = await executeRemoveBatch(tokenIds, cc);
+      notes.push(...closed.notes);
+      batch.failed = closed.failed;
+      // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
+      // mark LIVE positions as closed and then delete their records — exactly what happened
+      // on 28 Aug 2026.
+      if (!notes.some((n) => n.startsWith('Batch close ') && n.includes('tx '))) {
+        throw new Error(
+          'No withdrawal transaction was sent, so nothing was closed. Your positions are untouched. Try again.',
+        );
       }
-    } else {
-      const baseAfter: bigint = await baseC.balanceOf(cc.wallet.address);
-      totalOut = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
-    }
+      return lastTx(notes);
+    };
+    const result = await cashOut({ base: base.address, baseKind: base.kind, token, symbol, tokenId, close }, cc, notes);
 
-    if (failed) throw failed;
+    if (batch.failed) throw batch.failed;
     // PROVE the burn, exactly as the single-position and v4 paths do. A ladder is where it
     // matters most: the legs are closed together, so a silent failure orphans all of them.
     const aliveLegsV3 = await v3StillOpen(cc, legs.map((l) => l.tokenId));
@@ -6687,58 +6658,24 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
           `so the ladder is still yours and still tracked. Try again.`,
       );
     }
-    // Split the proceeds proportionally to each leg's capital, so the per-leg PnL journal
-    // still makes sense.
-    const totalInit = legs.reduce((s, l) => s + BigInt(l.initialWethWei || '0'), 0n);
-    let attributed = 0n;
-    legs.forEach((l, i) => {
-      const share = i === legs.length - 1 ? totalOut - attributed : totalInit > 0n ? (totalOut * BigInt(l.initialWethWei || '0')) / totalInit : 0n;
-      attributed += share;
-      finalizeClose(l.tokenId, {
-        // Stamp the ladder: these 8 legs are ONE position. Without the stamp /pnl counts
-        // them as 8 trades and splits the PnL into eighths — small enough to be treated as
-        // dust and vanish from W/L. See `groupOf` in journal.ts.
-        groupId,
-        ...(share > 0n ? { resultEthWei: share } : {}),
-        reason: 'cashed',
-      });
+    // Stamp the ladder: these 8 legs are ONE position. Without the stamp /pnl counts
+    // them as 8 trades and splits the PnL into eighths — small enough to be treated as
+    // dust and vanish from W/L. See `groupOf` in journal.ts.
+    const capital = legs.map((l) => l.initialWethWei || '0');
+    const results = legResults(capital, result);
+    legs.forEach((l, i) => finalizeClose(l.tokenId, { groupId, ...results[i], reason: 'cashed' }));
+    await reportClose(ctx, {
+      cc,
+      protocol: 'V3',
+      legs: tokenIds,
+      kind: base.kind,
+      symbol,
+      notes,
+      result,
+      rec: { ...legs[0], initialWethWei: sumWei(capital), openedAt: Math.min(...legs.map((l) => l.openedAt)) },
+      feesWei: batch.feesWei,
+      shape: legs[0].shape ?? 'bidask',
     });
-
-    const baseSym = base.wrappable ? cc.nativeSymbol : base.symbol;
-    const outLabel = base.wrappable ? `${msg.fmtEth(totalOut)} ${baseSym}` : `${msg.cleanUnits(totalOut, base.decimals)} ${baseSym}`;
-    // The SAME card as a single-position close: steps, hashes and closing sentence. A
-    // ladder used to get one line with no transaction trail — and this is precisely where
-    // there are the most transactions.
-    await ctx.reply(
-      msg.msgCashOut({
-        tokenId: legs[0].tokenId,
-        legs: legs.length,
-        pair: `$${msg.posPair(`${baseSym} / ${legs[0].symbol}`, baseSym)}`,
-        protocol: 'V3',
-        notes,
-        ethOut: outLabel,
-        txHashes: sw.txHashes,
-        baseSymbol: baseSym,
-        native: base.wrappable,
-        leftover: sw.leftover,
-      }),
-      { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
-    );
-    // A PnL card for the WHOLE ladder (see the matching note on the v4 path). A result of 0
-    // means the balance delta could not be measured, NOT a total loss: the card would print
-    // -100% while the money is intact. Better no card than a lying one.
-    if (totalOut > 0n) {
-      void sendProfitCard(
-      ctx,
-      `${legs[0].tokenId} +${legs.length - 1}`,
-      { ...legs[0], initialWethWei: totalInit.toString(), openedAt: Math.min(...legs.map((l) => l.openedAt)) },
-      totalOut,
-      feesWei,
-        legs[0].shape ?? 'bidask',
-      ).catch((e) => console.log('[profit-card] the ladder card failed:', (e as Error).message.slice(0, 120)));
-    } else {
-      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
-    }
     return true;
   } catch (err) {
     await recoverStrayWeth(cc, 'close ladder').catch(() => {});
@@ -6746,134 +6683,6 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
     return false;
   } finally {
     for (const l of legs) closingInFlight.delete(l.tokenId);
-    store.endMoneyOp();
-  }
-}
-
-/** Close a v4 ladder group in one batch (BURN x N + TAKE_PAIR in a single tx) plus an aggregate swap, journalled per leg. */
-async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.js').V4Record[]): Promise<boolean> {
-  await ctx.answerCbQuery('Closing v4 ladder…');
-  if (config.safety.dryRun) {
-    await ctx.editMessageText(msg.msgDryRunClose(groupId), html);
-    return true;
-  }
-  const cc = getChain(legs[0].chain);
-  const tokenIds = legs.map((l) => l.tokenId);
-  for (const l of legs) closingInFlight.set(`v4:${l.tokenId}`, Date.now());
-  store.beginMoneyOp();
-  try {
-    await ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg v4 ladder (batched)…`), html);
-    // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds
-    // and cannot be separated again. A failed read is not a failed close — the card simply
-    // loses one box.
-    const feesWei = (
-      await Promise.all(
-        tokenIds.map((id) => checkV4Status(cc, id).then((st) => st.val?.feesBaseWei ?? 0n).catch(() => 0n)),
-      )
-    ).reduce((a, b) => a + b, 0n);
-    const r = await closeLadderV4(tokenIds, cc, { dryRun: false });
-    // PROVE the burn, exactly as the single-position path does. A ladder is where this
-    // matters most: one batched transaction covers every leg, so a silent revert would
-    // orphan all of them at once.
-    const aliveLegs = await v4StillOpen(cc, tokenIds);
-    if (aliveLegs.length > 0) {
-      throw new Error(
-        `The close did NOT take effect: ${aliveLegs.length} of ${tokenIds.length} legs still hold liquidity on-chain (#${aliveLegs.join(', #')}), ` +
-          `so the ladder is still yours and still tracked. The batch reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
-          `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
-      );
-    }
-    // Split the proceeds proportionally to each leg's capital, keeping the per-leg PnL journal correct.
-    const totalInit = legs.reduce((s, l) => s + BigInt(l.entryBaseWei || '0'), 0n);
-    let attributed = 0n;
-    legs.forEach((l, i) => {
-      const share = i === legs.length - 1 ? r.baseOutWei - attributed : totalInit > 0n ? (r.baseOutWei * BigInt(l.entryBaseWei || '0')) / totalInit : 0n;
-      attributed += share;
-      journal.recordClose(
-        {
-          tokenId: l.tokenId,
-          symbol: `${r.sym0}/${r.sym1}`,
-          ca: r.other,
-          chain: cc.key,
-          baseKind: v4Kind(r.base),
-          openedAt: l.openedAt,
-          initialWethWei: l.entryBaseWei || '0',
-        },
-        { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId },
-      );
-      v4store.removeV4(l.tokenId);
-    });
-    invalidateV4ListCache();
-    const dec = v4BaseDecimals(cc, r.base);
-    const sym = v4BaseSymbol(cc, r.base);
-    // The token side's symbol, for the pair on the card. A failed read is not fatal.
-    const otherSym = r.other ? await v4TokenSymbol(r.other, cc).catch(() => 'token') : 'token';
-    // The same close card as the v3 path. v4 returns no list of steps, so one is assembled
-    // here from what actually happened — without it the card loses the "Steps performed"
-    // section that makes a close traceable.
-    await ctx.reply(
-      msg.msgCashOut({
-        tokenId: legs[0].tokenId,
-        legs: legs.length,
-        pair: `$${msg.posPair(`${sym} / ${otherSym}`, sym)}`,
-        protocol: 'V4',
-        notes: [`Close ${legs.length}-leg v4 ladder (batched)`, ...r.notes],
-        ethOut: `${msg.cleanUnits(r.baseOutWei, dec)} ${sym}`,
-        // The swap's own hash too: the close alone does not prove the cash-out happened.
-        txHashes: [...(r.txHash ? [r.txHash] : []), ...r.cashTxHashes],
-        baseSymbol: sym,
-        native: r.base === 'ETH',
-        leftover: r.leftover,
-      }),
-      { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
-    );
-    // A leg forced to burn without a price floor has to be visible, not just in the log.
-    if (r.unprotected?.length) await ctx.reply(msg.esc(V4_UNPROTECTED_NOTE(r.unprotected.join(', #'))), html);
-    // Ghost legs (absent from the chain) are dropped from the records — left in place they
-    // would fail EVERY subsequent close attempt with NOT_MINTED.
-    if (r.gone?.length) {
-      for (const id of r.gone) v4store.removeV4(id);
-      await ctx.reply(
-        msg.note(`${r.gone.length} leg no longer existed on-chain and were dropped from tracking.`),
-        html,
-      );
-    }
-    // A PnL card for the WHOLE ladder — what the user deposited is one ladder, not 8
-    // separate positions. The ladder paths (v3 and v4) used to send no card at all; only a
-    // single-position close had one.
-    if (r.baseOutWei > 0n) {
-      void sendProfitCard(
-      ctx,
-      `${legs[0].tokenId} +${legs.length - 1}`,
-      {
-        tokenId: legs[0].tokenId,
-        chain: cc.key,
-        baseKind: v4Kind(r.base),
-        symbol: `${r.sym0}/${r.sym1}`,
-        initialWethWei: totalInit.toString(),
-        openedAt: Math.min(...legs.map((l) => l.openedAt)),
-      } as store.PosRecord,
-      r.baseOutWei,
-      feesWei,
-        legs[0].shape ?? 'bidask',
-      ).catch((e) => console.log('[profit-card] the v4 ladder card failed:', (e as Error).message.slice(0, 120)));
-    } else {
-      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
-    }
-    return true;
-  } catch (err) {
-    await recoverStrayWeth(cc, 'close v4 ladder').catch(() => {});
-    // The entire group turns out to be absent from the chain, so drop its records. Leaving
-    // them makes every later close attempt fail for the same reason.
-    const gone = /no longer exist on-chain/i.test((err as Error).message);
-    if (gone) {
-      for (const l of legs) v4store.removeV4(l.tokenId);
-      invalidateV4ListCache();
-    }
-    await ctx.reply(msg.msgError('close v4 ladder', err), html);
-    return gone;
-  } finally {
-    for (const l of legs) closingInFlight.delete(`v4:${l.tokenId}`);
     store.endMoneyOp();
   }
 }
@@ -6916,7 +6725,7 @@ async function execCloseV3(ctx: any): Promise<boolean> {
     // The probe is the position's liquidity. A drop means decreaseLiquidity or the burn
     // landed, so starting over would only revert (and could sell twice). A position already
     // gone makes pm.positions throw, giving probe -1n — also not retried.
-    const summary = await retryOnce(
+    const result = await retryOnce(
       'close',
       async () => BigInt((await ccClose.positionManager.positions(tokenId)).liquidity),
       () => stopAndCashOut(tokenId, ccClose),
@@ -6931,25 +6740,13 @@ async function execCloseV3(ctx: any): Promise<boolean> {
           `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. Try again.`,
       );
     }
-    // resultEthWei = 0 is a backfill PLACEHOLDER in the journal (excluded from PnL). A
-    // genuinely unmeasurable result must be undefined, not 0.
-    finalizeClose(tokenId, {
-      ...(summary.baseOutWei > 0n ? { resultEthWei: summary.baseOutWei } : {}),
-      reason: 'cashed',
-    });
-    await ctx.reply(summary.text, {
-      ...html,
-      ...Markup.inlineKeyboard([
-        [Markup.button.callback('📊 View Other Positions', 'positions')],
-        [Markup.button.callback('💧 Open a New LP', 'howto:add')],
-      ]),
-    });
-    void sendProfitCard(ctx, tokenId, closingRec, summary.baseOutWei, summary.feesBaseWei).catch((e) =>
-      console.log('[profit-card] failed:', (e as Error).message.slice(0, 120)),
-    );
+    finalizeClose(tokenId, { ...legResults([closingRec?.initialWethWei || '0'], result)[0], reason: 'cashed' });
+    const { kind, symbol, notes, feesWei } = result;
+    await reportClose(ctx, { cc: ccClose, protocol: 'V3', legs: [tokenId], kind, symbol, notes, result, rec: closingRec, feesWei });
     return true;
   } catch (err) {
     if (isGoneErr(err)) {
+      closingInFlight.delete(tokenId); // no result is coming, so there is nothing to keep the record for
       finalizeClose(tokenId, { reason: 'gone' });
       await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
       return true;
@@ -6968,20 +6765,21 @@ async function execCloseV3(ctx: any): Promise<boolean> {
 
 bot.action(/^close:(\d+)$/, execCloseV3);
 
-/** Remove + collect, then swap every LP asset to ETH (tokens via Relay, WETH unwrapped). */
-
+/**
+ * Close ONE v3 position on the chain: remove, collect and burn it, then sell the token side into
+ * the base it is paired with, BNB (unwrapped) or USDT.
+ */
 async function stopAndCashOut(
   tokenId: string,
   cc: ChainCtx = getChain(),
-): Promise<{ text: string; baseOutWei: bigint; feesBaseWei?: bigint }> {
-  const { positionManager: pm, weth: wethC, wallet: w } = cc;
+): Promise<CashOut & { kind: BaseKind; symbol: string; notes: string[]; feesWei?: bigint }> {
   // Unclaimed fees are READ BEFORE the burn: afterwards the position is gone and the fees
-  // have merged into the cash-out proceeds, never to be separated. A failed read is not
+  // have merged into the cash-out proceeds, never to be separated. A failed read is not a failed
   // close: the card merely loses one box. Started now, alongside the other pre-burn reads.
-  const feesP = getPositionDetail(tokenId, cc)
+  const fees = getPositionDetail(tokenId, cc)
     .then((d) => d.feesBaseWei)
     .catch(() => undefined);
-  const p = await pm.positions(tokenId);
+  const p = await cc.positionManager.positions(tokenId);
   // A pool with no base we recognise (an imported TOKENA/TOKENB, say) has no two-sided
   // cash-out route. Falling back to WETH would burn the position, then miscalculate
   // (unwrapping WETH belonging to another operation) and leave one token side stranded.
@@ -6992,99 +6790,18 @@ async function stopAndCashOut(
       'This pool is not paired with WBNB/USDT: the bot cannot cash out both sides. Close it on the DEX it was opened on.',
     );
   }
-  const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
-  const baseC = base.wrappable ? wethC : new ethers.Contract(base.address, ERC20_ABI, w);
-  // The token balance BEFORE the burn is any spot bag you hold separately. The cash-out may
-  // only sell what THIS position produced (the delta above it), never your bag.
-  const [baseBefore, otherBefore, feesBaseWei] = await Promise.all([
-    baseC.balanceOf(w.address) as Promise<bigint>,
-    heldBefore(otherAddr, cc),
-    feesP,
-  ]);
-
-  const notes: string[] = [];
-  notes.push(...(await executeRemove(tokenId, cc)).notes);
-  const closeTx = lastTx(notes);
-  await settled(cc, closeTx); // the collect must be visible before reading the balance
-
-  // (1) Sell the tokens this position returned.
-  // The NFT is already burned above: from here on NOTHING may throw, or the user sees only
-  // a raw ERROR and never learns the position was withdrawn (losing the PnL with it).
+  const token = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
   const symbol = store.get(tokenId)?.symbol ?? 'token';
-  const sw = await sellProceeds({ token: otherAddr, symbol, tokenId, baseKind: base.kind, before: otherBefore, closeTx }, cc, notes);
-  const txHashes = [...sw.txHashes];
-
-  let baseOutWei: bigint;
-  if (base.wrappable) {
-    // 2. WBNB: unwrap the ENTIRE balance, principal plus swap proceeds, into native BNB.
-    const wrapped = base.symbol;
-    const wethBal: bigint = await wethC.balanceOf(w.address).catch(() => 0n);
-
-    // The position's proceeds are the WETH that ACCUMULATED during this close, measured
-    // BEFORE the unwrap.
-    // Two mistakes used to live here, both making the PnL card lie:
-    //  - using the whole wallet balance rather than the increase, so WETH left over from
-    //    another operation (the 0.12 that was once stranded) counted as this position's gain;
-    //  - computing from the unwrap's result, so a FAILED unwrap recorded a result of 0 and
-    //    the journal reported -100% while the money was intact, merely still in WETH form.
-    // Unwrapping is about form (WETH against ETH), not about value.
-    const gainedWeth = wethBal > baseBefore ? wethBal - baseBefore : 0n;
-    if (wethBal > gainedWeth) {
-      notes.push(
-        `Note: ${msg.fmtEth(wethBal - gainedWeth)} ${wrapped} was already in the wallet before this close — ` +
-          `unwrapped too, but not counted as this position's result.`,
-      );
-    }
-
-    if (wethBal > 0n) {
-      try {
-        const tx = await wethC.withdraw(wethBal);
-        const rc = await tx.wait();
-        if (rc) txHashes.push(rc.hash);
-        notes.push(`Unwrap ${msg.fmtEth(wethBal)} ${wrapped} → ${cc.nativeSymbol}`);
-      } catch (e) {
-        // Do not trust an exception about what landed on chain. On 2 Aug 2026 an "Unwrap
-        // failed" message appeared for a transaction that SUCCEEDED (block 25593905, status
-        // 1) — most likely a failed wait()/RPC rather than the transaction. That reads wrong
-        // twice over: the user is told to /unwrap when there is nothing to unwrap.
-        const after: bigint = await wethC.balanceOf(w.address).catch(() => wethBal);
-        if (after < wethBal) {
-          notes.push(`Unwrap ${msg.fmtEth(wethBal - after)} ${wrapped} → ${cc.nativeSymbol} (confirmed by balance)`);
-        } else {
-          console.error(`[unwrap] failed during close #${tokenId}: ${(e as Error).message.slice(0, 160)}`);
-          notes.push(`Unwrap failed: the ${wrapped} stays in your wallet (use /unwrap). Your result is unaffected.`);
-        }
-      }
-    }
-    baseOutWei = gainedWeth + sw.baseOut;
-  } else {
-    // (2) USDT stays a stablecoin (never unwrapped). The net total is the balance increase.
-    const baseAfter: bigint = await baseC.balanceOf(w.address).catch(() => baseBefore);
-    baseOutWei = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
-    // No "Received" note: the card adds that line itself, so it was printed twice.
-  }
-
-  // The unit follows the CHAIN rather than a hardcoded symbol. The "Received" line is the most trusted number on this
-  // card — a wrong unit means misreading the whole trade's result.
-  const ethOut = base.wrappable
-    ? `${msg.fmtEth(baseOutWei)} ${cc.nativeSymbol}`
-    : `${msg.cleanUnits(baseOutWei, base.decimals)} ${base.symbol}`;
+  const notes: string[] = [];
+  const read: { feesWei?: bigint } = {};
+  const close = async (): Promise<string | undefined> => {
+    read.feesWei = await fees;
+    notes.push(...(await executeRemove(tokenId, cc)).notes);
+    return lastTx(notes);
+  };
+  const result = await cashOut({ base: base.address, baseKind: base.kind, token, symbol, tokenId, close }, cc, notes);
   console.log(`[cashout] #${tokenId}:`, notes.join(' | ')); // rekam ke journal
-  const text = msg.msgCashOut({
-    tokenId,
-    pair: (() => {
-      const bs = base.wrappable ? cc.nativeSymbol : base.symbol;
-      return `$${msg.posPair(`${bs} / ${symbol}`, bs)}`;
-    })(),
-    protocol: 'V3',
-    notes,
-    ethOut,
-    txHashes,
-    baseSymbol: base.wrappable ? cc.nativeSymbol : base.symbol,
-    native: base.wrappable,
-    leftover: sw.leftover,
-  });
-  return { text, baseOutWei, feesBaseWei };
+  return { ...result, kind: base.kind, symbol, notes, ...read };
 }
 
 // ── Close a Uniswap v4 position (read-only for viewing; closing is supported) ──
@@ -7095,23 +6812,27 @@ async function stopAndCashOut(
  * v4 ids are per-chain, so reaching for getChain() means asking the DEFAULT chain about
  * someone else's id. The local record
  * answers instantly; an untracked position is found by asking each v4 chain who owns it.
+ * undefined: this wallet has no such position. Throws when a chain could not say.
  */
 async function v4ChainOf(tokenId: string): Promise<ReturnType<typeof getChain> | undefined> {
   const tracked = v4store.getV4(tokenId);
   if (tracked?.chain && CHAINS[tracked.chain]) return getChain(tracked.chain);
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
-    const owner = await v4OwnerOf(c, tokenId).catch(() => null);
-    if (owner && owner.toLowerCase() === c.wallet.address.toLowerCase()) return c;
+    const owner = await v4OwnerOf(c, tokenId).catch((e) => {
+      if (isGoneErr(e)) return null;
+      throw new Error(`Could not read v4 position #${tokenId} (${(e as Error).message.slice(0, 80)}). Try again in a moment.`);
+    });
+    if (owner?.toLowerCase() === c.wallet.address.toLowerCase()) return c;
   }
   return undefined;
 }
 
 bot.action(/^posv4:(\d+)$/, async (ctx) => {
   await ctx.answerCbQuery();
-  // Same rule as the close path: no chain means no position, not "try the active chain".
-  const cc = await v4ChainOf(ctx.match[1]);
-  if (!cc) return ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html).catch(() => {});
   try {
+    // Same rule as the close path: no chain means no position, not "try the active chain".
+    const cc = await v4ChainOf(ctx.match[1]);
+    if (!cc) return await ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html);
     const list = await listPositionsV4(cc);
     const p = list.find((x) => x.tokenId === ctx.match[1]);
     if (!p) return ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html);
@@ -7136,194 +6857,139 @@ bot.action(/^closev4:(\d+)$/, async (ctx) => {
   });
 });
 
-/** Close ONE v4 position. Registered as the Close button, and reused by Close All. False when it is still open. */
+/** What closing a v4 position has to know of a leg. One that was not opened here has no deposit on record. */
+type LegV4 = Pick<v4store.V4Record, 'tokenId' | 'openedAt' | 'entryBaseWei' | 'shape' | 'groupId'>;
+
+/**
+ * Close a v4 position, and with a leg of a ladder the WHOLE ladder. Registered as the Close button,
+ * and reused by Close All. False when it is still open.
+ */
 async function execCloseV4(ctx: any): Promise<boolean> {
   const tokenId = ctx.match[1];
-  // A v4 ladder closes the WHOLE group in one batched transaction (BURN x N + TAKE_PAIR).
-  const trk = v4store.getV4(tokenId);
-  if (trk?.groupId) {
-    const legs = v4store.groupV4(trk.groupId);
-    if (legs.length > 1) return closeGroupV4(ctx, trk.groupId, legs);
-  }
-  const key = `v4:${tokenId}`;
-  if (closeLocked(key)) {
+  const tracked = v4store.getV4(tokenId);
+  const ladder = tracked?.groupId ? v4store.groupV4(tracked.groupId) : [];
+  const legs: LegV4[] = ladder.length > 1 ? ladder : [tracked ?? { tokenId, openedAt: Date.now(), entryBaseWei: '0' }];
+  const keys = legs.map((l) => `v4:${l.tokenId}`);
+  if (keys.some(closeLocked)) {
     await ctx.answerCbQuery('Processing…');
     return false;
   }
-  closingInFlight.set(key, Date.now());
-  // The POSITION's chain, with NO fallback to the default one. v4ChainOf already searched
-  // every v4 chain for a position this wallet owns; undefined is its answer that there is
-  // none, and falling back would run the close against a different token of the same number.
-  const cc = await v4ChainOf(tokenId);
-  if (!cc) {
-    closingInFlight.delete(key);
-    v4store.removeV4(tokenId);
-    await ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
-    return true;
-  }
-  const tracked = v4store.getV4(tokenId); // captured BEFORE removeV4
-  // The base is read from the poolKey BEFORE the close (after the burn, pool info is gone).
-  const trackedBase = await getPoolKeyV4(cc, tokenId)
-    .then((x) => v4Kind(x.base))
-    .catch(() => 'weth' as const);
-  // The close's result is measured from the position's BASE balance delta: the native balance
-  // for a BNB base, the USDT token balance for a USDT base.
-  const readBase = async (): Promise<bigint | null> => {
-    // A stable base must be read from its own token: the BNB balance does not move when USDT
-    // arrives, and the close would then be journalled with no result.
-    if (trackedBase && isStableBase(trackedBase)) {
-      const st = stableOf(cc);
-      if (!st) return null;
-      return (await new ethers.Contract(st.addr, ERC20_ABI, cc.provider)
-        .balanceOf(cc.wallet.address)
-        .catch(() => null)) as bigint | null;
-    }
-    return cc.provider.getBalance(cc.wallet.address).catch(() => null);
-  };
-  const beforeWei = await readBase();
-  // Same reason as the v3 path: v4 fees only exist while the position is alive.
-  const feesBaseWei = await checkV4Status(cc, tokenId)
-    .then((st) => st.val?.feesBaseWei)
-    .catch(() => undefined);
-  // The v4 profit card needs a measured result plus the cost basis. It is filled in by the
-  // journal branch below (the only place both are known) and sent after the text card.
-  let cardRec: store.PosRecord | undefined;
-  let cardOutWei: bigint | undefined;
-  // A v4 cash-out can only be measured from the balance delta (closePositionV4 does not
-  // return it), and it feeds the "Received" line on the close card.
-  let measuredOut: bigint | undefined;
+  for (const key of keys) closingInFlight.set(key, Date.now());
   store.beginMoneyOp();
   try {
     await ctx.answerCbQuery('Processing…');
-    await ctx.editMessageText(msg.msgProgress('closing v4 position…'), html).catch(() => {});
-    // The probe is the v4 position's liquidity: a drop means part of the close landed, so do not retry.
-    const r = await retryOnce(
-      'close v4',
-      () => v4Liquidity(cc, tokenId),
-      () => closePositionV4(tokenId, cc, { dryRun: config.safety.dryRun }),
-      { onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)) },
-    );
-    if (!r.dryRun) {
-      // PROVE the burn before journalling or untracking. A close that returns is not a
-      // close that happened: on 20 Sep 2026 a reverted BSC transaction produced a
-      // "✅ POSITION CLOSED" card, the position was dropped from tracking, and it stayed
-      // alive on-chain holding liquidity that the bot could no longer see.
-      const alive = await v4StillOpen(cc, [tokenId]);
-      if (alive.length > 0) {
-        throw new Error(
-          `The close did NOT take effect: position #${tokenId} still holds liquidity on-chain, so it is still yours and still tracked. ` +
-            `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
-            `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
-        );
-      }
-      // Journal before we stop tracking it — without this /history and /pnl are blind to v4.
-      if (r.base === 'ETH' || r.base === 'USDG') {
-        const afterWei = await readBase();
-        // ponytail: the ETH proceeds are the native balance delta, gas included, which keeps PnL conservative.
-        // A precise ledger only becomes worthwhile if v4 turns into the main path.
-        // The base measured must MATCH the close's base; otherwise the delta belongs to
-        // another asset, and "unmeasured" beats a wrong number.
-        const sameBase = trackedBase === v4Kind(r.base);
-        const measured =
-          sameBase && beforeWei !== null && afterWei !== null && afterWei > beforeWei
-            ? afterWei - beforeWei
-            : undefined;
-        const rec = {
-          tokenId,
-          symbol: `${r.sym0}/${r.sym1}`,
-          ca: r.other,
-          chain: cc.key,
-          baseKind: v4Kind(r.base),
-          openedAt: tracked?.openedAt ?? Date.now(),
-          initialWethWei: tracked?.entryBaseWei ?? '0',
-        };
-        measuredOut = measured;
-        journal.recordClose(rec, { resultEthWei: measured, reason: 'cashed' });
-        // The card only means anything when both cost and result are measured; an untracked
-        // v4 position (entry 0) would give a misleading PnL of +infinity.
-        if (measured !== undefined && tracked?.entryBaseWei) {
-          cardRec = rec as store.PosRecord;
-          cardOutWei = measured;
-        }
-      }
-      // A v4 base outside BNB/USDT has no balance reader, so its result is unmeasurable.
-      // It is still JOURNALLED without a result ('untracked') — without this the position is
-      // deleted from v4store and vanishes entirely from /pnl and /history, without a trace.
-      else if (tracked) {
-        journal.recordClose(
-          {
-            tokenId,
-            symbol: `${r.sym0}/${r.sym1}`,
-            ca: r.other,
-            chain: cc.key,
-            baseKind: v4Kind(r.base),
-            openedAt: tracked.openedAt,
-            initialWethWei: tracked.entryBaseWei ?? '0',
-          },
-          { reason: 'cashed' },
-        );
-      }
-      v4store.removeV4(tokenId); // stop tracking it once closed
-      invalidateV4ListCache();
-    }
-    if (r.dryRun) {
-      await ctx.reply(msg.msgV4Closed({ tokenId, base: r.base, dryRun: true }), html);
-    } else {
-      // One card for every close, v3 and v4 alike. v4 used to use a compact card with no
-      // steps and no hashes — the same outcome with far less of a trail, and a different
-      // look for the same event.
-      const dec4 = v4BaseDecimals(cc, r.base);
-      const sym4 = v4BaseSymbol(cc, r.base);
-      const otherSym4 = r.other ? await v4TokenSymbol(r.other, cc).catch(() => 'token') : 'token';
-      // Unmeasured means inventing nothing: '—' is honest, while '0' reads as a total loss.
-      const outLabel4 = measuredOut === undefined ? '—' : `${msg.cleanUnits(measuredOut, dec4)} ${sym4}`;
-      await ctx.reply(
-        msg.msgCashOut({
-          tokenId,
-          pair: `$${msg.posPair(`${sym4} / ${otherSym4}`, sym4)}`,
-          protocol: 'V4',
-          notes: [`Close v4 position #${tokenId}`, ...r.notes],
-          ethOut: outLabel4,
-          // The swap's own hash too: the close alone does not prove the cash-out happened.
-          txHashes: [...(r.txHash ? [r.txHash] : []), ...r.cashTxHashes],
-          baseSymbol: sym4,
-          native: r.base === 'ETH',
-          leftover: r.leftover,
-        }),
-        html,
-      );
-    }
-    if (r.unprotected) await ctx.reply(msg.esc(V4_UNPROTECTED_NOTE(tokenId)), html);
-    if (cardOutWei !== undefined) {
-      void sendProfitCard(ctx, tokenId, cardRec, cardOutWei, feesBaseWei, tracked?.shape).catch((e) =>
-        console.log('[profit-card] v4 failed:', (e as Error).message.slice(0, 120)),
-      );
-    } else if (!r.dryRun) {
-      // The card needs cost AND result both measured. A v4 position the bot never recorded
-      // (opened elsewhere), or an unreadable balance delta, would produce a made-up figure —
-      // so say why rather than staying silent.
-      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
-    }
-    return true;
-  } catch (e) {
-    await recoverStrayWeth(cc, 'close v4').catch(() => {});
-    // Already closed is not an error: stop tracking it and say so plainly. It used to
-    // arrive as a raw revert card, once per attempt and once per ladder leg.
-    if (isGoneErr(e)) {
+    // The POSITION's chain, with NO fallback to the default one. v4ChainOf already searched
+    // every v4 chain for a position this wallet owns; undefined is its answer that there is
+    // none, and falling back would run the close against a different token of the same number.
+    const cc = await v4ChainOf(tokenId);
+    if (!cc) {
       v4store.removeV4(tokenId);
-      invalidateV4ListCache();
-      await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
+      await ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
       return true;
     }
+    return await closeLegsV4(ctx, cc, legs);
+  } catch (e) {
     await ctx.reply(msg.msgError('close v4', e), html);
     return false;
   } finally {
-    closingInFlight.delete(key);
+    for (const key of keys) closingInFlight.delete(key);
     store.endMoneyOp();
   }
 }
 
-bot.action(/^closev4go:(\d+)$/, execCloseV4);
+async function closeLegsV4(ctx: any, cc: ChainCtx, legs: LegV4[]): Promise<boolean> {
+  const tokenId = ctx.match[1];
+  const ids = legs.map((l) => l.tokenId);
+  const many = ids.length > 1;
+  const alreadyClosed = async (): Promise<boolean> => {
+    for (const id of ids) v4store.removeV4(id);
+    invalidateV4ListCache();
+    await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
+    return true;
+  };
+  try {
+    await ctx.editMessageText(msg.msgProgress(many ? `closing ${ids.length}-leg v4 ladder (batched)…` : 'closing v4 position…'), html).catch(() => {});
+    // Same reason as the v3 path: v4 fees only exist while the position is alive. A failed read
+    // is not a failed close: the card simply loses one box.
+    const fees = await Promise.all(ids.map((id) => checkV4Status(cc, id).then((st) => st.val?.feesBaseWei ?? 0n)));
+    // The probe is the liquidity: a drop means part of the close landed, so do not retry.
+    const liquidity = async (): Promise<bigint> => (await Promise.all(ids.map((id) => v4Liquidity(cc, id)))).reduce((a, b) => a + b, 0n);
+    const r = await retryOnce('close v4', liquidity, () => closeV4(ids, cc, { dryRun: config.safety.dryRun, giveUpToken: !!ctx.match[2] }), {
+      onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
+    });
+    if (r === 'gone') return await alreadyClosed();
+    if (r.dryRun) {
+      await ctx.reply(msg.msgV4Closed({ tokenId, base: r.base, dryRun: true }), html);
+      return true;
+    }
+    // PROVE the burn before journalling or untracking. A close that returns is not a
+    // close that happened: on 20 Sep 2026 a reverted BSC transaction produced a
+    // "✅ POSITION CLOSED" card, the position was dropped from tracking, and it stayed
+    // alive on-chain holding liquidity that the bot could no longer see. A ladder is where
+    // this matters most: one batched transaction covers every leg.
+    const alive = await v4StillOpen(cc, ids);
+    if (alive.length > 0) {
+      throw new Error(
+        `The close did NOT take effect: #${alive.join(', #')} still hold${many ? '' : 's'} liquidity on-chain, so it is still yours and still tracked. ` +
+          `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
+          `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
+      );
+    }
+    // Journal before we stop tracking it — without this /history and /pnl are blind to v4. A leg
+    // that was not on the chain has no part in this result.
+    const closed = legs.filter((l) => !r.gone.includes(l.tokenId));
+    const capital = closed.map((l) => l.entryBaseWei || '0');
+    const results = legResults(capital, r);
+    const position = { symbol: `${r.sym0}/${r.sym1}`, ca: r.other, chain: cc.key, baseKind: v4Kind(r.base) };
+    closed.forEach((l, i) =>
+      journal.recordClose(
+        { ...position, tokenId: l.tokenId, openedAt: l.openedAt, initialWethWei: capital[i] },
+        { ...results[i], reason: 'cashed', groupId: l.groupId },
+      ),
+    );
+    for (const id of ids) v4store.removeV4(id); // stop tracking it once closed
+    invalidateV4ListCache();
+    await reportClose(ctx, {
+      cc,
+      protocol: 'V4',
+      legs: closed.map((l) => l.tokenId),
+      kind: position.baseKind,
+      symbol: r.tokenSym,
+      notes: [many ? `Close ${closed.length}-leg v4 ladder (batched)` : `Close v4 position #${tokenId}`, ...r.notes],
+      // The swap's own hash too: the close alone does not prove the cash-out happened.
+      result: { ...r, txHashes: [...(r.txHash ? [r.txHash] : []), ...r.txHashes] },
+      rec: { ...position, tokenId, initialWethWei: sumWei(capital), openedAt: Math.min(...closed.map((l) => l.openedAt)) } as store.PosRecord,
+      feesWei: fees.reduce((a, b) => a + b, 0n),
+      shape: legs[0].shape ?? (many ? 'bidask' : undefined),
+    });
+    if (r.gone.length) await ctx.reply(msg.note(`Not on-chain any more, and no longer tracked: #${r.gone.join(', #')}.`), html);
+    return true;
+  } catch (e) {
+    await recoverStrayWeth(cc, 'close v4').catch(() => {});
+    // Already closed is not an error: stop tracking it and say so plainly. It used to
+    // arrive as a raw revert card, once per attempt and once per ladder leg. Of a ladder only one
+    // leg may be gone: the next try leaves that one out.
+    if (isGoneErr(e) && !many) return await alreadyClosed();
+    const stuck = stuckTokenOf(e);
+    if (stuck) {
+      const base = v4BaseSymbol(cc, stuck.base);
+      const worth = stuck.worthWei === null ? null : `${msg.cleanUnits(stuck.worthWei, v4BaseDecimals(cc, stuck.base))} ${base}`;
+      await ctx.reply(msg.msgStuckToken({ tokenId, symbol: stuck.symbol, worth, base }), {
+        ...html,
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('⛔ Close And Give It Up', `closev4go:${tokenId}:drop`)],
+          [Markup.button.callback('❌ Keep It Open', 'dismiss')],
+        ]),
+      });
+      return false;
+    }
+    await ctx.reply(msg.msgError('close v4', e), html);
+    return false;
+  }
+}
+
+// `:drop` is the answer to msgStuckToken(): close it without the token that will not move.
+bot.action(/^closev4go:(\d+)(:drop)?$/, execCloseV4);
 
 // Cancel applies to every flow (the /add wizard and close confirmations alike).
 bot.action('cancel', async (ctx) => {
@@ -7766,9 +7432,11 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
       await replay(mid, { text: l.ca });
       const h = hubs.get(uid);
       const i = h?.pools?.findIndex((p) => evmPoolRef(p) === l.poolRef) ?? -1;
+      const pool = h?.pools?.[i];
       if (h?.bahaya) why = `the token is blocked: ${h.reasons[0]}`;
-      else if (i < 0 || i > 2) why = 'that pool is no longer among the three listed';
-      else {
+      else if (!pool || i > 2) why = 'that pool is no longer among the three listed';
+      else if (pool.protocol === 'v4') why = await v4PoolProblem(getChain(l.chain), pool);
+      if (!why) {
         await replay(mid, { data: `hp:${i}` });
         await replay(mid, { data: `rng:${l.rangePct}` });
         if (flows.get(uid)?.shape === 'bidask' && !flows.get(uid)?.awaitingAmount) await replay(mid, { data: `leg:${l.legs ?? pctPresets.get('legs')[0]}` });

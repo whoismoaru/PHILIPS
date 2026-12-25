@@ -250,12 +250,16 @@ export async function poolStatsV4Dex(
  * decides the price -- a token's own dust pool must not be allowed to name its value. Used
  * by /swap to tell a real holding from the airdrop spam that lands in every wallet.
  */
-export async function tokenUsdPrices(ctx: Pick<ChainCtx, 'dexKey'>, addresses: string[]): Promise<Map<string, number>> {
+export async function tokenUsdPrices(
+  ctx: Pick<ChainCtx, 'dexKey'>,
+  addresses: string[],
+  { minLiqUsd = 0, timeoutMs = 15_000 } = {},
+): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   const uniq = [...new Set(addresses.map((a) => a.toLowerCase()))];
   for (let i = 0; i < uniq.length; i += 30) {
     const batch = uniq.slice(i, i + 30);
-    const j = await fetch(`${DEXSCREENER_TOKENS}/${batch.join(',')}`, { signal: AbortSignal.timeout(15_000) })
+    const j = await fetch(`${DEXSCREENER_TOKENS}/${batch.join(',')}`, { signal: AbortSignal.timeout(timeoutMs) })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null);
     const deepest = new Map<string, number>();
@@ -264,7 +268,7 @@ export async function tokenUsdPrices(ctx: Pick<ChainCtx, 'dexKey'>, addresses: s
       const ca = String(p?.baseToken?.address ?? '').toLowerCase();
       const px = Number(p?.priceUsd ?? 0);
       const liq = Number(p?.liquidity?.usd ?? 0);
-      if (!ca || !(px > 0)) continue;
+      if (!ca || !(px > 0) || liq < minLiqUsd) continue;
       if (liq >= (deepest.get(ca) ?? -1)) {
         deepest.set(ca, liq);
         out.set(ca, px);

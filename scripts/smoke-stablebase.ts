@@ -8,16 +8,10 @@ import { stableOf, v4BaseDecimals, v4BaseSymbol } from '../src/uniswapV4.js';
  * name, so on BSC -- where the stable is USDT -- it fell through to the native BNB
  * balance, which does not move when USDT arrives. Every BSC v4 close then reported
  * "Received —", was journalled with no result, and produced no PnL card (#1279330,
- * 15 Sep 2026).
+ * 15 Sep 2026). smoke-soldonly closes one of every kind against BNB and against USDT, and holds the
+ * result against the wallet.
  */
 const src = readFileSync('src/index.ts', 'utf8');
-const reader = src.slice(src.indexOf('const readBase = async (): Promise<bigint | null>'), src.indexOf('const beforeWei = await readBase();'));
-// Comments are stripped first: this file EXPLAINS the old test, and the guard must read
-// the code rather than the prose describing it.
-const code = reader.replace(/\/\/.*$/gm, '');
-assert.ok(!/if \(trackedBase === 'usdg'\)/.test(code), 'the base reader is keyed on USDG again');
-assert.match(reader, /isStableBase\(trackedBase\)/, 'the base reader must accept any stable base');
-assert.match(reader, /stableOf\(cc\)/, "the reader must use the chain's own stable address");
 
 // The v4 card's base detection had the same hole.
 const card = src.slice(src.indexOf('let mcPool: number | null = null;'), src.indexOf('let mcPool: number | null = null;') + 900);

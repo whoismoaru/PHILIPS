@@ -146,6 +146,13 @@ A [blocked token](#what-gets-a-token-blocked) stops here. For the full audit of 
 (is the contract verified, how concentrated are the holders, how old is the pool), type
 `/buy` followed by its address.
 
+A v4 pool is checked once more, because anyone can create one, with any price and any hook. The
+bot does not open a position in it when:
+
+- it has no active liquidity, or it pays its liquidity providers no fees.
+- its price is more than 20% below or 25% above the market.
+- its hook could block a withdrawal, or keep part of a deposit or a withdrawal.
+
 **Pick a range**: `-10%`, `-30%`, `-50%`, `-70%` or `-90%` below the current price. Every
 position here is single-sided from the top: you deposit the base (BNB, SOL or
 USDT), never the token, and it converts only as the price falls into your range.
@@ -206,6 +213,12 @@ CLOSED card plus a PnL picture.
 - **BSC** positions cash out into what you deposited (BNB or USDT).
 - **Solana** positions always cash out into native SOL.
 - **A ladder closes as one**: every leg, one swap, one card, one PnL.
+- **On BSC, a sale that would push the token's price down by more than 10% waits.** The position
+  still closes, and the tokens stay in your wallet. The card says so and has a button that sells
+  them anyway. The bot looks again every 30 minutes and sells them once the drop is within the
+  limit. The PnL picture comes when they are sold.
+- **A v4 token that refuses to be transferred** cannot be paid out by its pool, so the position
+  can only be closed without it. The bot asks you first, unless that side is worth about $1 or less.
 - If the swap back fails on Solana, the bot keeps retrying in the background for 15
   minutes, then adds the result to that position's PnL.
 
@@ -350,8 +363,8 @@ These are fixed in the code, on both chains:
 | Gas | each chain's official "high" rate, no ceiling, so transactions land. On BSC with 200,000 gas to spare: what is not used is not paid |
 | Solana priority fee | the official RPC's "high" rate for that account |
 
-Price impact is measured against a trade one tenth the size on the same route, so the
-pool's own fee is not counted as impact.
+Price impact is measured against a trade one tenth the size, so the pool's own fee is not
+counted as impact.
 
 The most one buy or one LP may spend is yours to set, in `.env`: `MAX_ETH_PER_TX` in BNB,
 `MAX_STABLE_PER_TX` in USDT and `MAX_SOL_PER_TX` in SOL. `off` removes the limit. Selling,
@@ -399,7 +412,7 @@ What the bot does to protect you:
 - **Approvals are for the exact amount**, never unlimited.
 - **Swaps have a floor.** The minimum output comes from a quote and is never zero.
 - **Closes have a price band.** A withdrawal reverts rather than fill after someone moves
-  the pool against it (3% band).
+  the pool against it (3% band). A v4 close is not sent at all while its price cannot be read.
 - **Closing sells only what the position returned.** Tokens you already held are left alone.
   On BSC the amount is written down before the sale, and whatever does not sell is retried
   up to that amount. Tokens you buy later are not touched.
@@ -423,7 +436,8 @@ Everything lives in `data/`, which is never committed.
   `leftovers.json` (tokens from closed positions still to be sold)
 - **Settings**: `pctpresets.json`, `lpshape.json`, `chains-off.json`, `alerts.json`,
   `pnl-bg.jpg`
-- **Safe to delete**: `poolkeys.json`, `sweep.json`, `pctpending.json`, `running.json`
+- **Safe to delete**: `poolkeys.json`, `pctpending.json`, `running.json`, and `sweep.json`, which
+  is no longer used
 
 `journal.jsonl` and the positions files are the only record of what you paid for each
 position. Lose them and PnL is lost with them.
@@ -469,6 +483,7 @@ a fake Telegram API.
 | A Solana swap or LP is slow | Your Solana RPC is rate-limiting (HTTP 429). A paid plan fixes it |
 | "Solana could not be read in full" | Your Solana RPC failed or is behind. Nothing is lost: look again in a moment |
 | A position won't close | Check `journalctl`. The bot holds tokens rather than dump them at any price |
+| A close kept the tokens | Selling them would move the price too much. Tap **Sell Anyway** on the card, or let the bot try again |
 
 ---
 

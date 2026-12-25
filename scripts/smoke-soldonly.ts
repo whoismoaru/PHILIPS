@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { ethers } from 'ethers';
 import { bsc, done, noAnswer, sent, start, tap, web, type Reply } from './fixtures/bot.js';
-import { DIAMOND, USDT, WBNB, addToken, chain, count, holding, mine, quotes, receive, swapAt } from './fixtures/market.js';
+import { DIAMOND, USDT, WBNB, addToken, chain, count, holding, mine, pools, quotes, receive, swapAt } from './fixtures/market.js';
 
 // The bot gives a chain seconds to catch up. Here a second takes 50 ms, and hours are skipped.
 const FAST = 20;
@@ -46,6 +46,10 @@ async function later(ms = 61_000): Promise<string> {
 // ── Faults a test can switch on.
 /** No swap route works, and Relay gives this code for it. */
 let closed: string | false = false;
+const shut = (code: string | false): void => {
+  closed = code;
+  pools.open = !code;
+};
 web.push((url) => (closed && /li\.quest|relay\.link/.test(url) ? new Response(JSON.stringify({ message: 'This order cannot be filled as it is, so change it and ask for another quote', errorCode: closed }), { status: 400 }) : undefined));
 /** How much LI.FI sells of what it is asked to, in percent. */
 let sells = 100n;
@@ -55,12 +59,8 @@ web.push((url) => {
   const amount = BigInt(q.get('fromAmount')!);
   return { estimate: { toAmount: String(amount), approvalAddress: DIAMOND }, transactionRequest: swapAt(DIAMOND, q.get('fromToken')!, q.get('toToken')!, (amount * sells) / 100n) };
 });
-const V2_QUOTE = ethers.id('getAmountsOut(uint256,address[])').slice(0, 10);
 let node: ((method: string, p: any[]) => any) | undefined;
-bsc.push((method, p) => {
-  if (closed && method === 'eth_call' && p[0].data.startsWith(V2_QUOTE)) throw new Error('execution reverted');
-  return node?.(method, p);
-});
+bsc.push((method, p) => node?.(method, p));
 const callOf = (raw: string): string => ethers.Transaction.from(raw).data.slice(0, 10);
 const SWAP = ethers.id('swapAt(address,address,uint256)').slice(0, 10);
 
@@ -111,7 +111,7 @@ for (const kind of KINDS)
 for (const kind of KINDS) {
   const ca = addToken({ held: 100n * COIN });
   const p = open(kind, ca, WBNB, 40n * COIN);
-  closed = 'NO_SWAP_ROUTES_FOUND';
+  shut('NO_SWAP_ROUTES_FOUND');
   const text = card(await p.close());
   assert.equal(coins(ca), 140, kind);
   assert.match(text, /Swap attempt 1 failed.*Some of the token could not be sold and stays in your wallet/s, kind);
@@ -120,7 +120,7 @@ for (const kind of KINDS) {
 
   // More of it comes in before a route opens. That is not for sale either.
   receive(ca, 30n * COIN);
-  closed = false;
+  shut(false);
   assert.match(await later(), new RegExp(`LEFTOVER SWEPT.*#${p.id}`, 's'), kind);
   assert.equal(coins(ca), 130, `${kind}: the monitor sold something else than the 40 written down`);
   assert.deepEqual(book(), [], kind);
@@ -143,7 +143,7 @@ for (const kind of KINDS) {
 {
   // Sold by hand in the meantime, then bought again. The new ones are not the leftover.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'NO_SWAP_ROUTES_FOUND';
+  shut('NO_SWAP_ROUTES_FOUND');
   card(await open('v3', ca, WBNB, 40n * COIN).close());
   await later(); // tried once: the next try is hours away, and the counting goes on
   receive(ca, -15n * COIN);
@@ -153,52 +153,52 @@ for (const kind of KINDS) {
   await later();
   assert.deepEqual(book(), []);
   receive(ca, 25n * COIN);
-  closed = false;
+  shut(false);
   await later(7 * HOUR);
   assert.equal(coins(ca), 125, 'the monitor sold tokens that were bought later');
 }
 {
   // The same the other way round: more is bought first, and then as much as the leftover is sold.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'NO_SWAP_ROUTES_FOUND';
+  shut('NO_SWAP_ROUTES_FOUND');
   card(await open('v4', ca, WBNB, 40n * COIN).close());
   receive(ca, 30n * COIN);
   await later();
   receive(ca, -40n * COIN);
   await later();
   assert.deepEqual(book(), []);
-  closed = false;
+  shut(false);
   await later(7 * HOUR);
   assert.equal(coins(ca), 130, 'the monitor sold tokens that were bought later');
 }
 {
   // An earlier leftover of the same token belongs to the position it came from.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'NO_SWAP_ROUTES_FOUND';
+  shut('NO_SWAP_ROUTES_FOUND');
   const first = open('v3', ca, WBNB, 40n * COIN);
   card(await first.close());
-  closed = false;
+  shut(false);
   card(await open('v4', ca, WBNB, 10n * COIN).close());
   assert.equal(coins(ca), 140, 'the second close sold more than its own 10');
   assert.deepEqual(book(), [[ca, first.id, 40n, 100n]]);
-  closed = 'NO_SWAP_ROUTES_FOUND';
+  shut('NO_SWAP_ROUTES_FOUND');
   const third = open('v3', ca, WBNB, 5n * COIN);
   card(await third.close());
   assert.deepEqual(book(), [[ca, third.id, 45n, 100n]]);
-  closed = false;
+  shut(false);
   await later();
   assert.equal(coins(ca), 100);
 }
 {
   // A try that finds no route is not repeated every minute, and dust is left alone for a week.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'AMOUNT_TOO_LOW';
+  shut('AMOUNT_TOO_LOW');
   card(await open('v3', ca, WBNB, 40n * COIN).close());
   const tries = async (ms: number) => {
     const n = quotes.length;
-    closed = 'AMOUNT_TOO_LOW';
+    shut('AMOUNT_TOO_LOW');
     await later(ms);
-    closed = false;
+    shut(false);
     return coins(ca) === 140 && quotes.length === n;
   };
   assert.ok(await tries(61_000));

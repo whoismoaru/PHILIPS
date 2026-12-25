@@ -1,9 +1,9 @@
 import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail } from './uniswap.js';
-import { getChain, CHAINS, baseOf, baseDecimalsOf, ctxOf } from './chains.js';
-import { leftovers, leftoverOf, recount, setLeftover, swapToBase } from './cashOut.js';
-import { settle } from './spendOnce.js';
+import { getChain, CHAINS, baseDecimalsOf, ctxOf } from './chains.js';
+import { countLeftover, leftovers, leftoverOf, sellLeftover, setLeftover } from './cashOut.js';
+import { SELL_IMPACT_PCT } from './tradeLimit.js';
 import { ethers } from 'ethers';
 import { chainOf } from './retiredChains.js';
 import * as store from './store.js';
@@ -14,8 +14,6 @@ import * as v4store from './v4store.js';
 import { checkV4Status, v4Supported, v4OwnerOf } from './uniswapV4.js';
 import { getEthUsd } from './screening.js';
 import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept } from './messages.js';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 
 /**
  * A passive auto-monitor: every interval it checks the ACTIVE positions and sends a
@@ -63,32 +61,10 @@ function dropLadder(base: number): number[] {
   return [...new Set([base, 30, 50, 75].filter((t) => t >= base))].sort((a, b) => a - b);
 }
 const SWEEP_EVERY_MS = 60_000; // sweep leftover tokens every minute, i.e. on every monitor tick
-const SWEEP_COOLDOWN_MS = 6 * 3_600_000; // per token max 1 percobaan / 6 jam
-const DUST_COOLDOWN_MS = 7 * 24 * 3_600_000; // a token that is "too small" backs off for 7 days
-const SWEEP_FILE = join(process.cwd(), 'data', 'sweep.json');
 const html = { parse_mode: 'HTML' as const };
-// nextSweep[key] = the earliest epoch ms this token may be swept again. Persisted to
-// disk so the cooldown survives a restart -- in memory, dust was retried on every boot.
-const nextSweep = loadSweep();
 let lastSweepRun = 0;
 
-function loadSweep(): Map<string, number> {
-  try {
-    return new Map(Object.entries(JSON.parse(readFileSync(SWEEP_FILE, 'utf8')) as Record<string, number>));
-  } catch {
-    return new Map();
-  }
-}
-
-function saveSweep() {
-  try {
-    store.writeJson(SWEEP_FILE, Object.fromEntries(nextSweep));
-  } catch {
-    /* non-fatal */
-  }
-}
-
-/** Sell the tokens that closed positions brought back and that would not sell at the time: that amount, never the whole balance. Non-fatal. */
+/** Sell the tokens that closed positions brought back and that were not sold at the time: that amount, never the whole balance. Non-fatal. */
 async function sweepLeftovers(bot: Telegraf) {
   if (Date.now() - lastSweepRun < SWEEP_EVERY_MS) return;
   lastSweepRun = Date.now();
@@ -103,43 +79,21 @@ async function sweepLeftovers(bot: Telegraf) {
     store.remove(r.tokenId);
   }
   for (const l of leftovers()) {
-    const key = `${l.chain}:${l.ca.toLowerCase()}`;
-    const cc = ctxOf(l);
-    // The sale that failed may still go through. Until that is clear, nothing is sold again.
-    if (!(await settle(cc.sent.slice(-1), cc))) continue;
-    // Counted every minute, also while the next try is hours away. Sell the leftover by hand and
-    // buy the token again, and none of the new tokens are taken for it.
-    const amt = await recount(l, cc).catch(() => 0n);
-    if (amt === 0n || Date.now() < (nextSweep.get(key) ?? 0)) continue;
-    nextSweep.set(key, Date.now() + SWEEP_COOLDOWN_MS);
-    saveSweep();
-    if (config.safety.dryRun) continue;
     try {
-      // Sweep back to the position's OWN base. This always went to native once: closing a
-      // USDT position and recovering its dust as BNB quietly changed both the denomination
-      // and the exposure, and left the result impossible to match against the deposit.
-      const res = await swapToBase(l.ca, amt, l.baseKind, cc);
-      setLeftover({ ...l, amountWei: '0' });
-      // The money only arrives NOW, long after the close entry was written. Without this
-      // record the journal understates that position's PnL for good.
-      journal.recordRecovery({ tokenId: l.tokenId, symbol: l.symbol, ca: l.ca, chain: l.chain, baseKind: l.baseKind, amountWei: res.outWei });
-      const base = baseOf(cc, l.baseKind);
-      const gotLabel = `${Number(ethers.formatUnits(res.outWei, base.decimals)).toFixed(base.decimals >= 18 ? 6 : 2)} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
-      console.log(`[sweep] ${l.symbol} (${cc.key}) → +${gotLabel} via ${res.route}`);
+      // Counted every minute, also while the next try is hours away. Sell the leftover by hand and
+      // buy the token again, and none of the new tokens are taken for it.
+      if (config.safety.dryRun || Date.now() < (l.nextTry ?? 0)) {
+        await countLeftover(l, ctxOf(l));
+        continue;
+      }
+      const sold = await sellLeftover(l.chain, l.ca, SELL_IMPACT_PCT);
       // Default extra = html. Passing {} here used to strip the parse mode, so any
       // markup in this card would have reached the chat as raw tags.
       // Flag on the first line on purpose: smoke-alerts scans these calls line by line to
       // prove every notification respects /alerts, and a wrapped call hides the flag.
-      await notify(bot, null, msgSwept({ symbol: l.symbol, tokenId: l.tokenId, amountLabel: gotLabel, dryRun: config.safety.dryRun }));
+      if (typeof sold === 'object') await notify(bot, null, msgSwept({ ...sold, dryRun: false }));
     } catch (e) {
-      const emsg = (e as Error).message ?? '';
-      // Dust, worth too little to swap, backs off for a long time rather than retrying every 6h.
-      // Relay is the route that says so.
-      if (/AMOUNT_TOO_LOW|too small|below minimum|\bminimum\b|dust/i.test(emsg)) {
-        nextSweep.set(key, Date.now() + DUST_COOLDOWN_MS);
-        saveSweep();
-      }
-      console.log(`[sweep] ${l.symbol} failed: ${emsg.slice(0, 120)}`);
+      console.log(`[sweep] ${l.symbol}: ${(e as Error).message.slice(0, 120)}`);
     }
   }
   await sweepStuckWeth(bot);

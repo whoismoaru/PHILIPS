@@ -76,6 +76,27 @@ export async function approveExact(
   return hashes;
 }
 
+/** Multicall3, at the same address on every chain that carries it. */
+export const MULTICALL = '0xcA11bde05977b3631167028862bE2a173976CA11';
+const M3 = new ethers.Interface([
+  'function aggregate3Value((address target, bool allowFailure, uint256 value, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
+]);
+export type Call = { to: string; data: string; value?: bigint };
+
+/**
+ * Simulate these calls in one request: in order, each on top of the ones before it. One that fails
+ * does not stop the rest. `tx` is for who sends them and with how much gas.
+ */
+export async function multicall(provider: ethers.Provider, calls: Call[], tx: ethers.TransactionRequest = {}): Promise<Array<{ ok: boolean; data: string }>> {
+  const raw = await provider.call({
+    ...tx,
+    to: MULTICALL,
+    value: calls.reduce((sum, c) => sum + (c.value ?? 0n), 0n),
+    data: M3.encodeFunctionData('aggregate3Value', [calls.map((c) => [c.to, true, c.value ?? 0n, c.data])]),
+  });
+  return M3.decodeFunctionResult('aggregate3Value', raw)[0].map(([ok, data]: [boolean, string]) => ({ ok, data }));
+}
+
 /**
  * Headers for public HTTP data sources (DexScreener). Several sit behind bot protection
  * that answers 403 to a request without a User-Agent, which reads as missing data.

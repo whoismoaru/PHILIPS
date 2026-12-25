@@ -172,9 +172,10 @@ for (const kind of KINDS) {
   fail(CLOSES);
   isError(`closing a ${kind}`, await p.close());
   assert.deepEqual([tracked(), count('swapAt') - sold, holding(ca)], [before, 0, 100n * COIN], kind);
-  // A single position is tried a second time by itself, and a ladder when its button is tapped again.
+  // It is tried a second time by itself. Not a v3 ladder: that can take several transactions, so its
+  // button has to be tapped again.
   fail(CLOSES, 1);
-  if (kind.endsWith('ladder')) isError(kind, await p.close());
+  if (kind === 'v3 ladder') isError(kind, await p.close());
   assert.match((await p.close()).texts.join('\n'), /POSITION CLOSED/, kind);
   assert.deepEqual([tracked().length, holding(ca)], [before.length - (kind.endsWith('ladder') ? 2 : 1), 100n * COIN], kind);
 }
@@ -229,7 +230,7 @@ const fire = async (order: Parameters<typeof limits.add>[0]): Promise<string> =>
   assert.equal(v4Ids().length, before.length + 1);
 }
 {
-  // Close All counts what closed. A ladder is one position there, tried once like the others.
+  // Close All counts what closed. A ladder is one position there.
   v3Ids().forEach(store.remove);
   v4Ids().forEach(v4store.removeV4);
   const ca = addToken();
@@ -239,7 +240,7 @@ const fire = async (order: Parameters<typeof limits.add>[0]): Promise<string> =>
   fail(CLOSES);
   const none = await tap('closeall_confirm');
   assert.match(none.last, /CLOSE ALL PARTLY DONE[^]*Closed 0 of 4/);
-  assert.deepEqual([open4(none), failures().length - failed], [all.map((p) => p.id), 6]); // a single one is tried twice
+  assert.deepEqual([open4(none), failures().length - failed], [all.map((p) => p.id), 7]); // each is tried twice, but the v3 ladder
   fail(['modifyLiquidities']);
   const half = await tap('closeall_confirm');
   assert.match(half.last, /CLOSE ALL PARTLY DONE[^]*Closed 2 of 4/);

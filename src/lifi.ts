@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
-import { getChain, type ChainCtx } from './chains.js';
+import type { ChainCtx } from './chains.js';
 import { NATIVE } from './relay.js';
+import type { Offer } from './swapRoute.js';
 import { SLIP_MAX_PCT } from './tradeLimit.js';
 
 /**
@@ -26,9 +27,6 @@ const DIAMOND: Record<number, string> = {
   56: '0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE', // BSC
 };
 
-/** true when LI.FI is available on this chain (its diamond is known). */
-export const lifiSupports = (ctx: ChainCtx): boolean => DIAMOND[ctx.chainId] !== undefined;
-
 const isAllowed = (chainId: number, addr: string | undefined): boolean =>
   !!addr && !!DIAMOND[chainId] && addr.toLowerCase() === DIAMOND[chainId].toLowerCase();
 
@@ -49,14 +47,12 @@ async function fetchQuote(params: Record<string, string>): Promise<any | null> {
   }
 }
 
-/** Quote only, same chain, from -> to. Never executes. null when there is no route. */
-export async function lifiQuoteOut(
-  fromAddr: string,
-  toAddr: string,
-  amountWei: bigint,
-  ctx: ChainCtx = getChain(),
-): Promise<bigint | null> {
-  if (!lifiSupports(ctx)) return null;
+/**
+ * What LI.FI offers for a swap on this chain, and the swap itself: the transaction that came with
+ * the offer, so what was judged is what is sent. Throws when there is no offer.
+ */
+export async function lifiOffer(fromAddr: string, toAddr: string, amountWei: bigint, ctx: ChainCtx): Promise<Offer> {
+  if (!DIAMOND[ctx.chainId]) throw new Error('LI.FI does not support this chain');
   const q = await fetchQuote({
     fromChain: String(ctx.chainId),
     toChain: String(ctx.chainId),
@@ -66,34 +62,12 @@ export async function lifiQuoteOut(
     fromAddress: ctx.wallet.address,
     slippage: String(SLIP_MAX_PCT / 100),
   });
-  const raw = q?.estimate?.toAmount;
-  try {
-    return raw ? BigInt(raw) : null;
-  } catch {
-    return null;
-  }
+  if (!q?.estimate?.toAmount) throw new Error('LI.FI gave no quote');
+  return { out: BigInt(q.estimate.toAmount), swap: () => send(q, fromAddr, amountWei, ctx) };
 }
 
-/** Execute a same-chain from->to swap through LI.FI. The caller verifies the balance delta. */
-export async function swapViaLifi(
-  fromAddr: string,
-  toAddr: string,
-  amountWei: bigint,
-  ctx: ChainCtx,
-  slipPct = SLIP_MAX_PCT,
-): Promise<{ txHashes: string[]; outWei: bigint }> {
-  if (!lifiSupports(ctx)) throw new Error('LI.FI does not support this chain');
+async function send(q: any, fromAddr: string, amountWei: bigint, ctx: ChainCtx): Promise<string[]> {
   const wallet = ctx.wallet;
-  const q = await fetchQuote({
-    fromChain: String(ctx.chainId),
-    toChain: String(ctx.chainId),
-    fromToken: tok(fromAddr),
-    toToken: tok(toAddr),
-    fromAmount: amountWei.toString(),
-    fromAddress: wallet.address,
-    slippage: String(Math.min(slipPct, SLIP_MAX_PCT) / 100),
-  });
-  if (!q) throw new Error('the LI.FI quote failed or came back empty');
   const tr = q.transactionRequest;
   const spender: string | undefined = q.estimate?.approvalAddress;
   // PINNED: the transaction target and the spender MUST be this chain's official diamond.
@@ -127,11 +101,5 @@ export async function swapViaLifi(
   });
   const rc = await tx.wait(1, WAIT_MS);
   if (rc) txHashes.push(rc.hash);
-  let outWei = 0n;
-  try {
-    outWei = BigInt(q.estimate?.toAmount ?? '0');
-  } catch {
-    /* an estimate only; the caller measures from the balance */
-  }
-  return { txHashes, outWei };
+  return txHashes;
 }

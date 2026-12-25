@@ -60,3 +60,15 @@ export function decodeHookFlags(addr: string | null | undefined): HookFlags | nu
   powers.sort((a, b) => Number(b.severe) - Number(a.severe));
   return { address: addr, bits, granted, powers, severe: powers.some((p) => p.severe) };
 }
+
+/** Permissions that reach into a deposit or a withdrawal. Swap permissions do not: they set the fee. */
+const GRIPS: Record<string, string> = {
+  beforeRemoveLiquidity: 'can block a withdrawal',
+  afterRemoveLiquidity: 'can block a withdrawal',
+  afterRemoveLiquidityReturnDelta: 'can keep part of a withdrawal',
+  afterAddLiquidityReturnDelta: 'can keep part of a deposit',
+};
+
+/** What this hook could do to a deposit in its pool, or null when it cannot reach it. */
+export const hookGrip = (addr: string | null | undefined): string | null =>
+  decodeHookFlags(addr)?.granted.map((name) => GRIPS[name]).find(Boolean) ?? null;

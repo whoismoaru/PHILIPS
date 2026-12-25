@@ -1,4 +1,5 @@
 import { ethers } from 'ethers';
+import { MULTICALL, multicall, type Call } from './chain.js';
 import { basesFor, isStableBase, venueCtx, venuesFor, type BaseAsset, type ChainCtx } from './chains.js';
 import { ROUTER_ABI, ROUTER_ABI_DEADLINE, V2_ABI, V2_FACTORY, V2_ROUTER } from './swapRoute.js';
 
@@ -19,11 +20,8 @@ import { ROUTER_ABI, ROUTER_ABI_DEADLINE, V2_ABI, V2_FACTORY, V2_ROUTER } from '
  * the doubt counts against the token.
  */
 
-/** Multicall3, at the same address on every chain that carries it. It holds the tokens during the simulation. */
-const HOLDER = '0xcA11bde05977b3631167028862bE2a173976CA11';
-const M3 = new ethers.Interface([
-  'function aggregate3Value((address target, bool allowFailure, uint256 value, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
-]);
+/** Who holds the tokens during the simulation. */
+const HOLDER = MULTICALL;
 const TOKEN = new ethers.Interface([
   'function balanceOf(address) view returns (uint256)',
   'function approve(address,uint256) returns (bool)',
@@ -61,25 +59,19 @@ export type SellTest = {
 };
 const UNKNOWN: SellTest = { status: 'unknown', buyTaxPct: null, sellTaxPct: null, lossPct: null };
 
-type Call = { to: string; data: string; value?: bigint };
 type Step = { ok: boolean; data: string };
 
 /** Run the named steps in order, as one simulated transaction. A failing step does not stop the rest. */
 async function simulate(ctx: ChainCtx, steps: Array<[string, Call]>): Promise<Record<string, Step>> {
-  const calls = steps.map(([, c]) => [c.to, true, c.value ?? 0n, c.data]);
-  const raw = await ctx.provider.call({
-    to: HOLDER,
+  const done = await multicall(ctx.provider, steps.map(([, call]) => call), {
     // The sender only has to own the BNB being spent, and the WBNB contract always does.
     from: ctx.wethAddress,
-    value: steps.reduce((s, [, c]) => s + (c.value ?? 0n), 0n),
-    data: M3.encodeFunctionData('aggregate3Value', [calls]),
     // A real transaction pays for gas. A contract can read a zero gas price as "this is a
     // simulation" and behave, so the call carries one.
     gasPrice: ethers.parseUnits('1', 'gwei'),
     gasLimit: 15_000_000n,
   });
-  const res = M3.decodeFunctionResult('aggregate3Value', raw)[0] as Array<[boolean, string]>;
-  return Object.fromEntries(steps.map(([name], i) => [name, { ok: res[i][0], data: res[i][1] }]));
+  return Object.fromEntries(steps.map(([name], i) => [name, done[i]]));
 }
 
 const uint = (s: Step | undefined): bigint => (s?.ok && s.data.length >= 66 ? BigInt(s.data.slice(0, 66)) : 0n);
