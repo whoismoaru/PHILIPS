@@ -1142,13 +1142,20 @@ export function msgError(where: string, err: unknown): string {
       ? note('the transaction DID land on-chain. Check /positions and /portfolio before retrying.')
       : unsettled
         ? note('it may still land. Check /positions and /portfolio before retrying.')
-        : note('try again. Full details are in the service log.'),
+        : where === 'bot' // caught by nobody, so not even its step is known
+          ? note('check /positions and /portfolio before retrying. Full details are in the service log.')
+          : note('try again. Full details are in the service log.'),
     note(nowWib()),
   ].join('\n');
 }
 
 export function msgProgress(text: string): string {
   return italic(`… ${text}`);
+}
+
+/** A tap that is taking long. It goes again when the tap is done. */
+export function msgStillWorking(): string {
+  return [`⏳ ${bold('STILL WORKING')}`, '', 'This is taking longer than usual. Do not send it again: its own card will say how it ended.'].join('\n');
 }
 
 export function msgCancelled(): string {

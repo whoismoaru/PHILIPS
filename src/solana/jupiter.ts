@@ -13,8 +13,9 @@
  * signs slot 0. Everything this module needs is that one insertion, so the SDK's whole
  * transaction stack would be carried for a memcpy.
  */
-import { highPriorityMicro, broadcastOfficial } from './fees.js';
-
+import { highPriorityMicro } from './fees.js';
+import { land } from './land.js';
+import { encodeBase58 } from './addr.js';
 import { signMessage, type SolKeypair } from './keys.js';
 import { solRpc } from './rpc.js';
 
@@ -99,9 +100,9 @@ export function routeLabel(q: Quote): string {
   return names.length ? [...new Set(names)].join(' → ') : 'Jupiter';
 }
 
-/** Build the swap transaction for this quote, base64. */
-async function buildSwap(q: Quote, userPublicKey: string): Promise<string> {
-  const r = await jup<{ swapTransaction?: string }>('/swap/v1/swap', {
+/** Build the swap transaction for this quote, base64, with the last block height it is good for. */
+async function buildSwap(q: Quote, userPublicKey: string): Promise<{ swapTransaction: string; lastValidBlockHeight: number }> {
+  const r = await jup<{ swapTransaction?: string; lastValidBlockHeight?: number }>('/swap/v1/swap', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -118,7 +119,7 @@ async function buildSwap(q: Quote, userPublicKey: string): Promise<string> {
     }),
   });
   if (!r.swapTransaction) throw new Error('jupiter returned no transaction');
-  return r.swapTransaction;
+  return { swapTransaction: r.swapTransaction, lastValidBlockHeight: r.lastValidBlockHeight ?? Infinity };
 }
 
 /** Insert `signature` into slot 0 of a serialised versioned transaction. */
@@ -135,59 +136,17 @@ export function signTransaction(txBase64: string, kp: SolKeypair): string {
   return out.toString('base64');
 }
 
-/** Broadcast, and wait for the network to accept or reject it. */
-async function sendAndConfirm(signedBase64: string): Promise<string> {
-  const sig = await solRpc<string>('sendTransaction', [
-    signedBase64,
-    // Preflight defaults to 'finalized', ~13s behind: tokens a close just withdrew are not
-    // there yet and the swap fails 0x1788 (insufficient funds) until they finalize.
-    { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed', maxRetries: 3 },
-  ]);
-  broadcastOfficial(signedBase64);
-  // Polled rather than subscribed: one websocket for one confirmation is not worth the
-  // reconnect handling, and 60 seconds covers a congested slot. Checked every 0.5s: a 2s
-  // sleep before every check held each swap up to 2s after it had already landed.
-  const until = Date.now() + 60_000;
-  for (let i = 1; Date.now() < until; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    // Re-broadcast the SAME signed bytes every 2s: a node drops a transaction it could not
-    // forward in time, and the one-shot send let 4oFxQdqm… (23 Sep, 0.01 SOL) vanish without
-    // ever landing. Same signature, so it can land at most once.
-    if (i % 4 === 0) {
-      solRpc('sendTransaction', [signedBase64, { encoding: 'base64', skipPreflight: true, maxRetries: 0 }]).catch(() => {});
-      broadcastOfficial(signedBase64);
-    }
-    const st = await solRpc<{ value: Array<{ confirmationStatus?: string; err?: unknown } | null> }>(
-      'getSignatureStatuses',
-      [[sig], { searchTransactionHistory: true }],
-    ).catch(() => null);
-    const s = st?.value?.[0];
-    if (!s) continue;
-    // An error here is the whole point of waiting. A transaction that lands and FAILS is
-    // not a completed buy, and reporting the signature as success is the same mistake that
-    // untracked a live BSC position on 20 Sep.
-    if (s.err) {
-      console.error(`[sol-swap] ${sig} landed and failed:`, JSON.stringify(s.err));
-      throw new Error(`the swap failed on-chain (${sig})`);
-    }
-    if (s.confirmationStatus === 'confirmed' || s.confirmationStatus === 'finalized') return sig;
-  }
-  console.error(`[sol-swap] ${sig} not confirmed within 60s`);
-  throw new Error(`the swap was sent but not confirmed within 60s (${sig})`);
-}
-
 /** Quote -> transaction -> signature. Returns the confirmed signature. */
 export async function executeSwap(q: Quote, kp: SolKeypair): Promise<string> {
-  for (let i = 0; ; i++) {
-    try {
-      return await sendAndConfirm(signTransaction(await buildSwap(q, kp.publicKey), kp));
-    } catch (e) {
-      // Preflight on a node behind the one Jupiter took the hash from (25 Sep 2026, 00:38).
-      // A rejected preflight forwarded nothing, so a freshly built transaction is safe.
-      if (i < 2 && /blockhash not found/i.test((e as Error).message)) continue;
-      throw e;
-    }
+  const { swapTransaction, lastValidBlockHeight } = await buildSwap(q, kp.publicKey);
+  const base64 = signTransaction(swapTransaction, kp);
+  const signature = encodeBase58(Buffer.from(base64, 'base64').subarray(1, 65));
+  const err = await land({ base64, signature, lastValidBlockHeight }, 'swap');
+  if (err) {
+    console.error(`[sol-swap] ${signature} landed and failed:`, JSON.stringify(err));
+    throw new Error(`the swap failed on-chain (${signature})`);
   }
+  return signature;
 }
 
 /** A wallet's SOL balance, in lamports. */

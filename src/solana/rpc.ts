@@ -26,6 +26,8 @@ export class SolRpcError extends Error {
   constructor(
     readonly method: string,
     message: string,
+    /** The node's own error code. Without one the node gave no answer. */
+    readonly code?: number,
   ) {
     super(message);
     this.name = 'SolRpcError';
@@ -33,16 +35,14 @@ export class SolRpcError extends Error {
 }
 
 /**
- * One JSON-RPC call, with a single retry on a transport failure.
- *
- * Read-only by construction: there is no signer here and no sendTransaction, so a retry
- * can never double-spend. That is what makes retrying safe here and not in retry.ts.
+ * One JSON-RPC call, with a single retry on a transport failure. Sending goes through land.ts,
+ * with `tries` at 1: the answer to a second send says nothing about the first.
  */
-export async function solRpc<T>(method: string, params: unknown[], timeoutMs = 20_000): Promise<T> {
+export async function solRpc<T>(method: string, params: unknown[], timeoutMs = 20_000, tries = 2): Promise<T> {
   const url = rpcUrl();
   if (!url) throw new SolRpcError(method, 'SOLANA_RPC_URL is not set');
-  let lastErr = '';
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let last = new SolRpcError(method, `${method}: not asked`);
+  for (let attempt = 0; attempt < tries; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -53,22 +53,27 @@ export async function solRpc<T>(method: string, params: unknown[], timeoutMs = 2
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
         signal: ctrl.signal,
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // Some providers put the node's answer under an HTTP error.
+        const { error } = (await res.json().catch(() => null)) ?? {};
+        last = new SolRpcError(method, `${method}: HTTP ${res.status}${error?.message ? `: ${error.message}` : ''}`, error?.code);
+        continue;
+      }
       const j = (await res.json()) as { result?: T; error?: { message?: string; code?: number } };
       // Naming the method matters: an endpoint can serve getAccountInfo happily and still
       // refuse getProgramAccounts, and "RPC failed" would hide which half is missing.
-      if (j.error) throw new SolRpcError(method, `${method}: ${j.error.message ?? j.error.code ?? 'error'}`);
+      if (j.error) throw new SolRpcError(method, `${method}: ${j.error.message ?? j.error.code ?? 'error'}`, j.error.code ?? 0);
       if (j.result === undefined) throw new SolRpcError(method, `${method}: empty result`);
       return j.result;
     } catch (e) {
       // A refusal by the node is an answer, not a transport hiccup: retrying cannot change it.
       if (e instanceof SolRpcError) throw e;
-      lastErr = (e as Error).message;
+      last = new SolRpcError(method, `${method}: ${(e as Error).message}`);
     } finally {
       clearTimeout(timer);
     }
   }
-  throw new SolRpcError(method, `${method}: ${lastErr}`);
+  throw last;
 }
 
 /** Raw account data, or null when the account does not exist (closed, or never created). */
