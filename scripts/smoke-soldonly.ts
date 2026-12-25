@@ -78,6 +78,11 @@ for (const kind of KINDS)
     const ca = addToken({ held: 100n * COIN, stable: base === USDT });
     const text = card(await open(kind, ca, base, 40n * COIN).close());
     assert.equal(coins(ca), 100, `${what}: the wallet held 100 and got 40`);
+    // The result is what the 40 sold for and the 0.1 each leg paid out itself.
+    const legs = kind.endsWith('ladder') ? 2 : 1;
+    const journalled = journal.readMine(legs).reduce((sum, e) => sum + Number(ethers.formatEther(e.resultEthWei ?? 0)), 0);
+    for (const [where, result] of [['card', Number(/Received ([\d.,]+)/.exec(text)![1].replace(',', '.'))], ['journal', journalled]] as const)
+      assert.ok(Math.abs(result - (40 + legs / 10)) < 0.001, `${what}: the ${where} says ${result} came back`);
     assert.match(text, base === USDT ? /Swap 1: token → USDT via / : /Swap 1: token → BNB via /, what);
     assert.match(text, /The paired token was swapped/, what);
     assert.doesNotMatch(text, /could not be sold/, what);
