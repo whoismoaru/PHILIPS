@@ -17,7 +17,8 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import { isSolAddress } from './addr.js';
 import { baseOfMint, type SolBase } from './bases.js';
 import { binPrice } from './lbpair.js';
-import { rpcUrl, solRpc } from './rpc.js';
+import { readMint } from './mintSafety.js';
+import { rpcUrl } from './rpc.js';
 
 const req = createRequire(import.meta.url);
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -59,18 +60,10 @@ const decimalsCache = new Map<string, number>();
 export async function mintDecimals(mint: string): Promise<number | null> {
   const hit = decimalsCache.get(mint);
   if (hit !== undefined) return hit;
-  try {
-    const r = await solRpc<{ value?: { data?: { parsed?: { info?: { decimals?: number } } } } }>(
-      'getAccountInfo',
-      [mint, { encoding: 'jsonParsed' }],
-    );
-    const d = r?.value?.data?.parsed?.info?.decimals;
-    if (typeof d !== 'number') return null;
-    decimalsCache.set(mint, d);
-    return d;
-  } catch {
-    return null;
-  }
+  const m = await readMint(mint).catch(() => null);
+  if (!m) return null;
+  decimalsCache.set(mint, m.decimals);
+  return m.decimals;
 }
 
 /** Every DLMM position this wallet owns. Empty when it holds none. */

@@ -103,16 +103,47 @@ Token stats come from GMGN, with GeckoTerminal as the fallback. Pools come from
 GeckoTerminal. When a v4 pool's key is not known to any API, the bot reads it from the
 pool's creation event on-chain.
 
+### What gets a token blocked
+
+Every pasted token is checked before its card appears. When one fails, the card says
+**BLOCKED: HIGH RISK** and why, and every way to buy the token or open an LP with it is
+off, including the buttons on older cards and limit entries. There is no override. Selling
+it and closing a position you already have always stay possible.
+
+**On BSC**, a token is blocked when:
+
+- **a test sell fails.** The bot simulates buying a little and selling it back in the
+  token's deepest pool. Nothing is signed or sent.
+- **GMGN or GoPlus reports it as a honeypot.**
+- **its buy or sell tax is above 10%.** Above 5% the card warns.
+- **its deepest pool holds less than $2,000.**
+- **it had more than 20 buys in 24 hours and not one sell.**
+
+The test sell is strict: a token that refuses to be sold by a contract, or in the same
+block it was bought in, is blocked too. It covers PancakeSwap v2 and v3 and Uniswap v3. A
+token that trades only in v4 pools is left to GMGN and GoPlus. When no source can tell
+whether a token can be sold again, the card warns and the buttons stay.
+
+**On Solana**, the bot reads what the token lets its creator do. It is blocked when:
+
+- **it cannot be sold now**: it is not transferable, its transfers are paused, or new
+  holders start out frozen.
+- **every transfer costs more than 10%.**
+- **its creator can freeze your tokens, take them, or stop a transfer.** Issuers of
+  stablecoins and tokenized stocks keep these powers too, so a token Jupiter lists as
+  verified gets a warning instead of a block.
+
+When the token cannot be read, nothing is bought until it can be.
+
 ---
 
 ## Opening a position
 
 Tap a pool on the token card.
 
-**The bot screens the token first** (BSC). It checks whether the contract is verified,
-how concentrated the holders are, how deep the liquidity is, how old the pool is, and it
-simulates a sell to catch honeypots. The card tells you what it found. A token that fails
-the hard checks stops the flow, and there is no button to override that.
+A [blocked token](#what-gets-a-token-blocked) stops here. For the full audit of a BSC token
+(is the contract verified, how concentrated are the holders, how old is the pool), type
+`/buy` followed by its address.
 
 **Pick a range**: `-10%`, `-30%`, `-50%`, `-70%` or `-90%` below the current price. Every
 position here is single-sided from the top: you deposit the base (BNB, SOL or

@@ -16,10 +16,10 @@ import { lifiQuoteOut, swapViaLifi } from './lifi.js';
 
 // The struct shape follows the chain: PancakeSwap (the original v3 SwapRouter) takes a
 // `deadline`, Uniswap's SwapRouter02 does not. The wrong shape reverts with no data.
-const ROUTER_ABI = [
+export const ROUTER_ABI = [
   'function exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)',
 ];
-const ROUTER_ABI_DEADLINE = [
+export const ROUTER_ABI_DEADLINE = [
   'function exactInputSingle((address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 deadline,uint256 amountIn,uint256 amountOutMinimum,uint160 sqrtPriceLimitX96)) payable returns (uint256 amountOut)',
 ];
 const QUOTER_ABI = [
@@ -61,8 +61,9 @@ const LIFI_TIMEOUT_MS = 12_000;
  * which no aggregator indexes yet. WIRED (27 Sep 2026) sold through a thin v3 USDT pool for
  * 71.10 USDT while v2 via WBNB paid ~78.3.
  */
-const V2_ROUTER: Record<string, string> = { bsc: '0x10ED43C718714eb63d5aA57B78B54704E256024E' };
-const V2_ABI = [
+export const V2_ROUTER: Record<string, string> = { bsc: '0x10ED43C718714eb63d5aA57B78B54704E256024E' };
+export const V2_FACTORY: Record<string, string> = { bsc: '0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73' };
+export const V2_ABI = [
   'function getAmountsOut(uint256,address[]) view returns (uint256[])',
   'function swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)',
 ];

@@ -7,87 +7,8 @@ import { insightxMetrics, type InsightXMetrics } from './insightx.js';
 import { goplusInfo, type GoPlusInfo } from './goplus.js';
 import { decodeHookFlags } from './hookflags.js';
 import { pricedPair } from './explore.js';
-
-const QUOTER_ABI = [
-  'function quoteExactInputSingle((address tokenIn,address tokenOut,uint256 amountIn,uint24 fee,uint160 sqrtPriceLimitX96)) returns (uint256 amountOut,uint160,uint32,uint256)',
-];
-const BAL_ABI = ['function balanceOf(address) view returns (uint256)'];
-const FEE_TIERS = [100, 500, 2500, 3000, 10000]; // Uniswap and PancakeSwap combined; pools that do not exist are skipped
-type SellStatus = 'ok' | 'blocked' | 'costly' | 'unknown';
-
-/**
- * Simulate the SELL PATH (exit liquidity) before providing LP: a Quoter round-trip
- * (base -> token -> base) through the deepest base pool. Catches a missing sell path
- * (a sell that reverts means the token cannot be sold) and a ruinously expensive one
- * (thin liquidity). Same pattern other bots use: buy-then-sell via Quoter, revert
- * means blocked.
- * NOTE: the Quoter computes pool maths, it does NOT execute token transfers — pure
- * sell-tax and transfer-block tokens are not always caught (a stateOverride upgrade
- * would fix that). Read-only and fails open: an error becomes 'unknown', never a block.
- */
-async function simulateSellPath(
-  tokenAddress: string,
-  ctx: ChainCtx,
-): Promise<{ status: SellStatus; flag: Flag | null }> {
-  try {
-    // The deepest base pool for this token.
-    type Cand = { baseAddr: string; decimals: number; fee: number; reserve: bigint };
-    // Every (base x fee) checked at once, so the deepest pool is found without a serial loop.
-    const cands = await Promise.all(
-      basesFor(ctx).flatMap((base) => {
-        const baseC = new ethers.Contract(base.address, BAL_ABI, ctx.provider);
-        return FEE_TIERS.map(async (fee): Promise<Cand | null> => {
-          const pool: string = await ctx.factory.getPool(base.address, tokenAddress, fee);
-          if (!pool || pool === ethers.ZeroAddress) return null;
-          const reserve: bigint = await baseC.balanceOf(pool);
-          return { baseAddr: base.address, decimals: base.decimals, fee, reserve };
-        });
-      }),
-    );
-    let best: Cand | null = null;
-    for (const c of cands) if (c && (!best || c.reserve > best.reserve)) best = c;
-    if (!best || best.reserve === 0n) return { status: 'unknown', flag: null };
-
-    const quoter = new ethers.Contract(ctx.quoterAddress, QUOTER_ABI, ctx.provider);
-    // A probe small relative to the pool, to avoid inventing price impact.
-    const probe = best.decimals >= 18 ? '0.01' : '10';
-    const baseIn = ethers.parseUnits(probe, best.decimals);
-
-    let tokenOut: bigint;
-    try {
-      const q = await quoter.quoteExactInputSingle.staticCall({
-        tokenIn: best.baseAddr, tokenOut: tokenAddress, amountIn: baseIn, fee: best.fee, sqrtPriceLimitX96: 0n,
-      });
-      tokenOut = BigInt(q[0]);
-    } catch {
-      return { status: 'unknown', flag: null }; // a failed BUY quote must not block
-    }
-    if (tokenOut === 0n) return { status: 'unknown', flag: null };
-
-    let baseBack: bigint;
-    try {
-      const q = await quoter.quoteExactInputSingle.staticCall({
-        tokenIn: tokenAddress, tokenOut: best.baseAddr, amountIn: tokenOut, fee: best.fee, sqrtPriceLimitX96: 0n,
-      });
-      baseBack = BigInt(q[0]);
-    } catch {
-      return { status: 'blocked', flag: { level: 'BAHAYA', msg: 'Sell simulation reverted: this token may be unsellable' } };
-    }
-    if (baseBack === 0n)
-      return { status: 'blocked', flag: { level: 'BAHAYA', msg: 'Sell simulation returned 0: no exit route' } };
-
-    const loss = 1 - Number(baseBack) / Number(baseIn);
-    const feeRoundtrip = (2 * best.fee) / 1_000_000; // 3000 → 0.006
-    if (loss > Math.max(0.2, feeRoundtrip * 4))
-      return {
-        status: 'costly',
-        flag: { level: 'HATI-HATI', msg: `Round-trip loss ~${(loss * 100).toFixed(0)}% — thin liquidity` },
-      };
-    return { status: 'ok', flag: null };
-  } catch {
-    return { status: 'unknown', flag: null }; // fail-open
-  }
-}
+import { TAX_MAX_PCT, TAX_WARN_PCT } from './tradeLimit.js';
+import { testSell, type SellStatus } from './sellTest.js';
 
 /**
  * Anti-anomaly token screening before providing LP.
@@ -98,7 +19,12 @@ async function simulateSellPath(
 const DEXSCREENER = 'https://api.dexscreener.com/latest/dex/tokens';
 
 type Level = 'BAHAYA' | 'HATI-HATI' | 'INFO';
-export type Flag = { level: Level; msg: string };
+export type Flag = {
+  level: Level;
+  msg: string;
+  /** Costs money on the way out, so the CA card prints it too. The rest stays in the audit. */
+  onCard?: boolean;
+};
 
 export type ScreenResult = {
   ok: boolean;
@@ -119,7 +45,9 @@ export type ScreenResult = {
   gmgn: GmgnExtra | null; // gap filler from GMGN; null means it was not called, or it failed
   insightx: InsightXMetrics | null; // InsightX holder clusters; null means the chain is unsupported, or it failed
   goplus: GoPlusInfo | null; // holders, verification, proxy; null means it failed
-  sellPath: SellStatus; // a simulated sell path, to test exit liquidity
+  sellPath: SellStatus; // the test sell (sellTest.ts): did the token really sell back
+  buyTaxPct: number | null; // the HIGHEST reading of the test sell, GMGN and GoPlus; null means none could read it
+  sellTaxPct: number | null;
   flags: Flag[];
   verdict: 'AMAN' | 'HATI-HATI' | 'BAHAYA';
 };
@@ -164,6 +92,18 @@ async function fetchJson(url: string): Promise<any | null> {
   }
 }
 
+/** Below this a token's market is too thin to get out of; the second figure only earns a warning. */
+const THIN_USD = 2_000;
+const LOW_USD = 20_000;
+
+const highest = (...pcts: Array<number | null | undefined>): number | null => {
+  const read = pcts.filter((n): n is number => typeof n === 'number');
+  return read.length ? Math.max(...read) : null;
+};
+
+/** Why a token is blocked: its BAHAYA flags in words. Empty when it is not. */
+export const dangersOf = (s: ScreenResult): string[] => s.flags.filter((f) => f.level === 'BAHAYA').map((f) => f.msg);
+
 function worst(flags: Flag[]): ScreenResult['verdict'] {
   if (flags.some((f) => f.level === 'BAHAYA')) return 'BAHAYA';
   if (flags.some((f) => f.level === 'HATI-HATI')) return 'HATI-HATI';
@@ -189,23 +129,48 @@ async function readRenounced(addr: string, ctx: ChainCtx): Promise<boolean | nul
   return null; // there is no readable owner()
 }
 
+/**
+ * @param pools the token's pools as the caller already loads them, so that the liquidity flags
+ *   describe the whole market and not only the pair DexScreener happens to list. Null: not read.
+ */
 export async function screenToken(
   tokenAddress: string,
   ctx: ChainCtx = getChain(),
+  pools?: Promise<Array<{ tvlUsd: number }> | null>,
 ): Promise<ScreenResult> {
   const addr = ethers.getAddress(tokenAddress);
   const flags: Flag[] = [];
 
-  // Fire every request at once, including the on-chain sell-path simulation.
-  const [dex, sell, renounced, gmgn, insightx, goplus] = await Promise.all([
+  // Fire every request at once, including the simulated sale.
+  const [dex, sell, renounced, gmgn, insightx, goplus, known] = await Promise.all([
     fetchJson(`${DEXSCREENER}/${addr}`),
-    simulateSellPath(addr, ctx),
+    testSell(addr, ctx),
     readRenounced(addr, ctx),
     gmgnExtra(addr, ctx.key).catch(() => null), // fail-open: data tambahan
     insightxMetrics(addr, ctx.key).catch(() => null), // fail-open: klaster holder
     goplusInfo(addr, ctx.key).catch(() => null), // fail-open
+    pools ? pools.catch(() => null) : null,
   ]);
-  if (sell.flag) flags.push(sell.flag);
+
+  // --- Can it be sold again? Any ONE source saying no is enough ---
+  // The sources see different things: the test sell sees this moment, from one address and in one
+  // pool; GMGN and GoPlus read the contract. A clean answer from one never cancels a warning
+  // from another.
+  if (sell.status === 'blocked')
+    flags.push({ level: 'BAHAYA', msg: 'Test sell failed: the token can be bought but not sold back' });
+  else if (sell.status === 'costly')
+    flags.push({ level: 'HATI-HATI', msg: `Round-trip loss ~${(sell.lossPct ?? 0).toFixed(0)}% — thin liquidity`, onCard: true });
+  const reporters = [gmgn?.honeypot && 'GMGN', goplus?.honeypot && 'GoPlus'].filter(Boolean);
+  if (reporters.length) flags.push({ level: 'BAHAYA', msg: `Reported as a honeypot by ${reporters.join(' and ')}` });
+  // Silence from all three is not a pass, and nothing else on the CA card would show it.
+  else if (sell.status === 'unknown' && gmgn?.honeypot == null && goplus?.honeypot == null)
+    flags.push({ level: 'HATI-HATI', msg: 'No source could tell whether it can be sold again', onCard: true });
+
+  const buyTaxPct = highest(sell.buyTaxPct, gmgn?.buyTaxPct, goplus?.buyTaxPct);
+  const sellTaxPct = highest(sell.sellTaxPct, gmgn?.sellTaxPct, goplus?.sellTaxPct);
+  for (const [side, tax] of [['Buy', buyTaxPct], ['Sell', sellTaxPct]] as const)
+    if (tax !== null && tax > TAX_WARN_PCT)
+      flags.push({ level: tax > TAX_MAX_PCT ? 'BAHAYA' : 'HATI-HATI', msg: `${side} tax is ${Number(tax.toFixed(1))}%`, onCard: true });
 
   const dexBase = (dex?.pairs ?? []).find(
     (p: any) => p.chainId === ctx.dexKey && (p.baseToken?.address || '').toLowerCase() === addr.toLowerCase(),
@@ -264,22 +229,31 @@ export async function screenToken(
     marketCapUsd = pb?.marketCap ?? pb?.fdv ?? null;
     if (p.pairCreatedAt) pairAgeHours = (Date.now() - p.pairCreatedAt) / 3_600_000;
 
-    if (liquidityUsd !== null && liquidityUsd < 2000)
-      flags.push({ level: 'BAHAYA', msg: `Very thin liquidity ($${Math.round(liquidityUsd)})` });
-    else if (liquidityUsd !== null && liquidityUsd < 20000)
-      flags.push({ level: 'HATI-HATI', msg: `Low liquidity ($${Math.round(liquidityUsd)})` });
+    // DexScreener sometimes lists nothing but a dust pair of a token whose money sits in pools it
+    // does not know ($GPU, 23 Sep 2026: a $0.03 pair, with $29K in v4). What it says about age and
+    // trades is then true of that pair alone, so it counts only while its pair holds a real share.
+    const poolTvl = (known ?? []).reduce((sum, x) => sum + x.tvlUsd, 0);
+    if ((liquidityUsd ?? 0) >= poolTvl * 0.1) {
+      if (pairAgeHours !== null && pairAgeHours < 24)
+        flags.push({ level: 'HATI-HATI', msg: `Pool is very new (${pairAgeHours.toFixed(0)}h old)` });
 
-    if (pairAgeHours !== null && pairAgeHours < 24)
-      flags.push({ level: 'HATI-HATI', msg: `Pool is very new (${pairAgeHours.toFixed(0)}h old)` });
+      if (buys24h !== null && sells24h !== null && buys24h > 20 && sells24h === 0)
+        flags.push({ level: 'BAHAYA', msg: 'Many buys but almost no sells: possible honeypot' });
 
-    if (buys24h !== null && sells24h !== null && buys24h > 20 && sells24h === 0)
-      flags.push({ level: 'BAHAYA', msg: 'Many buys but almost no sells: possible honeypot' });
-
-    if (volume24h !== null && volume24h < 1000)
-      flags.push({ level: 'HATI-HATI', msg: 'Almost no trades in the last 24h' });
-  } else {
+      if (volume24h !== null && volume24h < 1000)
+        flags.push({ level: 'HATI-HATI', msg: 'Almost no trades in the last 24h' });
+    }
+  } else if (!known?.length) {
     flags.push({ level: 'HATI-HATI', msg: 'No market or liquidity data on DexScreener' });
   }
+
+  // The deepest pool ANY source knows: that is what there is to get out through. With the pool
+  // list unread, DexScreener may be describing a stray pair, so a thin one is then only a warning.
+  const deepest = highest(liquidityUsd, ...(known ?? []).map((x) => x.tvlUsd));
+  if (deepest !== null && deepest < THIN_USD)
+    flags.push({ level: known ? 'BAHAYA' : 'HATI-HATI', msg: `Very thin liquidity ($${Math.round(deepest)})` });
+  else if (deepest !== null && deepest < LOW_USD)
+    flags.push({ level: 'HATI-HATI', msg: `Low liquidity ($${Math.round(deepest)})` });
 
   // Top-10 wallet concentration, from GMGN. The 50% threshold means CAUTION: LP is still
   // allowed, the verdict just drops to "SAFE TO LP (Moderate Risk)" so the decision stays
@@ -300,7 +274,7 @@ export async function screenToken(
   const takTerbaca = [
     top10Concentration === null && 'holder concentration',
     verified === null && 'contract verification',
-    (gmgn?.buyTaxPct ?? null) === null && 'buy/sell tax',
+    buyTaxPct === null && sellTaxPct === null && 'buy/sell tax',
     (gmgn?.lpLockedPct ?? null) === null && 'liquidity lock',
   ].filter(Boolean) as string[];
   if (takTerbaca.length >= 3) {
@@ -309,6 +283,11 @@ export async function screenToken(
       msg: `${takTerbaca.length} safety checks unreadable (${takTerbaca.slice(0, 2).join(', ')}…), not verified as safe`,
     });
   }
+
+  // BNB and USDT are what everything here is paid in: rules made for a stranger's token do not
+  // get to stop the bot from holding its own money.
+  const isBase = basesFor(ctx).some((b) => b.address.toLowerCase() === addr.toLowerCase());
+  if (isBase) flags.length = 0;
 
   return {
     ok: true,
@@ -330,6 +309,8 @@ export async function screenToken(
     insightx,
     goplus,
     sellPath: sell.status,
+    buyTaxPct,
+    sellTaxPct,
     flags,
     verdict: worst(flags),
   };
@@ -457,25 +438,21 @@ export function formatScreen(
   const gp = s.goplus; // penambal BSC
   const symUp = s.symbol.toUpperCase().replace(/^\$+/, '');
 
-  // NoHoneypot: PHILIPS's own sell-path simulation is trusted more (on-chain, live);
-  // GMGN is used only when the simulation gives no answer.
+  // One "honeypot" from any source fails the row. A pass needs a sale that really went through,
+  // or a source that read the contract and says it can be sold.
   const sellable =
-    s.sellPath === 'ok'
-      ? true
-      : s.sellPath === 'blocked'
-        ? false
-        : g?.honeypot != null
-          ? !g.honeypot
-          : gp?.honeypot == null
-            ? null
-            : !gp.honeypot;
+    s.sellPath === 'blocked' || g?.honeypot || gp?.honeypot
+      ? false
+      : s.sellPath === 'ok' || s.sellPath === 'costly' || g?.honeypot === false || gp?.honeypot === false
+        ? true
+        : null;
 
   const top10 = g?.top10Pct ?? null;
   const top10Line =
     top10 === null ? UNK : `${pct(top10)} ${top10 >= 50 ? '🔴 (high whale risk)' : top10 >= 20 ? '⚠️ (moderate whale risk)' : '✅'}`;
   const verified = s.verified !== null ? s.verified : (g?.openSource ?? gp?.verified ?? null);
   const renounced = s.renounced !== null ? s.renounced : (g?.renounced ?? gp?.renounced ?? null);
-  const taxLine = (n: number | null): string => (n === null ? UNK : `${Number(n.toFixed(1))}% ${n <= 5 ? '✅' : n <= 10 ? '⚠️' : '🔴'}`);
+  const taxLine = (n: number | null): string => (n === null ? UNK : `${Number(n.toFixed(1))}% ${n <= TAX_WARN_PCT ? '✅' : n <= TAX_MAX_PCT ? '⚠️' : '🔴'}`);
   const lpLocked = g?.lpLockedPct ?? null;
   const burnt = g?.burntPct ?? null;
 
@@ -524,9 +501,7 @@ export function formatScreen(
           ? `burned ${pct(burnt)} · locked ${pct(lpLocked)} ⚠️`
           : UNK;
 
-  const buyTax = g?.buyTaxPct ?? gp?.buyTaxPct ?? null;
-  const sellTax = g?.sellTaxPct ?? gp?.sellTaxPct ?? null;
-  const taxPair = buyTax === null && sellTax === null ? UNK : `${taxLine(buyTax)} / ${taxLine(sellTax)}`;
+  const taxPair = s.buyTaxPct === null && s.sellTaxPct === null ? UNK : `${taxLine(s.buyTaxPct)} / ${taxLine(s.sellTaxPct)}`;
 
   const dev = g?.devPct ?? gp?.creatorPct ?? null;
   const snipers = g?.sniperCount ?? null;
@@ -616,7 +591,7 @@ export function formatScreen(
 
   // The verdict line was REMOVED at the owner's request (28 Aug 2026): the card now
   // presents figures and leaves the judgement to the reader. `s.verdict` itself is
-  // STILL computed and still used by the /add flow to BLOCK tokens judged dangerous —
+  // STILL computed, and BLOCKS a token judged dangerous on every buy and LP button —
   // what went away is the display, not the guard.
 
   if (opts?.ca) out.push('', `CA : ${code(opts.ca)}`);
