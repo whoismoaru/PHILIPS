@@ -76,6 +76,8 @@ const cache = new Map<string, { t: number; v: GmgnExtra }>();
  * `bustGmgnCache`), so a longer TTL never blocks a deliberate re-read.
  */
 const TTL = 15 * 60_000;
+/** How long a missing answer is remembered. */
+const MISS_TTL = 60_000;
 
 /** Drop one token's cached answer, so Refresh really re-reads. */
 export function bustGmgnCache(addr: string): void {
@@ -145,10 +147,32 @@ export async function gmgnPrice(ca: string, chainKey: string): Promise<{ priceUs
 
 /** GMGN ratios arrive as 0..1 ("0.1672"); the card wants percentages. */
 const ratioToPct = (v: unknown): number | null => {
+  // An empty field means "not known". Number('') is 0, which would print an unread tax as "0%".
+  if (v == null || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n * 100 : null;
 };
-const boolOf = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
+/**
+ * A yes/no field. GMGN documents these as the strings "yes", "no" and "unknown" (or empty),
+ * and has sent plain booleans as well. Reading only one of the two shapes turns a "yes" to
+ * is_honeypot into "no answer" without a sound, so both are read.
+ */
+const boolOf = (v: unknown): boolean | null => {
+  const t = String(v ?? '').toLowerCase();
+  return t === 'yes' || t === 'true' || t === '1' ? true : t === 'no' || t === 'false' || t === '0' ? false : null;
+};
+
+/** What `token security` says about the contract. Exported so the reading can be tested without a call. */
+export function securityOf(sec: any): Pick<GmgnExtra, 'buyTaxPct' | 'sellTaxPct' | 'honeypot' | 'renounced' | 'openSource' | 'top10Pct'> {
+  return {
+    buyTaxPct: ratioToPct(sec.buy_tax),
+    sellTaxPct: ratioToPct(sec.sell_tax),
+    honeypot: boolOf(sec.is_honeypot),
+    renounced: boolOf(sec.is_renounced ?? sec.owner_renounced),
+    openSource: boolOf(sec.is_open_source ?? sec.open_source),
+    top10Pct: ratioToPct(sec.top_10_holder_rate),
+  };
+}
 
 /**
  * Holder tags rolled up into the four figures the audit card shows.
@@ -201,12 +225,7 @@ export async function gmgnExtra(ca: string, chainKey: string): Promise<GmgnExtra
   const out: GmgnExtra = { ...EMPTY };
 
   if (sec) {
-    out.buyTaxPct = ratioToPct(sec.buy_tax);
-    out.sellTaxPct = ratioToPct(sec.sell_tax);
-    out.honeypot = boolOf(sec.is_honeypot);
-    out.renounced = boolOf(sec.is_renounced);
-    out.openSource = boolOf(sec.is_open_source);
-    out.top10Pct = ratioToPct(sec.top_10_holder_rate);
+    Object.assign(out, securityOf(sec));
     // privileges/flags may hold strings or objects, so take whatever reads as a name. An
     // empty array is an ANSWER ("no privileges"), not "unknown".
     const names = [...(sec.privileges ?? []), ...(sec.flags ?? [])]
@@ -234,7 +253,9 @@ export async function gmgnExtra(ca: string, chainKey: string): Promise<GmgnExtra
     Object.assign(out, tagStats(list));
   }
 
-  cache.set(key, { t: Date.now(), v: out });
+  // No security answer (a timeout, a rate limit) is kept for a minute, not a quarter of an hour:
+  // it is what says whether the token can be sold, and the next look should ask again.
+  cache.set(key, { t: sec ? Date.now() : Date.now() - TTL + MISS_TTL, v: out });
   return out;
 }
 

@@ -27,8 +27,8 @@ import { solRpc } from './rpc.js';
  */
 // Read on each call, so the key is picked up however late .env is loaded.
 const jupHosts = (): Array<{ url: string; headers: Record<string, string> }> => [
-  ...(process.env.JUP_API_KEY ? [{ url: 'https://api.jup.ag/swap/v1', headers: { 'x-api-key': process.env.JUP_API_KEY } }] : []),
-  { url: 'https://lite-api.jup.ag/swap/v1', headers: {} },
+  ...(process.env.JUP_API_KEY ? [{ url: 'https://api.jup.ag', headers: { 'x-api-key': process.env.JUP_API_KEY } }] : []),
+  { url: 'https://lite-api.jup.ag', headers: {} },
 ];
 export const WSOL = 'So11111111111111111111111111111111111111112';
 /** Lamports per SOL. */
@@ -84,7 +84,13 @@ export function quote(inputMint: string, outputMint: string, amount: bigint, sli
     slippageBps: String(slippageBps),
   });
   if (excludeDexes) q.set('excludeDexes', excludeDexes);
-  return jup<Quote>(`/quote?${q}`);
+  return jup<Quote>(`/swap/v1/quote?${q}`);
+}
+
+/** Whether Jupiter lists this token as verified. Null when its list could not be read. */
+export async function isVerified(mint: string): Promise<boolean | null> {
+  const r = await jup<Array<{ id?: string; isVerified?: boolean | null }>>(`/tokens/v2/search?query=${mint}`).catch(() => null);
+  return Array.isArray(r) ? r.some((t) => t.id === mint && t.isVerified === true) : null;
 }
 
 /** The route's venues, for the confirm card. */
@@ -95,7 +101,7 @@ export function routeLabel(q: Quote): string {
 
 /** Build the swap transaction for this quote, base64. */
 async function buildSwap(q: Quote, userPublicKey: string): Promise<string> {
-  const r = await jup<{ swapTransaction?: string }>('/swap', {
+  const r = await jup<{ swapTransaction?: string }>('/swap/v1/swap', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

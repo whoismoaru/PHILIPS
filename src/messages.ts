@@ -325,7 +325,10 @@ export function msgAddHowTo(): string {
   ].join('\n');
 }
 
-/** The "How it Works" card — static explanation, opened from a button on /start. */
+/** A refusal must never read as "you are stuck": the way out stays open whatever the check says. */
+const EXIT_STAYS = 'Selling it and closing a position you already have still work.';
+
+/** What every buy and LP button answers for a token that failed the safety check. */
 export function msgHighRiskBlocked(reasons: string[]): string {
   const out = [
     `🚫 ${bold('Blocked: High-Risk Token')}`,
@@ -334,12 +337,7 @@ export function msgHighRiskBlocked(reasons: string[]): string {
   ];
   for (const r of reasons.slice(0, 5)) out.push(`• ${esc(r)}`);
   if (!reasons.length) out.push('• audit verdict: HIGH RISK');
-  out.push(
-    '',
-    'To protect your funds, Single-Side LP is disabled for this contract. Pick another token.',
-    '',
-    note('the full audit is in the card above.'),
-  );
+  out.push('', `To protect your funds, buying it and opening an LP with it are both off. ${EXIT_STAYS}`);
   return out.join('\n');
 }
 
@@ -358,13 +356,14 @@ export function msgSecretLeakWarning(): string {
   ].join('\n');
 }
 
+/** The "How it Works" card — static explanation, opened from a button on /start. */
 export function msgHowItWorks(): string {
   return [
     `📖 ${bold('How PHILIPS Works')}`,
     '',
     `1️⃣ ${bold('Connect your wallet')} — import it from /settings. The key is stored encrypted on this bot's server so PHILIPS can sign transactions for you.`,
     '',
-    `2️⃣ ${bold('Pick a token')} — paste a contract address (CA) straight into the chat. Every token is audited first: honeypot, buy/sell tax, locked liquidity, holder spread.`,
+    `2️⃣ ${bold('Pick a token')} — paste a contract address (CA) straight into the chat. Every token is checked first: on BSC a test sell and the buy/sell tax, on Solana whether its creator can freeze, take or mint tokens.`,
     '',
     `3️⃣ ${bold('Open a single-side LP')} — paste the token's contract address into the chat. You deposit only one token; the position works like a passive limit order that keeps earning fees while it waits for your price.`,
     '',
@@ -1560,6 +1559,8 @@ export function msgSolToken(opts: {
   feeLabel?: string;
   /** Replaces the default second line of each pool (the EVM card's own layout). */
   poolLine?: (p: { tvl: string; vol: string; feeTvl: string; bin?: string }) => string;
+  /** What the safety check found. A danger also explains why the buy and pool buttons are missing. */
+  alert?: { danger: boolean; lines: string[] };
 }): string {
   const out: string[] = [];
   // bold() and italic() escape their own argument. Wrapping esc() around them turns
@@ -1574,6 +1575,12 @@ export function msgSolToken(opts: {
     out.push(`${i === opts.rows.length - 1 ? '\u2514' : '\u251C'} ${esc(k)}: ${esc(v)}`);
   });
   out.push('');
+  if (opts.alert?.lines.length) {
+    out.push(opts.alert.danger ? `🚫 ${bold('BLOCKED: HIGH RISK')}` : `⚠️ ${bold('CAUTION')}`);
+    for (const l of opts.alert.lines) out.push(`• ${esc(l)}`);
+    if (opts.alert.danger) out.push(note(`buying and opening an LP are off for this token. ${EXIT_STAYS}`));
+    out.push('');
+  }
 
   if (opts.pools.length > 0) {
     out.push(opts.poolTitle ? opts.poolTitle : `${bold('DLMM Pools')} :`);

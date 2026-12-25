@@ -25,6 +25,7 @@ import { chainOf } from './retiredChains.js';
 import { isSolAddress } from './solana/addr.js';
 import { solTokenView } from './solana/pools.js';
 import { solPositions, mintDecimals, type SolPosition } from './solana/positions.js';
+import { mintRisk } from './solana/mintSafety.js';
 import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
@@ -74,7 +75,7 @@ import { tickAtRatio } from './lpmath.js';
 import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closePositionV4, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, openPositionV4, planLadderV4, openLadderV4, closeLadderV4, V4_UNPROTECTED_NOTE, v4BaseSymbol, v4BaseDecimals, currentTickV4, getPoolKeyV4, resolvePoolKeyV4, poolHealthV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
-import { screenToken, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
+import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
 import { swapTokenToEthRobust, swapTokenToStableRobust, NATIVE, SLIP_MAX_PCT } from './relay.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
@@ -353,6 +354,20 @@ const flows = new Map<number, AddFlow>();
  */
 type Hub = { ca: string; chainKey: string; text: string; kb: any; sym: string; dec: number; screenText: string; bahaya: boolean; reasons: string[]; failed: boolean; pools?: explore.TokenPool[] };
 const hubs = new Map<number, Hub>();
+
+/**
+ * The answer of every buy and LP button for a token the screening judged dangerous. A card and
+ * not a toast: a limit order reads the last card back to say why it did not open.
+ */
+const refuseRisky = (ctx: any, reasons: string[] = []): Promise<unknown> => ctx.reply(msg.msgHighRiskBlocked(reasons), html);
+
+/** The pool list a token's card and its screening share: GeckoTerminal's, or Krystal's when that does not answer. Null when neither did. */
+const poolsOr = async (gecko: Promise<explore.TokenPool[] | null>, krystalToo: () => Promise<explore.TokenPool[]>): Promise<explore.TokenPool[] | null> => {
+  const g = await gecko.catch(() => null);
+  if (g) return g;
+  const k = await krystalToo().catch(() => []);
+  return k.length ? k : null;
+};
 
 // Every piece of per-user state is registered with the central cleaner. The text
 // handler picks its destination by static priority, so a stale flow can swallow an
@@ -2727,13 +2742,15 @@ async function continueAddlp(
     prog,
     msg.msgProgress(pre ? 'finding pools…' : `auditing token & finding pools on ${cc.label}…`),
   );
+  // GeckoTerminal: the most complete index (23 Sep 2026: every $GPU v4 pool, where
+  // Krystal's list named 4 of ~17). Its v4 pools carry a poolKey verified by keccak.
+  const gecko = geckoPools(cc, token);
+  const kry = krystal.krystalPools(cc, token);
   const [screened, found, krystalFound, geckoFound] = await Promise.allSettled([
-    pre ? Promise.resolve(null) : screenToken(token, cc),
+    pre ? Promise.resolve(null) : screenToken(token, cc, poolsOr(gecko, () => kry)),
     explore.poolsForToken(cc, token),
-    krystal.krystalPools(cc, token),
-    // GeckoTerminal: the most complete index (23 Sep 2026: every $GPU v4 pool, where
-    // Krystal's list named 4 of ~17). Its v4 pools carry a poolKey verified by keccak.
-    geckoPools(cc, token),
+    kry,
+    gecko,
   ]);
 
   let screenBahaya = pre?.bahaya ?? false;
@@ -2742,7 +2759,7 @@ async function continueAddlp(
   if (!pre) {
     if (screened.status === 'fulfilled' && screened.value) {
       screenBahaya = screened.value.verdict === 'BAHAYA';
-      bahayaReasons = screened.value.flags.filter((f) => f.level === 'BAHAYA').map((f) => f.msg);
+      bahayaReasons = dangersOf(screened.value);
       await ctx.reply(formatScreen(screened.value, { ca: token, chainLabel: cc.label }), html); // the screening card is its own message
     } else {
       screenFailed = true; // verification failed, so the warning travels on to the plan preview
@@ -2954,6 +2971,10 @@ bot.action(/^hp:(\d)$/, async (ctx) => {
   const h = hubs.get(ctx.from!.id);
   const sel = h?.pools?.[Number(ctx.match[1])];
   if (!h || !sel) return ctx.answerCbQuery('Expired. Paste the CA again.');
+  if (h.bahaya) {
+    await ctx.answerCbQuery();
+    return refuseRisky(ctx, h.reasons);
+  }
   const cc = getChain(h.chainKey);
   if (sel.protocol === 'v4') {
     if (!sel.poolKey) return ctx.answerCbQuery('This pool could not be verified, so it cannot be opened.', { show_alert: true });
@@ -3160,6 +3181,11 @@ bot.action('back:amount', async (ctx) => {
  */
 async function execAdd(ctx: any) {
   const flow = getFlow(ctx);
+  // The last gate before the money, whichever way the flow got here.
+  if (flow?.screenBahaya) {
+    flows.delete(ctx.from!.id);
+    return refuseRisky(ctx);
+  }
   // --- v4 LADDER path (batched modifyLiquidities: N legs in 1 atomic tx) ---
   if (flow?.selected?.protocol === 'v4' && flow.shape === 'bidask' && (flow.legs ?? 1) > 1) {
     if (!flow.ethAmount || flow.rangePct === undefined || !flow.v4LadderLegs?.length)
@@ -3591,6 +3617,7 @@ type TSwapFlow = {
   chainOptions?: string[];       // /buy: the candidate chains, when a token exists on more than one supported chain
   screenText?: string;           // /buy: the Detail+Safety card, cached so Back does not rescan
   screenBahaya?: boolean;        // /buy: verdict screening = BAHAYA
+  screenReasons?: string[];      // /buy: why, for the card that refuses it
   previewBack?: string;          // the Back button's action on the Preview and Confirm cards
   sellList?: SellHolding[];      // /sell: the tokens held, indexed by button
   sellMultiChain?: boolean;      // /sell: the holdings span more than one chain, so each row names its chain
@@ -3689,10 +3716,12 @@ async function buySafetyStep(ctx: any, flow: TSwapFlow, prog: { message_id: numb
   if (flow.screenText === undefined) {
     prog = await editProgress(ctx, prog, msg.msgProgress(`auditing token on ${cc.label}…`));
     try {
-      const s = await screenToken(flow.token!, cc);
+      const gecko = geckoPools(cc, flow.token!, { keys: false });
+      const s = await screenToken(flow.token!, cc, poolsOr(gecko, () => krystal.krystalPools(cc, flow.token!)));
       flow.token = ethers.getAddress(flow.token!);
       flow.tokenSym = s.symbol && s.symbol !== '???' ? s.symbol : flow.tokenSym;
       flow.screenBahaya = s.verdict === 'BAHAYA';
+      flow.screenReasons = dangersOf(s);
       flow.screenText = formatScreen(s, { ca: flow.token!, chainLabel: cc.label });
     } catch {
       flow.screenBahaya = false;
@@ -3703,11 +3732,11 @@ async function buySafetyStep(ctx: any, flow: TSwapFlow, prog: { message_id: numb
   const extra = {
     ...html,
     ...Markup.inlineKeyboard([
-      [Markup.button.callback('🟢 Continue', 'buy:go')],
+      ...(flow.screenBahaya ? [] : [[Markup.button.callback('🟢 Continue', 'buy:go')]]),
       [Markup.button.callback('⬅️ Back', back), Markup.button.callback('❌ Cancel', 'cancel')],
     ]),
   };
-  const text = `${flow.screenText}\n\n${msg.msgBuySafetyHint(flow.tokenSym ?? '?')}`;
+  const text = `${flow.screenText}\n\n${flow.screenBahaya ? msg.msgHighRiskBlocked(flow.screenReasons ?? []) : msg.msgBuySafetyHint(flow.tokenSym ?? '?')}`;
   if (prog) return editProgress(ctx, prog, text, extra);
   return edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
 }
@@ -3832,29 +3861,30 @@ async function renderTokenHub(
     return editProgress(ctx, prog, msg.msgError('token', 'Could not read token decimals: aborted (amounts could be off by 10^12).'));
   }
 
+  // Keys for the three shown pools only: their tick spacing is the Bin figure.
+  const gecko = geckoPools(cc, ca, { maxKeys: 3 }).catch(() => null);
+  const poolList = poolsOr(gecko, () => krystal.krystalPools(cc, ca));
   const [screened, balRes] = await Promise.allSettled([
-    screenToken(ca, cc),
+    screenToken(ca, cc, poolList),
     new ethers.Contract(ca, ERC20_ABI, cc.provider).balanceOf(cc.wallet.address) as Promise<bigint>,
   ]);
   const sc = screened.status === 'fulfilled' ? screened.value : null;
+  const reasons = sc ? dangersOf(sc) : [];
+  const blocked = reasons.length > 0;
   if (sc?.symbol && sc.symbol !== '???') sym = sc.symbol;
   const bal = balRes.status === 'fulfilled' ? balRes.value : 0n;
   const balNum = Number(ethers.formatUnits(bal, dec));
   const { v3, v4 } = await lpForToken(ca, cc);
 
   // The same TOKEN STATISTICS card as a Solana CA, so every chain reads alike. The audit
-  // verdict, which Solana has no equivalent of, rides along as one row rather than a card.
+  // stays off it, except for what decides whether to buy at all (the alert below).
   // One platform per job, chosen by measurement (23 Sep 2026): stats from GMGN (every row
   // in one call), pools from GeckoTerminal (the only index that named all of $GPU's v4
   // pools). Each falls back when it cannot answer -- GeckoTerminal for stats, Krystal for
   // pools -- so a rate limit costs a source, never the card. Pools under $500 are dust.
-  const [gs, gPools] = await Promise.all([
-    gmgnTokenStats(ca, cc.key).catch(() => null),
-    // Keys for the three shown pools only: their tick spacing is the Bin figure.
-    geckoPools(cc, ca, { maxKeys: 3 }).catch(() => null),
-  ]);
+  const [gs, gPools, found] = await Promise.all([gmgnTokenStats(ca, cc.key).catch(() => null), gecko, poolList]);
   const st = gs ?? (await geckoTokenStats(cc, ca).catch(() => null));
-  const pools = (gPools ?? (await krystal.krystalPools(cc, ca).catch(() => [] as explore.TokenPool[])))
+  const pools = (found ?? [])
     .filter((p) => p.tvlUsd >= 500)
     .sort((a, b) => b.tvlUsd - a.tvlUsd);
   const shown = pools.slice(0, 3);
@@ -3899,6 +3929,9 @@ async function renderTokenHub(
     chainReadSkipped: false,
     // Top 3 by TVL, no "more pools" note: the owner's design (23 Sep 2026).
     morePools: 0,
+    alert: blocked
+      ? { danger: true, lines: reasons }
+      : { danger: false, lines: sc ? sc.flags.filter((f) => f.onCard).map((f) => f.msg) : ['The safety check could not run, so its risks are unknown'] },
   });
 
   // EXIT buttons appear only when there is something to exit: Close LP when a position
@@ -3914,8 +3947,9 @@ async function renderTokenHub(
   if (swappable && bal > 0n) rowTok.push(Markup.button.callback('📉 Sell Token', `ca:sell:${ca}`));
   // Quick buy, paid in the chain's native coin: four fixed amounts and four shares of the
   // spendable balance. Short callbacks; the hub in memory says which token and chain.
+  // A blocked token keeps only the ways out: no quick buy and no pool button.
   const quickUnit = cc.nativeSymbol;
-  const quick = swappable
+  const quick = swappable && !blocked
     ? [
         buyAmountPresets(scopeOfBase(false)).map((a) => Markup.button.callback(`🛒 ${a} ${quickUnit}`, `qba:${a}`)),
         pctPresets.get(pctPresets.scoped('buy', scopeOfBase(false))).slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qbp:${p}`)),
@@ -3928,7 +3962,7 @@ async function renderTokenHub(
   ]);
   const kb = Markup.inlineKeyboard([
     ...quick,
-    ...poolRows,
+    ...(blocked ? [] : poolRows),
     ...(rowLp.length ? [rowLp] : []),
     ...(rowTok.length ? [rowTok] : []),
     // This card is static: its prices are frozen at the second you pasted the CA. For a
@@ -3946,9 +3980,9 @@ async function renderTokenHub(
     dec,
     // The full audit, kept for the Audit button and for the flows that quote it.
     screenText: sc ? formatScreen(sc, { ca, chainLabel: cc.label }) : msg.msgScreeningFailed(),
-    bahaya: sc?.verdict === 'BAHAYA',
+    bahaya: blocked,
     pools: shown,
-    reasons: (sc?.flags ?? []).filter((f) => f.level === 'BAHAYA').map((f) => f.msg),
+    reasons,
     failed: !sc,
   });
   return editProgress(ctx, prog, text, { ...html, ...kb });
@@ -3998,6 +4032,7 @@ bot.action(/^ca:(add|buy|close|sell):(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   }
 
   if (what === 'buy') {
+    if (h.bahaya) return refuseRisky(ctx, h.reasons);
     // The SAFETY card is skipped (the verdict is already on the hub), going straight to base and amount.
     tswapFlows.set(ctx.from!.id, {
       chainKey: h.chainKey,
@@ -4087,11 +4122,13 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
   if (!edit) resetFlows(ctx.from.id);
   const prog = edit ? prevMsg : await ctx.reply(msg.msgProgress('reading Solana…'), html);
   let view: Awaited<ReturnType<typeof solTokenView>>;
+  let risk: Awaited<ReturnType<typeof mintRisk>>;
   try {
-    view = await solTokenView(mint);
+    [view, risk] = await Promise.all([solTokenView(mint), mintRisk(mint)]);
   } catch (e) {
     return editProgress(ctx, prog, msg.msgError('token', (e as Error).message));
   }
+  const blocked = !!risk?.danger.length;
   const f = view.facts;
   // No facts means DexScreener knows no Solana pair at all, so not even the symbol is
   // known. That is a different answer from "no DLMM pool", which the card handles itself.
@@ -4132,6 +4169,9 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
     offBaseCount: view.offBaseCount,
     chainReadSkipped: view.chainReadSkipped,
     morePools: Math.max(0, view.pools.length - shown.length),
+    alert: blocked
+      ? { danger: true, lines: risk!.danger }
+      : { danger: false, lines: risk?.caution ?? ['Its mint account could not be read, so whether its creator can freeze or take it is unknown. Buying waits until it can be'] },
   });
   // One button per shown pool, opening it on Meteora. They are URL buttons, not actions:
   // opening an LP on Solana is not built yet, and a button that promised it would be a lie.
@@ -4156,17 +4196,20 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
   // Quick buy straight from the card: four fixed SOL amounts, four shares of the spendable
   // balance. 'qsa:' + lamports + mint stays under Telegram's 64-byte callback limit.
   solCardSym.set(mint, sym);
-  kb.push(buyAmountPresets('sol').map((a) => Markup.button.callback(`🛒 ${a} SOL`, `qsa:${Math.round(a * 1e9)}:${mint}`)));
-  kb.push(pctPresets.get('buy.sol').slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qsp:${p}:${mint}`)));
-  // One pool per row, above Refresh, named like the pool list: "$GROK/$SOL (bin 100, fee 2%)".
-  shown.forEach((p, i) =>
-    kb.push([
-      Markup.button.callback(
-        `$${sym}/$${p.baseSymbol} (bin ${p.binStep ?? '?'}, fee ${p.baseFeePct == null ? '?' : `${Number(p.baseFeePct.toFixed(2))}%`})`,
-        `sollp:${i}`,
-      ),
-    ]),
-  );
+  // A blocked token gets no buy and no pool button. Its ways out are on /swap and /positions.
+  if (!blocked) {
+    kb.push(buyAmountPresets('sol').map((a) => Markup.button.callback(`🛒 ${a} SOL`, `qsa:${Math.round(a * 1e9)}:${mint}`)));
+    kb.push(pctPresets.get('buy.sol').slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qsp:${p}:${mint}`)));
+    // One pool per row, above Refresh, named like the pool list: "$GROK/$SOL (bin 100, fee 2%)".
+    shown.forEach((p, i) =>
+      kb.push([
+        Markup.button.callback(
+          `$${sym}/$${p.baseSymbol} (bin ${p.binStep ?? '?'}, fee ${p.baseFeePct == null ? '?' : `${Number(p.baseFeePct.toFixed(2))}%`})`,
+          `sollp:${i}`,
+        ),
+      ]),
+    );
+  }
   kb.push([
     // 'solref:' + a 44-character base58 mint is 51 bytes, inside Telegram's 64-byte limit.
     Markup.button.callback('🔄 Refresh', `solref:${mint}`),
@@ -4200,6 +4243,17 @@ const SOL_SLIPPAGE_BPS = 300;
 const SOL_SLIP_LADDER = [300, 500, 800, 1000];
 
 const fmtSol = (lamports: bigint): string => (Number(lamports) / jupiter.LAMPORTS).toFixed(4);
+
+/**
+ * Why this token may not be bought or LPed into, as the card that says so; null when it may.
+ * Asked again at every tap, not only when the token card was drawn: that card can be hours old,
+ * or its own read may have failed.
+ */
+async function solRefusal(mint: string): Promise<string | null> {
+  const r = await mintRisk(mint);
+  if (!r) return msg.msgError('token', 'Its mint account could not be read (RPC busy), so whether its creator can freeze or take the tokens is unknown. Nothing was sent.');
+  return r.danger.length ? msg.msgHighRiskBlocked(r.danger) : null;
+}
 
 /**
  * Opening a Meteora DLMM position from a pool button.
@@ -4272,6 +4326,8 @@ bot.action(/^sollp:(\d+)$/, async (ctx) => {
     );
   }
   await ctx.answerCbQuery();
+  const refusal = await solRefusal(pick.mint);
+  if (refusal) return ctx.reply(refusal, html);
   solLpFlows.set(ctx.from!.id, { pick, startedAt: Date.now() });
   return solLpRangeCard(ctx, pick, false);
 });
@@ -4356,6 +4412,11 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
   if (!kp) return ctx.reply(msg.msgError('add', 'No Solana key connected.'), html);
   const show = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
+  const refusal = await solRefusal(f.pick.mint);
+  if (refusal) {
+    solLpFlows.delete(ctx.from.id);
+    return show(refusal);
+  }
   const spendable = await solSpendable(kp.publicKey, SOL_LP_RESERVE_LAMPORTS).catch(() => null);
   if (spendable === null) return show(msg.msgError('add', 'The SOL balance could not be read (RPC busy). Try again in a moment.'));
   if (lamports <= 0n) return show(msg.msgError('add', 'That amount rounds to zero.'));
@@ -4622,6 +4683,11 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   const show = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
   if (lamports <= 0n) return show(msg.msgError('buy', 'That amount rounds to zero.'));
+  const refusal = await solRefusal(f.mint);
+  if (refusal) {
+    solBuyFlows.delete(ctx.from!.id);
+    return show(refusal);
+  }
   let q: jupiter.Quote;
   try {
     q = await jupiter.quote(jupiter.WSOL, f.mint, lamports, SOL_SLIPPAGE_BPS);
@@ -4921,6 +4987,7 @@ bot.action('buy:go', async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
   if (!flow?.token) return ctx.answerCbQuery('Expired. Start again with /buy.');
   await ctx.answerCbQuery();
+  if (flow.screenBahaya) return void (await refuseRisky(ctx, flow.screenReasons));
   await buyBaseStep(ctx, flow, true);
 });
 
@@ -5051,6 +5118,7 @@ function hubBuyFlow(ctx: any): TSwapFlow | null {
     tokenDec: h.dec,
     screenText: h.screenText,
     screenBahaya: h.bahaya,
+    screenReasons: h.reasons,
     fromHub: true,
     base,
     startedAt: Date.now(),
@@ -6074,6 +6142,11 @@ async function tswapQuoteConfirm(
   prog0?: { message_id: number },
 ) {
   const base = tflow.base!;
+  // Every buy passes here, whichever button or typed amount it came from. A sell is never held back.
+  if (tflow.buy && tflow.screenBahaya) {
+    tswapFlows.delete(ctx.from!.id);
+    return refuseRisky(ctx, tflow.screenReasons);
+  }
   const prog = prog0 ?? (await ctx.reply(msg.msgProgress('requesting the best-route quote…'), html));
   // The per-tx limit used to be enforced only in the /add wizard, so presets and typed
   // amounts elsewhere went unchecked. Each denomination carries its own limit (consistent
@@ -7700,7 +7773,9 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
     } else if (l.chain === 'solana') {
       await replay(mid, { text: l.ca });
       const i = solPoolPicks.get(uid)?.pools.findIndex((p) => p.pool === l.poolRef) ?? -1;
-      if (i < 0) why = 'that pool is no longer listed';
+      const danger = (await mintRisk(l.ca))?.danger;
+      if (danger?.length) why = `the token is blocked: ${danger[0]}`;
+      else if (i < 0) why = 'that pool is no longer listed';
       else {
         await replay(mid, { data: `sollp:${i}` });
         await replay(mid, { data: `sollpr:${l.rangePct}` });
@@ -7709,8 +7784,10 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
       }
     } else {
       await replay(mid, { text: l.ca });
-      const i = hubs.get(uid)?.pools?.findIndex((p) => evmPoolRef(p) === l.poolRef) ?? -1;
-      if (i < 0 || i > 2) why = 'that pool is no longer among the three listed';
+      const h = hubs.get(uid);
+      const i = h?.pools?.findIndex((p) => evmPoolRef(p) === l.poolRef) ?? -1;
+      if (h?.bahaya) why = `the token is blocked: ${h.reasons[0]}`;
+      else if (i < 0 || i > 2) why = 'that pool is no longer among the three listed';
       else {
         await replay(mid, { data: `hp:${i}` });
         await replay(mid, { data: `rng:${l.rangePct}` });

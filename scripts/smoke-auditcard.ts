@@ -17,7 +17,7 @@ const full: any = {
   holdersCount: 1240, top1Pct: 9.1, top10Pct: 34.2, top1IsContract: false,
   liquidityUsd: 62100, volume24h: 431000, buys24h: 812, sells24h: 640,
   priceUsd: '0.000452', marketCapUsd: 452500, pairAgeHours: 1.75, dexName: 'pancakeswap',
-  renounced: true, sellPath: 'ok', flags: [], verdict: 'AMAN', gmgn,
+  renounced: true, sellPath: 'ok', buyTaxPct: 0, sellTaxPct: 0, flags: [], verdict: 'AMAN', gmgn,
 };
 const CA = '0xF7F2Fb6178290EB812e9bD280920f3dC63437777';
 const card = formatScreen(full, { ca: CA, chainLabel: 'BSC' });
@@ -37,6 +37,11 @@ assert.match(card, /\$452\.5K/, 'a mcap in the K range carries one decimal');
 assert.match(card, /\(Pancakeswap\)/, 'the liquidity venue must be named');
 assert.match(card, /LP Status: 100% Burned/, 'a burn outranks a lock');
 assert.match(card, /Honeypot: PASS/, 'a working sellPath means PASS');
+assert.doesNotMatch(
+  formatScreen({ ...full, gmgn: { ...gmgn, honeypot: true } }, { chainLabel: 'BSC' }),
+  /Honeypot: PASS/,
+  'a working sellPath hides a honeypot report',
+);
 assert.ok(card.includes(`<code>${CA}</code>`), 'the CA must be printed');
 
 // No privileges at all really does mean Disabled.
@@ -44,10 +49,10 @@ assert.match(card, /Mint Authority: Disabled/);
 
 // Missing data must never turn into a reassuring answer.
 const blank = formatScreen(
-  { ...full, gmgn: null, renounced: null, verified: null, sellPath: 'unknown', holdersCount: null, top10Pct: null, dexName: null } as any,
+  { ...full, gmgn: null, renounced: null, verified: null, sellPath: 'unknown', buyTaxPct: null, sellTaxPct: null, holdersCount: null, top10Pct: null, dexName: null } as any,
   { ca: CA, chainLabel: 'HyperEVM' },
 );
-for (const row of ['Mint Authority', 'Freeze Authority', 'LP Status', 'Honeypot', 'Ownership', 'Dev Wallet', 'Total Holders']) {
+for (const row of ['Mint Authority', 'Freeze Authority', 'LP Status', 'Honeypot', 'Tax (Buy/Sell)', 'Ownership', 'Dev Wallet', 'Total Holders']) {
   const l = blank.split('\n').find((x) => x.includes(row))!;
   assert.ok(/\?/.test(l), `"${row}" invents an answer where the data is missing: ${l}`);
   assert.ok(!/✅|PASS|Disabled|Renounced/.test(l), `"${row}" claims safety with no data behind it: ${l}`);
