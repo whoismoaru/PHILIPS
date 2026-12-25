@@ -117,11 +117,20 @@ export function address(): string | null {
  */
 let txQueue: Promise<unknown> = Promise.resolve();
 
+/**
+ * Gas on top of what a node estimates, which is for the second its last block is in. A pool that was
+ * used in that second costs less to go through than it does a moment later, when it writes to its price
+ * history as well: a close of a position in a busy pool ran out of gas. What is not used is not paid for.
+ */
+const SPARE_GAS = 200_000n;
+
 /** A signer for this provider, or null when no wallet is connected. */
 export function signerFor(provider: Nodes): ethers.Wallet | null {
   const w = load();
   if (!w) return null;
   const s = new ethers.Wallet(w.privateKey, provider);
+  const estimate = s.estimateGas.bind(s);
+  s.estimateGas = async (tx) => (await estimate(tx)) + SPARE_GAS;
   const send = s.sendTransaction.bind(s);
   s.sendTransaction = (tx) => {
     // The nonce is read INSIDE the serialised section: read early, it can be the one the

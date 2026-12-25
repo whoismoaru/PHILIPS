@@ -302,6 +302,7 @@ export const chain = {
 /** How many transactions of this kind went through. */
 export const count = (call: string): number => chain.mined.filter((m) => m.ok && m.call === call).length;
 const FIRST_BLOCK = 16;
+const ESTIMATE = 200_000n;
 const GAS = 10n ** 13n;
 const tip = (): number => FIRST_BLOCK + chain.books.length - 1;
 /** The books a read at `tag` sees. */
@@ -332,7 +333,10 @@ export function mine(raw: string): string {
   const call = EVM.parseTransaction(tx)?.name ?? '';
   try {
     if (chain.fails(call)) throw new Error('execution reverted');
-    if (tx.data !== '0x') evm(tx.to!, tx.data, tx.value, tx.from!, books);
+    if (tx.data !== '0x') {
+      if (tx.gasLimit <= ESTIMATE) throw new Error('out of gas'); // a moment later it always takes a little more
+      evm(tx.to!, tx.data, tx.value, tx.from!, books);
+    }
     pay(books, tx.value);
   } catch {
     books = new Map(chain.books.at(-1));
@@ -357,7 +361,7 @@ bsc.push((method, p) => {
     case 'eth_getTransactionCount': return hex(chain.mined.length);
     case 'eth_estimateGas':
       if ((p[0].data ?? '0x') !== '0x') evm(p[0].to, p[0].data, BigInt(p[0].value ?? 0), p[0].from, booksAt('latest'));
-      return '0x30d40';
+      return hex(ESTIMATE);
     case 'eth_getBlockByNumber':
       return {
         number: hex(tip()), hash: ethers.ZeroHash, parentHash: ethers.ZeroHash, timestamp: '0x5', nonce: '0x0000000000000000', difficulty: '0x0',

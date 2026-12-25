@@ -347,7 +347,7 @@ These are fixed in the code, on both chains:
 | Swap slippage on BSC | 10% max |
 | Swap slippage on Solana | 3%, and up to 10% when closing a position |
 | Bridge price impact | 3% max |
-| Gas | each chain's official "high" rate, no ceiling, so transactions land |
+| Gas | each chain's official "high" rate, no ceiling, so transactions land. On BSC with 200,000 gas to spare: what is not used is not paid |
 | Solana priority fee | the official RPC's "high" rate for that account |
 
 Price impact is measured against a trade one tenth the size on the same route, so the
