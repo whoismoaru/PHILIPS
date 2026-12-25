@@ -364,8 +364,8 @@ wallet, not a vault.
 
 - **One owner.** Your Telegram user id is the only access control. Whoever controls that
   Telegram account controls the wallets.
-- **It signs unattended.** A background loop sweeps leftover tokens and unwraps stray
-  wrapped native once a minute.
+- **It signs unattended.** A background loop sells tokens a close could not sell and unwraps
+  stray wrapped native once a minute.
 - **There is no stop-loss.** Alerts tell you when a position moves. They don't act.
   Take profit is the only automatic close.
 - **Take profit acts on its own.** When its target is crossed, the bot closes the
@@ -382,6 +382,8 @@ What the bot does to protect you:
 - **Closes have a price band.** A withdrawal reverts rather than fill after someone moves
   the pool against it (3% band).
 - **Closing sells only what the position returned.** Tokens you already held are left alone.
+  On BSC the amount is written down before the sale, and whatever does not sell is retried
+  up to that amount. Tokens you buy later are not touched.
 - **On BSC, transactions go through a private relay**, so they never sit in the public
   mempool waiting to be sandwiched.
 - **Every BSC transaction is simulated first.** If the simulation fails, nothing is sent.
@@ -396,7 +398,8 @@ What the bot does to protect you:
 Everything lives in `data/`, which is never committed.
 
 - **Back these up**: `keystore.json`, `keystore-sol.json` (your encrypted keys),
-  `positions.json`, `v4positions.json`, `solpositions.json`, `journal.jsonl`
+  `positions.json`, `v4positions.json`, `solpositions.json`, `journal.jsonl`,
+  `leftovers.json` (tokens from closed positions still to be sold)
 - **Settings**: `pctpresets.json`, `lpshape.json`, `chains-off.json`, `alerts.json`,
   `pnl-bg.jpg`
 - **Safe to delete**: `poolkeys.json`, `sweep.json`, `pctpending.json`

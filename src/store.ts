@@ -16,7 +16,7 @@ export function writeJson(file: string, data: unknown): void {
 
 /**
  * Simple LP position storage, in a JSON file.
- * It backs PnL, the ACTIVE/STOPPED status, and the automatic monitor.
+ * It backs PnL and the automatic monitor.
  */
 
 export type PosRecord = {
@@ -32,7 +32,7 @@ export type PosRecord = {
   rangeLowPct?: number; // the far end as a % of the price at open
   rangeHighPct?: number; // % ujung terdekat
   openedAt: number; // epoch ms
-  status: 'ACTIVE' | 'STOPPED';
+  status: 'ACTIVE' | 'STOPPED'; // STOPPED is LEGACY: closed, with tokens still to sell. Those are in cashOut.ts now
   lastInRange?: boolean; // for the auto-monitor notifications
   entryPrice?: string; // the token price in the base at open, for the drop alert; empty means an older position
   entryMcap?: number; // the USD market cap at open; the card's mcap bounds anchor here so they stay still
@@ -41,10 +41,8 @@ export type PosRecord = {
   ilAlerted?: boolean; // has the net-loss alert been sent? reset on recovery
   dropAlerted?: boolean; // LEGACY: has the drop alert been sent? migrated into dropTier
   dropTier?: number; // how many drop rungs have already alerted (0 means none)
-  stoppedAt?: number;
-  resultEthWei?: string; // the ETH received at stop, for the final PnL
   imported?: boolean; // found on chain rather than opened by the bot, so its entry is unknown
-  leftoverWei?: string; // tokens from this position not yet cashed out; it caps what auto-sweep may sell, protecting a spot bag
+  leftoverWei?: string; // LEGACY, with STOPPED: how many tokens were still to sell
   /** The side deposited at open. Always 'base' since 16 Sep 2026 -- the token side was
    *  removed. 'token' is still READ so records written before then keep working. */
   side?: 'base' | 'token';

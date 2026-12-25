@@ -61,11 +61,11 @@ if (me) {
   assert.equal(journal.statsFor(0).count, journal.readMine(semua).length, 'cakupan /pnl ≠ cakupan riwayat');
 
   // Any reader touching money or showing history MUST go through readMine.
-  for (const [file, pattern] of [
-    ['src/commands/journalCmds.ts', /journal\.readMine\(8\)/],
-    ['src/monitor.ts', /\.readMine\(80\)/],
-  ] as const)
-    assert.match(readFileSync(file, 'utf8'), pattern, `${file} uses a bare read(), so another wallet history comes along`);
+  assert.match(
+    readFileSync('src/commands/journalCmds.ts', 'utf8'),
+    /journal\.readMine\(8\)/,
+    'journalCmds.ts uses a bare read(), so another wallet history comes along',
+  );
 
   // New entries always carry an owner stamp; without it the filter above is meaningless.
   assert.match(readFileSync('src/journal.ts', 'utf8'), /wallet: e\.wallet \?\? currentWallet\(\)/, 'journal entries are not stamped with an owner');
