@@ -1,9 +1,10 @@
 import { ethers } from 'ethers';
 import { getChain, type ChainCtx } from './chains.js';
 import { approveExact } from './chain.js';
-import { NATIVE, SLIP_MAX_PCT, lifiPreferred, relayQuoteOut, slipLadder, swapTokenViaRelay } from './relay.js';
+import { NATIVE, lifiPreferred, relayQuoteOut, slipLadder, swapTokenViaRelay } from './relay.js';
 import { lifiQuoteOut, swapViaLifi } from './lifi.js';
 import { spendOnce } from './spendOnce.js';
+import { SLIP_MAX_PCT } from './tradeLimit.js';
 
 /**
  * A generic exact-in swap from -> to (ERC20 -> ERC20) over the BEST route:

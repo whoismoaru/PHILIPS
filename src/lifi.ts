@@ -1,6 +1,7 @@
 import { ethers } from 'ethers';
 import { getChain, type ChainCtx } from './chains.js';
-import { NATIVE, SLIP_MAX_PCT } from './relay.js';
+import { NATIVE } from './relay.js';
+import { SLIP_MAX_PCT } from './tradeLimit.js';
 
 /**
  * LI.FI (the engine behind Jumper) — a swap aggregator across hundreds of DEXes, used as an

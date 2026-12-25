@@ -338,7 +338,8 @@ These are fixed in the code, on both chains:
 |---|---|
 | Price impact, buying | 3% max |
 | Price impact, selling | 10% max |
-| Swap slippage | starts at 1%, retries at 2%, then 3% max |
+| Swap slippage on BSC | 10% max |
+| Swap slippage on Solana | 3%, and up to 10% when closing a position |
 | Bridge price impact | 3% max |
 | Gas | each chain's official "high" rate, no ceiling, so transactions land |
 | Solana priority fee | the official RPC's "high" rate for that account |

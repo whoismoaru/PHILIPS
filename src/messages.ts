@@ -12,7 +12,7 @@
 import { ethers } from 'ethers';
 import type { AnyBaseKind } from './journal.js';
 import { explainRevert } from './revert.js';
-import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT } from './tradeLimit.js';
+import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SLIP_MAX_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
 
 // ─── primitives ────────────────────────────────────────────────────
 
@@ -943,14 +943,14 @@ export function msgPresetMenu(evm: boolean, maxPerTx = '', lpShape: 'spot' | 'bi
     ? [
         limit,
         'Gas: high, from the official RPC',
-        `Swap slippage: 1%, retried at 2% then ${TRADE_LIMIT_PCT}% max`,
+        `Swap slippage: up to ${SLIP_MAX_PCT}%`,
         `Price impact: max ${TRADE_LIMIT_PCT}% to buy, ${SELL_IMPACT_PCT}% to sell`,
         'LP mint slippage: 0.5%',
         `LP shape: ${shape}${lpShape === 'bidask' && legs ? `, legs ${esc(legs)}` : ''}`,
       ]
     : [
         limit,
-        `Slippage: ${TRADE_LIMIT_PCT}%`,
+        `Swap slippage: ${SOL_SLIPPAGE_BPS / 100}%, up to ${Math.max(...SOL_SLIP_LADDER) / 100}% when closing`,
         `Price impact: max ${TRADE_LIMIT_PCT}% to buy, ${SELL_IMPACT_PCT}% to sell`,
         'Priority fee: high, from the official RPC',
         `LP shape: ${shape}${lpShape === 'bidask' && legs ? `, legs ${esc(legs)}` : ''}`,
@@ -1047,9 +1047,7 @@ export function msgTSwapConfirm(o: {
     `📤 ${bold('You pay:')} ${bold(o.amountInLabel)}`,
     `📥 ${bold('You receive ≈')} ${bold(o.estOutLabel)}`,
     `🛣️ ${bold('Route:')} ${esc(o.route)}`,
-    // The 1->3% ladder applies to router routes only; relay/LI.FI routes are protected
-    // by the provider's own quoter.
-    `🛡️ ${bold('Slippage:')} ${o.route.startsWith('uniswap') ? 'auto 1% → 3%' : `${esc(o.route)} (auto)`}`,
+    `🛡️ ${bold('Slippage:')} up to ${SLIP_MAX_PCT}%`,
   ];
   if (o.balanceLabel) body.push(`💰 ${bold('Balance:')} ${esc(o.balanceLabel)}`);
   if (o.shortLabel) {
