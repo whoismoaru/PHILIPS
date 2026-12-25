@@ -6113,8 +6113,9 @@ async function tswapQuoteConfirm(
   const prog = prog0 ?? (await ctx.reply(msg.msgProgress('requesting the best-route quote…'), html));
   // The per-tx limit used to be enforced only in the /add wizard, so presets and typed
   // amounts elsewhere went unchecked. Each denomination carries its own limit (consistent
-  // with amountCtx).
-  {
+  // with amountCtx). It is a limit on what a buy SPENDS: a sell's amount is in the token
+  // itself, and held against 0.05 BNB it stopped every sell above 0.05 tokens.
+  if (tflow.buy) {
     const stable = isStableBase(base.kind);
     const cap = stable ? maxStable : maxEth;
     const spend = Number(ethers.formatUnits(amountWei, base.decimals));
