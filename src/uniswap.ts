@@ -530,13 +530,15 @@ export const MAX_LEGS_PER_MULTICALL = 25;
  * This closes v3's "N transactions" weakness — 69 legs become ~3 txs at a chunk size
  * of 25, not 69. Each leg's tokenId is read from the consecutive
  * Transfer(0x0 -> wallet) events in the receipt.
+ *
+ * When a chunk after the first fails, `failed` is why: `tokenIds` are open all the same.
  */
 export async function executeAddBatch(
   plans: AddPlan[],
   tokenAddress: string,
   fee: number,
   ctx: ChainCtx = getChain(),
-): Promise<{ tokenIds: string[]; notes: string[] }> {
+): Promise<{ tokenIds: string[]; notes: string[]; failed?: Error }> {
   const { positionManager, wallet } = ctx;
   const base = baseOf(ctx, plans[0].baseKind);
   const totalBase = plans.reduce((s, p) => s + p.baseAmountWei, 0n);
@@ -546,8 +548,7 @@ export async function executeAddBatch(
   const pmAddr = String(positionManager.target).toLowerCase();
   const tokenIds: string[] = [];
 
-  for (let off = 0; off < plans.length; off += MAX_LEGS_PER_MULTICALL) {
-    const chunk = plans.slice(off, off + MAX_LEGS_PER_MULTICALL);
+  const mint = async (chunk: AddPlan[]) => {
     const deadline = Math.floor(Date.now() / 1000) + 600;
     const calls = chunk.map((plan) => {
       const withSlip = plan.position.mintAmountsWithSlippage(SLIPPAGE);
@@ -591,6 +592,14 @@ export async function executeAddBatch(
       }
     }
     notes.push(`Batch mint ${chunk.length} legs (tx ${receipt.hash})`);
+  };
+  for (let off = 0; off < plans.length; off += MAX_LEGS_PER_MULTICALL) {
+    try {
+      await mint(plans.slice(off, off + MAX_LEGS_PER_MULTICALL));
+    } catch (e) {
+      if (!tokenIds.length) throw e;
+      return { tokenIds, notes, failed: e as Error };
+    }
   }
   return { tokenIds, notes };
 }
@@ -599,17 +608,18 @@ export async function executeAddBatch(
  * BATCH remove+collect+burn a ladder through multicall: every leg is emptied and
  * burned in roughly one tx per chunk. The assets (base plus token) land in the
  * wallet; the caller does the token->base swap ONCE in aggregate, not per leg.
+ *
+ * When a chunk after the first fails, `failed` is why: what came back before it is still to be sold.
  */
 export async function executeRemoveBatch(
   tokenIds: string[],
   ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[] }> {
+): Promise<{ notes: string[]; failed?: Error }> {
   const { positionManager, wallet } = ctx;
   const iface = positionManager.interface;
   const notes: string[] = [];
-  for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
-    const chunk = tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL);
-
+  let closed = 0;
+  const close = async (chunk: string[]) => {
     /**
      * Build the multicall with FRESHLY COMPUTED price floors.
      *
@@ -637,7 +647,7 @@ export async function executeRemoveBatch(
             if (isGoneErr(e)) return null;
             throw new Error(
               `Could not read position #${tokenId} (${(e as Error).message.slice(0, 80)}). ` +
-                'Nothing was closed. Try again when the network settles.',
+                `${closed ? '' : 'Nothing was closed. '}Try again when the network settles.`,
             );
           }
           const calls: string[] = [];
@@ -669,7 +679,7 @@ export async function executeRemoveBatch(
       // Reaching here means EVERY leg genuinely reverted with 'Invalid token ID'.
       // Read failures were rethrown above, so these really are already closed.
       notes.push('Batch close: all legs already closed on-chain.');
-      continue;
+      return;
     }
 
     // PRE-FLIGHT: simulate first, so a failure comes with its real reason before any
@@ -686,8 +696,8 @@ export async function executeRemoveBatch(
         if (!movedPrice || attempt >= MAX_REBUILD) {
           throw new Error(
             movedPrice
-              ? `Price moved faster than the withdrawal floor could be set (${built.live} legs), so nothing was sent. ` +
-                'Your positions are untouched. Try again in a moment.'
+              ? `Price moved faster than the withdrawal floor could be set (${built.live} legs)` +
+                `${closed ? '' : ', so nothing was sent. Your positions are untouched'}. Try again in a moment.`
               : `Ladder close batch would revert (${built.live} legs): ${emsg.slice(0, 140)}`,
           );
         }
@@ -700,6 +710,15 @@ export async function executeRemoveBatch(
     const tx = await sendTxNonceSafe(wallet as ethers.Wallet, await positionManager.multicall.populateTransaction(built.calls));
     const receipt = await tx.wait();
     notes.push(`Batch close ${built.live} legs (tx ${receipt?.hash ?? tx.hash})`);
+    closed += built.live;
+  };
+  for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
+    try {
+      await close(tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL));
+    } catch (e) {
+      if (!closed) throw e;
+      return { notes, failed: new Error(`${closed} of ${tokenIds.length} legs are closed, the rest are still yours and still tracked. ${(e as Error).message}`) };
+    }
   }
   return { notes };
 }

@@ -25,6 +25,8 @@ export type BscToken = {
   goplus?: Record<string, string>;
   /** Its pools are against USDT instead of BNB. */
   stable?: boolean;
+  /** The pool it is listed with is on Uniswap v4, against BNB itself. */
+  v4?: boolean;
   /** What the wallet holds. */
   held?: bigint;
   /** Dollars in its pools. 80,000 when left out. */
@@ -78,6 +80,10 @@ const EVM = new ethers.Interface([
   'function getPoolAndPositionInfo(uint256 id) view returns ((address, address, uint24, int24, address), uint256)',
   'function getPositionLiquidity(uint256 id) view returns (uint128)',
   'function modifyLiquidities(bytes data, uint256 deadline) payable',
+  // Opening one on v4, where a pool is read straight out of storage.
+  'function nextTokenId() view returns (uint256)',
+  'function extsload(bytes32 slot) view returns (bytes32)',
+  'function extsload(bytes32[] slots) view returns (bytes32[])',
 ]);
 const coder = ethers.AbiCoder.defaultAbiCoder();
 const LIQUIDITY = 10n ** 18n;
@@ -94,6 +100,18 @@ let logs: Array<{ address: string; topics: string[]; data: string }> = [];
 
 /** Stands for BNB itself, in the books and in a quote. */
 export const BNB = ethers.ZeroAddress;
+
+const V4_KEY = ['tuple(address,address,uint24,int24,address)'];
+const v4Key = (ca: string) => [BNB, ca, 2500, 50, ethers.ZeroAddress];
+const v4Id = (ca: string): string => ethers.keccak256(coder.encode(V4_KEY, [v4Key(ca)]));
+const v4Tokens = (): string[] => Object.keys(bscTokens).filter((ca) => bscTokens[ca].v4);
+/** Storage of a v4 pool: the price is 1, there is liquidity, and it has earned its LPs something. */
+function v4Slot(slot: string): bigint | undefined {
+  for (const ca of v4Tokens()) {
+    const at = BigInt(slot) - BigInt(ethers.keccak256(ethers.concat([v4Id(ca), ethers.toBeHex(6, 32)])));
+    if (at >= 0n && at <= 3n) return [2n ** 96n, 1n, 1n, 10n ** 20n][Number(at)];
+  }
+}
 /** What the BNB balances start with. */
 const FUNDS = ethers.parseEther('5');
 const asWrapped = (a: string): string => (same(a, BNB) ? WBNB : a);
@@ -125,11 +143,14 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
     add(t, b, arrived);
     return arrived;
   };
-  const position = (id: bigint) => {
+  const position = (id: bigint): Array<[token: string, amount: bigint]> => {
+    const opened = moved.get(`v4:${id}`); // the token of its pool
+    if (opened) return [[BNB, 0n], [ethers.getAddress(ethers.toBeHex(opened, 20)), 0n]];
     if (!positions[String(id)] || moved.has(`burned:${id}`))
       throw Object.assign(new Error('execution reverted'), { code: 3, data: ethers.concat(['0x08c379a0', coder.encode(['string'], ['Invalid token ID'])]) });
     return positions[String(id)];
   };
+  const nextV4 = (): bigint => moved.get('v4') ?? 9001n;
   const payOut = (id: bigint): void => {
     for (const [t, n] of position(id)) add(t, from, n - (n * BigInt(Math.round((token(t)?.tax ?? 0) * 100))) / 10_000n);
   };
@@ -156,12 +177,28 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
     case 'modifyLiquidities': {
       const [actions, params] = coder.decode(['bytes', 'bytes[]'], args.data);
       ethers.getBytes(actions).forEach((action, i) => {
-        if (action !== 0x03) return; // only burning is understood here, and it pays out at once
+        if (action === 0x02) {
+          // Opening. The BNB came with the call, so only the NFT is left to hand out.
+          const [[, ca], , , , , , owner] = coder.decode([...V4_KEY, 'int24', 'int24', 'uint256', 'uint128', 'uint128', 'address', 'bytes'], params[i]);
+          const id = nextV4();
+          moved.set(`v4:${id}`, BigInt(ca));
+          moved.set('v4', id + 1n);
+          add(to, owner, 1n);
+          logs.push({ address: to, ...EVM.encodeEventLog('Transfer', [ethers.ZeroAddress, owner, id]) });
+        }
+        if (action !== 0x03) return; // burning pays out at once, and the rest is not needed here
         const [id] = coder.decode(['uint256'], params[i]);
         payOut(id);
         moved.set(`burned:${id}`, 1n);
       });
       return '0x';
+    }
+    case 'nextTokenId': return ret(nextV4());
+    case 'extsload': {
+      const one = (slot: string): string => ethers.toBeHex(v4Slot(slot) ?? 0n, 32);
+      const many = Array.isArray(args[0]);
+      if (v4Slot(many ? args[0][0] : args[0]) === undefined) break; // no such pool
+      return ret(many ? args[0].map(one) : one(args[0]));
     }
     case 'aggregate3Value': {
       const out: Array<[boolean, string]> = [];
@@ -252,12 +289,14 @@ export const broadcast: string[] = [];
  */
 export const chain = {
   mining: false,
+  /** Which transactions fail once they are mined, by the function they call. No simulation shows it, just as with a price that moves in between. */
+  fails: (_call: string): boolean => false,
   /** How many blocks behind the node is that answers for a balance. */
   behind: 0,
   /** What every transaction so far changed, one entry per block. */
   books: [new Map<string, bigint>()],
   /** `call` is the contract function it called, empty for a plain transfer of BNB. */
-  mined: [] as Array<{ tx: ethers.Transaction; call: string; block: number; ok: boolean; logs: typeof logs }>,
+  mined: [] as Array<{ tx: ethers.Transaction; hash: string; call: string; block: number; ok: boolean; logs: typeof logs }>,
 };
 /** How many transactions of this kind went through. */
 export const count = (call: string): number => chain.mined.filter((m) => m.ok && m.call === call).length;
@@ -289,7 +328,9 @@ export function mine(raw: string): string {
   let books = new Map(chain.books.at(-1));
   let ok = true;
   logs = [];
+  const call = EVM.parseTransaction(tx)?.name ?? '';
   try {
+    if (chain.fails(call)) throw new Error('execution reverted');
     if (tx.data !== '0x') evm(tx.to!, tx.data, tx.value, tx.from!, books);
     pay(books, tx.value);
   } catch {
@@ -299,11 +340,11 @@ export function mine(raw: string): string {
   }
   pay(books, GAS);
   chain.books.push(books);
-  chain.mined.push({ tx, call: EVM.parseTransaction(tx)?.name ?? '', block: tip(), ok, logs });
+  chain.mined.push({ tx, hash: tx.hash!, call, block: tip(), ok, logs });
   return tx.hash!;
 }
 const hex = (n: bigint | number): string => ethers.toQuantity(n);
-const minedTx = (hash: string) => chain.mined.find((m) => m.tx.hash === hash);
+const minedTx = (hash: string) => chain.mined.find((m) => m.hash === hash);
 
 bsc.push((method, p) => {
   switch (method) {
@@ -314,7 +355,7 @@ bsc.push((method, p) => {
     case 'eth_getCode': return token(p[0]) ? '0x6000' : '0x';
     case 'eth_getTransactionCount': return hex(chain.mined.length);
     case 'eth_estimateGas':
-      if (p[0].data) evm(p[0].to, p[0].data, BigInt(p[0].value ?? 0), p[0].from, booksAt('latest'));
+      if ((p[0].data ?? '0x') !== '0x') evm(p[0].to, p[0].data, BigInt(p[0].value ?? 0), p[0].from, booksAt('latest'));
       return '0x30d40';
     case 'eth_getBlockByNumber':
       return {
@@ -330,17 +371,27 @@ bsc.push((method, p) => {
       const m = minedTx(p[0]);
       return m
         ? {
-            transactionHash: m.tx.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), from: m.tx.from, to: m.tx.to, contractAddress: null,
-            logs: m.logs.map((l, i) => ({ ...l, transactionHash: m.tx.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), logIndex: hex(i), removed: false })),
+            transactionHash: m.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), from: m.tx.from, to: m.tx.to, contractAddress: null,
+            logs: m.logs.map((l, i) => ({ ...l, transactionHash: m.hash, transactionIndex: '0x0', blockHash: ethers.ZeroHash, blockNumber: hex(m.block), logIndex: hex(i), removed: false })),
             logsBloom: `0x${'00'.repeat(256)}`, cumulativeGasUsed: '0x5208', gasUsed: '0x5208', effectiveGasPrice: '0x5f5e100', status: m.ok ? '0x1' : '0x0', type: '0x2',
           }
         : null;
+    }
+    case 'eth_getLogs': {
+      // The one event looked up this way is the start of a v4 pool.
+      const ca = v4Tokens().find((a) => v4Id(a) === p[0].topics[1]);
+      return ca
+        ? [{
+            address: p[0].address, topics: [...p[0].topics, ethers.ZeroHash, ethers.zeroPadValue(ca, 32)], blockNumber: p[0].fromBlock, blockHash: ethers.ZeroHash, transactionHash: ethers.ZeroHash,
+            data: coder.encode(['uint24', 'int24', 'address', 'uint160', 'int24'], [2500, 50, ethers.ZeroAddress, 2n ** 96n, 0]), transactionIndex: '0x0', logIndex: '0x0', removed: false,
+          }]
+        : [];
     }
     case 'eth_getTransactionByHash': {
       const m = minedTx(p[0]);
       return m
         ? {
-            hash: m.tx.hash, blockHash: ethers.ZeroHash, blockNumber: hex(m.block), transactionIndex: '0x0', type: '0x2', chainId: '0x38', from: m.tx.from, to: m.tx.to, nonce: hex(m.tx.nonce),
+            hash: m.hash, blockHash: ethers.ZeroHash, blockNumber: hex(m.block), transactionIndex: '0x0', type: '0x2', chainId: '0x38', from: m.tx.from, to: m.tx.to, nonce: hex(m.tx.nonce),
             gas: hex(m.tx.gasLimit), gasPrice: '0x5f5e100', maxFeePerGas: hex(m.tx.maxFeePerGas!), maxPriorityFeePerGas: hex(m.tx.maxPriorityFeePerGas!), value: hex(m.tx.value), input: m.tx.data,
             accessList: [], r: m.tx.signature!.r, s: m.tx.signature!.s, v: hex(m.tx.signature!.yParity), yParity: hex(m.tx.signature!.yParity),
           }
@@ -385,8 +436,8 @@ web.push((url, init) => {
   if (url.includes('api.geckoterminal.com') && url.includes('/pools'))
     return {
       data: [{
-        attributes: { name: `${t.sym} / WBNB 0.25%`, reserve_in_usd: String(usd), volume_usd: { h24: '9000' }, address: poolOf('aa', ca) },
-        relationships: { dex: { data: { id: 'pancakeswap-v3-bsc' } }, base_token: { data: { id: `bsc_${lc(ca)}` } }, quote_token: { data: { id: `bsc_${lc(WBNB)}` } } },
+        attributes: { name: `${t.sym} / ${t.v4 ? 'BNB' : 'WBNB'} 0.25%`, reserve_in_usd: String(usd), volume_usd: { h24: '9000' }, address: t.v4 ? v4Id(ca) : poolOf('aa', ca), pool_created_at: new Date().toISOString() },
+        relationships: { dex: { data: { id: t.v4 ? 'uniswap-v4-bsc' : 'pancakeswap-v3-bsc' } }, base_token: { data: { id: `bsc_${lc(ca)}` } }, quote_token: { data: { id: `bsc_${lc(t.v4 ? BNB : WBNB)}` } } },
       }],
     };
 });
