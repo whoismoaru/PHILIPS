@@ -25,7 +25,7 @@ import { renderProfitCard } from './card.js';
 import { chainOf } from './retiredChains.js';
 import { isSolAddress } from './solana/addr.js';
 import { solTokenView } from './solana/pools.js';
-import { solPositions, mintDecimals, type SolPosition } from './solana/positions.js';
+import { solPositions, mintDecimals, type SolPosition, type SolRead } from './solana/positions.js';
 import { mintRisk } from './solana/mintSafety.js';
 import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
@@ -527,10 +527,10 @@ bot.action('closeall_confirm', async (ctx: any) => {
     for (const p of await listPositionsV4(c).catch(() => [])) v4.push({ id: p.tokenId, chain: c });
   }
   // Solana DLMM too: "Close All" that leaves a chain open is not close all.
-  const sol = await solanaRows().catch(() => [] as PosRow[]);
+  const { rows: sol, unread } = await solanaRows();
   collapseLadderRows(sol); // a ladder closes as one: every leg in a single run
   const total = v3.length + v4.length + sol.length;
-  if (total === 0) return ctx.reply(msg.msgNoActiveToStop(), html);
+  if (total === 0) return ctx.reply(msg.msgNoActiveToStop(unread), html);
 
   const prog = await ctx.reply(msg.msgProgress(`closing ${total} position${total === 1 ? '' : 's'}…`), html);
   const edit = (t: string) => ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, t, html).catch(() => {});
@@ -567,7 +567,7 @@ bot.action('closeall_confirm', async (ctx: any) => {
     if (ok) done++;
     else failed.push(`#${r.id}: see its card above`);
   }
-  await edit(msg.msgCloseAllDone(done, total, failed));
+  await edit(msg.msgCloseAllDone(done, total, failed, unread));
 });
 bot.action('help', async (ctx) => {
   await ctx.answerCbQuery();
@@ -617,11 +617,11 @@ async function renderStatus(ctx: any, edit: boolean) {
           .map((h) => ({ symbol: h.symbol, amount: h.amountNum, usd: h.usd }));
       }),
     );
-    const solAddr = solWallet.address();
+    const solAddr = solOn() ? solWallet.address() : null;
     // Solana LP too: its value and count used to be left out, so the card read "0
     // positions" with a DLMM position open.
-    const solLpP = solAddr && config.solana.enabled && !chainToggle.isOff('solana') ? solPositions(solAddr).catch(() => []) : Promise.resolve([]);
-    const solP = solAddr && config.solana.enabled && !chainToggle.isOff('solana') ? solHoldings(solAddr).catch(() => null) : Promise.resolve(null);
+    const solLpP = solAddr ? solPositions(solAddr).catch(() => null) : null;
+    const solP = solAddr ? solHoldings(solAddr).catch(() => null) : null;
     const [chains] = await Promise.all([
       // Native balances on EVERY chain (in parallel; a failed chain gives amount '?' and null usd).
       Promise.all(
@@ -673,13 +673,13 @@ async function renderStatus(ctx: any, edit: boolean) {
         const px = pxOf.get(pcc.key) ?? null;
         return p.base === 'USDG' ? v : px !== null ? v * px : null;
       });
-      const solLp = await solLpP;
+      const solLp = (await solLpP)?.list ?? [];
       const solPx = solLp.length ? await solUsd().catch(() => null) : null;
       const solVals = solLp.map((p) => {
         const v = p.valueBase + p.feeBase;
         return p.base?.symbol === 'USDC' ? v : solPx !== null ? v * solPx : null;
       });
-      lpCount = vals.length + v4.length + solLp.length;
+      lpCount = vals.length + v4.length + solLp.length + ((await solLpP)?.missing.length ?? 0);
       const all = [...vals, ...v4Vals, ...solVals];
       lpFailed = all.filter((v) => v === undefined).length;
       const known = all.filter((v): v is number => typeof v === 'number');
@@ -702,6 +702,7 @@ async function renderStatus(ctx: any, edit: boolean) {
       positions: lpCount,
       chains: chains.map((c, i) => ({ ...c, tokens: tokenLists[i] })),
       sol: solList,
+      solUnread: !!solAddr && (!solList || (await solLpP)?.missing.length !== 0),
       totalUsd,
       lpUsd,
       lpFailed,
@@ -1639,6 +1640,17 @@ function collapseLadderRows(rows: PosRow[]): void {
 /** Row id (the position's first 8 characters) -> the position and its pool, for the buttons. */
 const solRowRef = new Map<string, { position: string; pool: string; mint: string }>();
 
+/** Whether Solana is in use: set up in .env and not switched off in /settings. */
+const solOn = (): boolean => config.solana.enabled && !chainToggle.isOff('solana');
+
+/** The connected wallet's open Solana positions, ready for their buttons. Throws when they cannot be read. */
+async function solOpen(): Promise<SolRead> {
+  const read = await solPositions(solWallet.address() ?? '');
+  for (const p of read.list) solRowRef.set(p.position.slice(0, 8), { position: p.position, pool: p.pool, mint: p.tokenMint });
+  for (const e of read.missing) solRowRef.set(e.position.slice(0, 8), { position: e.position, pool: e.pool, mint: e.mint });
+  return read;
+}
+
 /** Recover and store the entry of a position the bot has none for; undefined when unrecoverable. */
 async function backfillSol(p: SolPosition, symbol?: string): Promise<solStore.SolEntry | undefined> {
   if (!p.base) return undefined;
@@ -1658,15 +1670,22 @@ async function backfillSol(p: SolPosition, symbol?: string): Promise<solStore.So
   return solStore.getEntry(p.position);
 }
 
-async function solanaRows(): Promise<PosRow[]> {
-  const enabled = config.solana.enabled && !chainToggle.isOff('solana');
-  const rpcUrl = solRpcUrl();
+/** `unread` says that positions can be missing from the rows, which is not the same as closed. */
+async function solanaRows(): Promise<{ rows: PosRow[]; unread: boolean }> {
   // The connected keystore wins over the .env address, so /positions follows the wallet
   // that is actually being traded with rather than the one first configured.
   const wallet = solWallet.address();
-  if (!enabled || !rpcUrl || !wallet || !isSolAddress(wallet)) return [];
-  const list = await solPositions(wallet).catch(() => []);
-  solStore.keepOnly(list.map((p) => p.position));
+  if (!solOn() || !solRpcUrl() || !wallet || !isSolAddress(wallet)) return { rows: [], unread: false };
+  try {
+    const { list, missing } = await solOpen();
+    return { rows: await rowsOf(list), unread: missing.length > 0 };
+  } catch (e) {
+    console.error('[sol] the positions could not be read:', (e as Error).message.slice(-160));
+    return { rows: [], unread: true };
+  }
+}
+
+async function rowsOf(list: SolPosition[]): Promise<PosRow[]> {
   // One lookup per distinct token, not per position: symbol, market cap, and the SOL
   // price the dollar figures come from.
   const symbols = new Map<string, string>();
@@ -1702,7 +1721,6 @@ async function solanaRows(): Promise<PosRow[]> {
   const missing = list.filter((p) => !solStore.getEntry(p.position) && p.base).slice(0, 3);
   await Promise.all(missing.map((p) => backfillSol(p, symbols.get(p.tokenMint))));
   const num = (v: number, dp = 4) => Number(v.toFixed(dp)).toLocaleString('en-US', { maximumFractionDigits: dp });
-  for (const p of list) solRowRef.set(p.position.slice(0, 8), { position: p.position, pool: p.pool, mint: p.tokenMint });
   // A ladder's range is the span of all its legs, so the merged row shows the whole ladder.
   const span = new Map<string, { lo: number; hi: number }>();
   for (const p of list) {
@@ -1822,10 +1840,11 @@ async function cmdPositions(ctx: any, edit = false) {
   // Meteora DLMM, read from an ADDRESS only. Off entirely unless the owner set all three
   // env vars, and fail-safe: an RPC that refuses getProgramAccounts must not take the EVM
   // list down with it.
-  const solRows = await solanaRows();
+  const { rows: solRows, unread: solUnread } = await solanaRows();
   if (active.length === 0 && v4.length === 0 && solRows.length === 0) {
-    const t = msg.msgNoPositions();
-    return edit ? ctx.editMessageText(t, html).catch(() => {}) : ctx.reply(t, html);
+    const t = msg.msgNoPositions(solUnread);
+    const extra = solUnread ? { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('🔄 Refresh', 'positions_refresh')]]) } : html;
+    return edit ? ctx.editMessageText(t, extra).catch(() => {}) : ctx.reply(t, extra);
   }
   const ethUsd = await getEthUsd(cc.wethAddress, cc).catch(() => null);
 
@@ -2038,6 +2057,7 @@ async function cmdPositions(ctx: any, edit = false) {
       return vals.length ? `≈ ${vals.reduce((a, b) => a + b, 0).toFixed(5)} ${totalUnit}` : null;
     })(),
     rows,
+    solUnread,
   });
 
   // At most 6 buttons (a 7th position onward is still listed and reachable via /stop).
@@ -3515,11 +3535,11 @@ async function cmdCloseAll(ctx: any) {
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x)))
     for (const p of await listPositionsV4(c).catch(() => [] as V4Position[])) v4.push({ p, cc: c });
   const v3 = store.active();
-  const sol = await solanaRows().catch(() => [] as PosRow[]);
+  const { rows: sol, unread } = await solanaRows();
   collapseLadderRows(sol); // one card per ladder: its Close closes every leg
-  if (v3.length + v4.length + sol.length === 0) return ctx.reply(msg.msgNoActiveToStop(), html);
-  if (v3.length) await replyActiveCards(ctx, msg.msgCloseAllPick(v3.length, v4.length + sol.length));
-  else await ctx.reply(msg.msgCloseAllPick(0, v4.length + sol.length), html);
+  if (v3.length + v4.length + sol.length === 0) return ctx.reply(msg.msgNoActiveToStop(unread), html);
+  if (v3.length) await replyActiveCards(ctx, msg.msgCloseAllPick(v3.length, v4.length + sol.length, unread));
+  else await ctx.reply(msg.msgCloseAllPick(0, v4.length + sol.length, unread), html);
   // Built in parallel, sent in order.
   for (const q of mapLimitStream(v4, POS_CARD_CONCURRENCY, async (x) => buildV4Card(x.p, await getEthUsd(x.cc.wethAddress, x.cc).catch(() => null), x.cc))) {
     const c = await q;
@@ -5629,9 +5649,10 @@ bot.action(/^solpos:(\w{8})$/, async (ctx) => {
   if (!ref) return ctx.answerCbQuery('Expired. Open /positions again.');
   await ctx.answerCbQuery('Loading…');
   // Merged like /positions merges them: a ladder's card shows the whole ladder, not leg 1.
-  const rows = await solanaRows().catch(() => [] as PosRow[]);
+  const { rows, unread } = await solanaRows();
   collapseLadderRows(rows);
   const row = rows.find((r) => r.id === ctx.match[1]);
+  if (!row && unread) return ctx.reply(msg.msgError('positions', 'this position could not be read; try again in a moment'), html);
   if (!row) return ctx.reply(msg.msgAlreadyClosed(ctx.match[1]), html);
   const c = solPosCard(row, ref.pool);
   return ctx.reply(c.text, c.extra);
@@ -5819,7 +5840,7 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
   // No entry: recover it now, while the position is still listed. Without one the close books
   // nothing in /pnl and draws no PnL card (HUNG 6EH5, closed by PHILIPS 12 Nov 2026).
   if (!leg0) {
-    const p = (await solPositions(kp.publicKey).catch(() => [])).find((x) => x.position === ref.position);
+    const p = (await solPositions(kp.publicKey).catch(() => null))?.list.find((x) => x.position === ref.position);
     if (p) leg0 = await backfillSol(p, (await solTokenView(p.tokenMint).catch(() => null))?.facts?.symbol?.replace(/^\$+/, ''));
   }
   // A ladder closes as ONE: every leg, one swap, one card, one PnL (the EVM ladder's rule).
@@ -5848,6 +5869,7 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
     for (const [i, t] of targets.entries()) {
       if (ladder) await editProgress(ctx, prog, msg.msgProgress(`closing ${pair}, leg ${i + 1}/${targets.length}…`));
       parts.push(await closePosition(t.pool, t.position, kp));
+      solStore.markClosed(t.position);
     }
     const r = {
       ...parts[0],
@@ -7647,13 +7669,11 @@ async function replay(messageId: number, what: { text?: string; data?: string })
   );
 }
 
-/** Every open position of a take profit's token in this wallet, as posRefs. */
+/** Every open position of a take profit's token in this wallet, as posRefs. Throws when Solana's cannot be read. */
 async function tokenPosRefs(l: limits.LimitTp): Promise<string[]> {
   if (l.chain === 'solana') {
-    return (await solanaRows().catch(() => []))
-      .map((r) => solRowRef.get(r.id))
-      .filter((r) => r?.mint === l.ca)
-      .map((r) => `sol:${r!.position}`);
+    const { list, missing } = await solOpen();
+    return [...list.filter((p) => p.tokenMint === l.ca), ...missing.filter((e) => e.mint === l.ca)].map((p) => `sol:${p.position}`);
   }
   const same = (a?: string) => (a ?? '').toLowerCase() === l.ca.toLowerCase();
   return [
@@ -7662,8 +7682,22 @@ async function tokenPosRefs(l: limits.LimitTp): Promise<string[]> {
   ];
 }
 
+/** Take profits that are due but could not read which positions are open: how often, and when to try again. */
+const limitWait = new Map<string, { n: number; until: number }>();
+
 async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   const uid = config.telegram.allowedUserId;
+  let open: string[] = [];
+  try {
+    if (l.kind === 'tp') open = await tokenPosRefs(l);
+  } catch (e) {
+    // Not read is not closed: the order stays, and is tried again soon.
+    const n = (limitWait.get(l.id)?.n ?? 0) + 1;
+    limitWait.set(l.id, { n, until: Date.now() + Math.min(60_000, 5_000 * n) });
+    console.error(`[limits] ${l.symbol} is due, but the positions could not be read (${n}x), retrying:`, (e as Error).message.slice(-160));
+    if (n === 1 || n % 10 === 0) await bot.telegram.sendMessage(uid, msg.msgLimitWaiting(l), html).catch(() => {});
+    return;
+  }
   const head = await bot.telegram.sendMessage(uid, msg.msgLimitTriggered(l, now), html);
   const mid = head.message_id;
   limitSeen = [];
@@ -7674,17 +7708,15 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
       // and wherever it was opened: bound to one id, HUNG's TP fired on 12 Nov 2026 at $842K
       // against a position closed hours earlier and left its replacement open. A PnL target
       // belongs to its own position's cost basis, so it closes that one only.
-      const refs = l.metric ? [l.posRef] : await tokenPosRefs(l);
+      const refs = l.metric ? open.filter((ref) => ref === l.posRef) : open;
       const fails: string[] = [];
       let closed = 0;
       for (const ref of refs) {
         const [k, id] = ref.split(':');
         const seen = limitSeen.length;
         if (k === 'sol') {
-          // Rows are re-read before each close: a ladder's legs close together with the first.
-          const row = id.slice(0, 8);
-          if (!(await solanaRows().catch(() => [])).some((r) => r.id === row)) continue;
-          await replay(mid, { data: `solcl:${row}` });
+          if (solStore.isClosed(id)) continue; // a ladder's legs close together with the first
+          await replay(mid, { data: `solcl:${id.slice(0, 8)}` });
         } else if (k === 'v4') {
           if (!v4store.getV4(id)) continue;
           await replay(mid, { data: `closev4go:${id}` });
@@ -7697,7 +7729,7 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
         else fails.push(`#${id.slice(0, 8)}: ${lastLine(out)}`);
       }
       if (fails.length) why = fails.join(' · ');
-      else if (!closed) why = refs.length ? 'the position is no longer open' : `no $${l.symbol} position is open in this wallet`;
+      else if (!closed) why = l.metric ? 'the position is no longer open' : `no $${l.symbol} position is open in this wallet`;
     } else if (l.chain === 'solana') {
       await replay(mid, { text: l.ca });
       const i = solPoolPicks.get(uid)?.pools.findIndex((p) => p.pool === l.poolRef) ?? -1;
@@ -7733,6 +7765,7 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   }
   // One shot either way: a failed order that stayed armed would retry every 30 seconds.
   limits.remove(l.id);
+  limitWait.delete(l.id);
   await bot.telegram.sendMessage(uid, msg.msgLimitResult(l, why), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) }).catch(() => {});
 }
 
@@ -7844,7 +7877,7 @@ async function posPnl(posRef: string): Promise<{ pct: number; usd: number } | nu
         // Meteora down, or the position not indexed yet: the same dollars by our own reading,
         // as the PnL card counts them -- the deposit at the SOL price it went in at, the value
         // and fees now at today's. Without a SOL price, the base figure as before.
-        const rows = await solanaRows();
+        const { rows } = await solanaRows();
         const rowId = [...solRowRef.entries()].find(([, r]) => r.position === id)?.[0];
         const row = rows.find((r) => r.id === rowId);
         if (row && row.pnlPct !== null && row.pnlUsd !== null) {
@@ -7887,10 +7920,13 @@ async function checkLimits(): Promise<void> {
   limitBusy = true;
   try {
     for (const l of limits.all()) {
+      if (l.chain === 'solana' && !solOn()) continue; // switched off: its orders wait until it is on again
+      if (Date.now() < (limitWait.get(l.id)?.until ?? 0)) continue;
       const now = await limitNow(l);
       if (now === null) continue;
       const hit = l.kind === 'tp' ? now >= (l.metric ? l.target ?? Infinity : l.targetMcap) : l.dir === 'below' ? now <= l.targetMcap : now >= l.targetMcap;
       if (hit) await fireLimit(l, now).catch((e) => console.error('[limits] fire failed:', (e as Error).message));
+      else limitWait.delete(l.id);
     }
   } finally {
     limitBusy = false;
@@ -7934,7 +7970,7 @@ bot.action(/^flip:(\w{8})$/, async (ctx: any) => {
   await ctx.answerCbQuery('Arming…');
   const wallet = e.wallet ?? solWallet.address();
   const [p, lp] = await Promise.all([
-    wallet ? solPositions(wallet).then((l) => l.find((x) => x.position === ref.position)).catch(() => undefined) : undefined,
+    wallet ? solPositions(wallet).then((r) => r.list.find((x) => x.position === ref.position)).catch(() => undefined) : undefined,
     lbPair(ref.pool).catch(() => null),
   ]);
   if (!p || !lp) return ctx.reply(msg.msgError('auto-flip', 'the position could not be read; try again in a moment'), html);
@@ -8001,10 +8037,8 @@ async function runFlip(e: solStore.SolEntry, kp: SolKeypair): Promise<void> {
     solClosing.delete(e.position);
   }
   if (r === 'gone') {
-    // Closed outside this path: nothing left to flip.
-    delete e.autoFlip;
-    delete e.flipBins;
-    solStore.record(e);
+    // Closed outside this path: nothing left to flip. A position this new may just not have reached the node yet.
+    if (solStore.settled(e)) solStore.forget([e.position]);
     return;
   }
   if (!r) {
@@ -8031,6 +8065,7 @@ async function runFlip(e: solStore.SolEntry, kp: SolKeypair): Promise<void> {
     .catch(() => {});
 }
 if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void checkFlips(), 2_000);
+else (globalThis as any).__checkFlips = checkFlips;
 
 /** An amount typed at the /add wizard's amount step. Returns true when the message was consumed. */
 async function handleAddAmount(ctx: any, raw: string): Promise<boolean> {

@@ -59,7 +59,8 @@ BSC also has public backup RPCs that take over when yours errors or stalls.
 | BSC | PancakeSwap v3, Uniswap v3 + v4 | BNB, USDT | always |
 | Solana | Meteora DLMM | SOL | when `SOLANA_ENABLED` and an RPC are set |
 
-Solana can be switched on and off at any time: `/settings` → **Chains on/off**.
+Solana can be switched on and off at any time: `/settings` → **Chains on/off**. While it is
+off, its take profits wait.
 
 **Solana** runs on its own code path rather than through the BSC one. It
 LPs only in Meteora DLMM pools, and every close ends in native SOL.
@@ -251,7 +252,9 @@ How it works, and what that means for you:
   can be missed.
 - When a take profit fires, the bot replays the same taps you would make, so every
   normal check still applies. It fills at the price of that moment, not at your target.
-- A take profit runs once. If it fails, the bot tells you why and removes it.
+- A take profit runs once. If it fails, the bot tells you why and removes it. If your
+  Solana positions cannot be read when it is due, nothing has run yet: the bot says so,
+  keeps the order, and tries again until they can be read.
 - Take profit only runs in LIVE mode.
 
 ---
@@ -390,6 +393,9 @@ What the bot does to protect you:
 - **A Solana transaction is sent to your RPC and the official one**, and re-sent every
   2 seconds until it confirms. If it expires, the bot asks the chain whether it landed
   before telling you anything, so a retry never opens a second position.
+- **A Solana position is dropped only once the chain says it is gone.** When your RPC fails
+  or lags behind, the cards say that positions can be missing, and the deposit, the ladder,
+  auto-flip and take profit are all kept.
 
 ---
 
@@ -446,6 +452,7 @@ a fake Telegram API.
 | Every read fails at once | Your RPC is rate-limiting you. Use a keyed endpoint |
 | "Insufficient funds" | Not enough native coin left for gas. Try `/unwrap` |
 | A Solana swap or LP is slow | Your Solana RPC is rate-limiting (HTTP 429). A paid plan fixes it |
+| "Solana could not be read in full" | Your Solana RPC failed or is behind. Nothing is lost: look again in a moment |
 | A position won't close | Check `journalctl`. The bot holds tokens rather than dump them at any price |
 
 ---

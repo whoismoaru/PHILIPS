@@ -108,7 +108,7 @@ bot.action('disconnectsol', async (ctx: any) => {
   const addr = solWallet.address();
   if (!addr) return ctx.answerCbQuery('No Solana wallet connected');
   await ctx.answerCbQuery();
-  const open = await solPositions(addr).then((l) => l.length).catch(() => null);
+  const open = await solPositions(addr).then((r) => r.list.length + r.missing.length).catch(() => null);
   return ctx.reply(msg.msgSolDisconnectConfirm(addr, open), {
     ...html,
     ...Markup.inlineKeyboard([

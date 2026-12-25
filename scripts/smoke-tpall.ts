@@ -14,16 +14,16 @@ const src = readFileSync('src/index.ts', 'utf8');
 const fire = src.slice(src.indexOf('async function fireLimit'), src.indexOf('const lastLine'));
 
 // Market cap: every position of the token. PnL: its own position, whose cost basis it reads.
-assert.match(fire, /const refs = l\.metric \? \[l\.posRef\] : await tokenPosRefs\(l\)/, 'a market-cap TP is bound to one position again');
+assert.match(fire, /const refs = l\.metric \? open\.filter\(\(ref\) => ref === l\.posRef\) : open;/, 'a market-cap TP is bound to one position again');
 assert.match(fire, /for \(const ref of refs\)/, 'the TP no longer walks every position');
 // A leg its ladder already closed is skipped, not reported as a failure.
 assert.match(fire, /if \(!v4store\.getV4\(id\)\) continue;/);
 assert.match(fire, /if \(store\.get\(id\)\?\.status !== 'ACTIVE'\) continue;/);
-assert.match(fire, /\.some\(\(r\) => r\.id === row\)\) continue;/);
+assert.match(fire, /if \(solStore\.isClosed\(id\)\) continue;/);
 
-// tokenPosRefs covers Solana rows by mint and both EVM stores by token address.
+// tokenPosRefs covers Solana positions by mint and both EVM stores by token address.
 const refs = src.slice(src.indexOf('async function tokenPosRefs'), src.indexOf('async function fireLimit'));
-for (const needle of ["r?.mint === l.ca", 'store.active()', 'v4store.allV4()']) assert.ok(refs.includes(needle), `tokenPosRefs lost ${needle}`);
+for (const needle of ['p.tokenMint === l.ca', 'store.active()', 'v4store.allV4()']) assert.ok(refs.includes(needle), `tokenPosRefs lost ${needle}`);
 
 // The Solana TP button works from the row alone; no store entry is required.
 const btn = src.slice(src.indexOf("bot.action(/^tp:(v3|v4|sol)"), src.indexOf('limitDrafts.set(ctx.from.id, { type: \'tp\''));
