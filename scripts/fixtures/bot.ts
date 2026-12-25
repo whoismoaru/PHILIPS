@@ -17,8 +17,11 @@ export const ME = 42;
 /** Everything the bot told Telegram, in order. `id` is the message it is about. */
 export const sent: Array<{ method: string; payload: any; id?: number }> = [];
 
-/** Set to make Telegram fail: called with every request, and what it throws is what the bot gets. */
-export const telegram: { fail?: (method: string, payload: any) => void } = {};
+/**
+ * Set `fail` to make Telegram fail: called with every request, and what it throws is what the bot
+ * gets. Set `answer` to answer for it: undefined leaves the answer as it is.
+ */
+export const telegram: { fail?: (method: string, payload: any) => void; answer?: (method: string, payload: any, signal?: AbortSignal) => any } = {};
 
 /** Answers for web requests, asked newest first. Undefined passes to the next; a throw is a network failure. */
 export const web: Array<(url: string, init?: any) => any> = [];
@@ -77,8 +80,10 @@ const buttonsOf = (payload: any): string[] => (payload.reply_markup?.inline_keyb
 /** The buttons each message shows now, oldest message first. */
 const shown = new Map<number, string[]>();
 // On the class: Telegraf builds a fresh client for every update.
-(Object.getPrototypeOf(Telegram.prototype) as any).callApi = async (method: string, payload: any) => {
+(Object.getPrototypeOf(Telegram.prototype) as any).callApi = async (method: string, payload: any, { signal }: { signal?: AbortSignal } = {}) => {
   telegram.fail?.(method, payload);
+  const answer = await telegram.answer?.(method, payload, signal);
+  if (answer !== undefined) return answer;
   const id: number | undefined = /^(send|edit)/.test(method) ? (payload.message_id ?? ++messageId) : undefined;
   sent.push({ method, payload, id });
   if (method === 'getMe') return { id: 1, is_bot: true, username: 'test' };

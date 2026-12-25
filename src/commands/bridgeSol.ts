@@ -1,15 +1,6 @@
 import { Markup } from 'telegraf';
 import { ethers } from 'ethers';
-import {
-  ComputeBudgetProgram,
-  Connection,
-  Keypair,
-  PublicKey,
-  TransactionInstruction,
-  TransactionMessage,
-  VersionedTransaction,
-  type AddressLookupTableAccount,
-} from '@solana/web3.js';
+import { PublicKey, TransactionInstruction, type AddressLookupTableAccount } from '@solana/web3.js';
 import { config } from '../config.js';
 import { bot, html, editProgress, parseAmt, isStaleFlow, sendTxNonceSafe } from '../core.js';
 import { FlowMap } from '../flows.js';
@@ -22,8 +13,7 @@ import * as pctPresets from '../pctPresets.js';
 import * as msg from '../messages.js';
 import * as solWallet from '../solana/walletStore.js';
 import { solBalance } from '../solana/jupiter.js';
-import { rpcUrl } from '../solana/rpc.js';
-import { highPriorityMicro, broadcastOfficial } from '../solana/fees.js';
+import { landInstructions, solConn } from '../solana/send.js';
 import { solUsd } from '../solana/holdings.js';
 import { getEthUsd } from '../screening.js';
 
@@ -43,7 +33,7 @@ async function evmGasUsd(cc: ChainCtx, hashes: string[]): Promise<number | null>
 /** The network fee of these Solana transactions, in dollars. */
 async function solGasUsd(sigs: string[]): Promise<number | null> {
   try {
-    const conn = new Connection(rpcUrl()!, 'confirmed');
+    const conn = solConn();
     let lam = 0;
     for (const s of sigs) lam += (await conn.getTransaction(s, { maxSupportedTransactionVersion: 0, commitment: 'confirmed' }))?.meta?.fee ?? 0;
     const px = await solUsd().catch(() => null);
@@ -120,10 +110,7 @@ async function relayFilled(requestId: string): Promise<boolean> {
 async function sendSolDeposit(data: any): Promise<string> {
   const kp = solWallet.keypair();
   if (!kp) throw new Error('No Solana key connected.');
-  const url = rpcUrl();
-  if (!url) throw new Error('No Solana RPC configured.');
-  const conn = new Connection(url, 'confirmed');
-  const user = Keypair.fromSeed(Buffer.from(kp.seed));
+  const conn = solConn();
   const ixs: TransactionInstruction[] = (data.instructions as any[]).map(
     (i) =>
       new TransactionInstruction({
@@ -137,38 +124,7 @@ async function sendSolDeposit(data: any): Promise<string> {
   )
     .map((r) => r.value)
     .filter((v): v is AddressLookupTableAccount => !!v);
-  const micro = Math.max(50_000, (await highPriorityMicro())?.micro ?? 0);
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
-  const message = new TransactionMessage({
-    payerKey: user.publicKey,
-    recentBlockhash: blockhash,
-    instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }), ComputeBudgetProgram.setComputeUnitPrice({ microLamports: micro }), ...ixs],
-  }).compileToV0Message(alts);
-  const tx = new VersionedTransaction(message);
-  tx.sign([user]);
-  const raw = tx.serialize();
-  const sig = await conn.sendRawTransaction(raw, { maxRetries: 3 });
-  const b64 = Buffer.from(raw).toString('base64');
-  broadcastOfficial(b64);
-  const resend = setInterval(() => {
-    conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
-    broadcastOfficial(b64);
-  }, 2_000);
-  try {
-    const r = await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed').catch(async (e) => {
-      // An expired wait is not an answer: ask the chain whether it landed before saying no.
-      for (let i = 0; i < 5; i++) {
-        const st = (await conn.getSignatureStatus(sig, { searchTransactionHistory: true }).catch(() => null))?.value;
-        if (st) return { value: { err: st.err } };
-        await new Promise((res) => setTimeout(res, 3_000));
-      }
-      throw new Error(`the deposit never landed (${sig}); nothing left the wallet, so it is safe to try again. ${(e as Error).message.slice(0, 60)}`);
-    });
-    if (r.value.err) throw new Error(`the deposit failed on-chain (${sig})`);
-  } finally {
-    clearInterval(resend);
-  }
-  return sig;
+  return landInstructions(kp, ixs, alts, 300_000, 'deposit');
 }
 
 // Route picked: which asset leaves (EVM -> SOL) or lands (SOL -> EVM).
@@ -309,13 +265,12 @@ async function run(ctx: any, f: Flow, amount: bigint): Promise<void> {
         ]),
       });
     await card(true);
-    // The tap does not wait for the arrival. Telegraf gives up on a tap after 90 seconds, and the bot
-    // then says "TRANSACTION ERROR, try again" about money that is already on its way.
+    // The tap does not wait for the arrival, or every tap after it would wait too.
     void relayFilled(q.requestId)
       .then((filled) => (filled ? card(false) : undefined))
       .catch((e) => console.error('[bridge-sol] the card could not be updated:', (e as Error).message));
   } catch (e) {
-    await editProgress(ctx, prog, msg.msgError('bridge', (e as Error).message));
+    await editProgress(ctx, prog, msg.msgError('bridge', e));
   } finally {
     inFlight.delete(uid);
     store.endMoneyOp();

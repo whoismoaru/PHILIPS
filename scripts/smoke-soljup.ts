@@ -1,5 +1,5 @@
 /**
- * One runnable check on the Solana buy path: the key, the signature, and the two ways this
+ * One runnable check on the Solana buy path: the key, the signature, and one way this
  * particular money path can lie to you.
  *
  * The signature is the part with no second chance. A Solana transaction is signed over the
@@ -9,9 +9,8 @@
  * were shown. The derivation is pinned to RFC 8032 test vector 1, so a change in how the
  * seed is wrapped cannot pass unnoticed.
  *
- * The other two: a secret key must not be confused with an address (base58 hides the
- * difference), and a transaction that lands and FAILS is not a completed buy -- the same
- * mistake that untracked a live BSC position on 20 Sep 2026.
+ * That one: a secret key must not be confused with an address (base58 hides the difference).
+ * What becomes of the transaction once it is sent is checked in smoke-sollanded.ts.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -80,11 +79,6 @@ assert.equal(WSOL, 'So11111111111111111111111111111111111111112', 'wrapped SOL m
 assert.equal(LAMPORTS, 1e9, 'SOL has 9 decimals');
 assert.equal(routeLabel({ routePlan: [{ swapInfo: { label: 'Meteora DLMM' } }] } as any), 'Meteora DLMM');
 assert.equal(routeLabel({} as any), 'Jupiter', 'a route with no venues still needs a name');
-
-// --- A transaction that lands and FAILS is not a completed buy ---
-assert.ok(/if \(s\.err\) \{[\s\S]{0,200}throw new Error/.test(jup), 'an on-chain error must stop the flow, not be reported as success');
-assert.ok(/confirmationStatus === 'confirmed'/.test(jup), 'the swap is only done once the network confirms it');
-assert.ok(/not confirmed within/.test(jup), 'a timeout must be said out loud, never treated as success');
 
 // --- The flow: the amount IS the confirmation, and one amount is one buy ---
 // No confirm tap on the live path, matching the EVM swap since 16 Sep 2026.

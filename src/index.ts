@@ -29,6 +29,7 @@ import { mintRisk } from './solana/mintSafety.js';
 import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
+import { mayLand } from './solana/land.js';
 import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SLIP_MAX_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
 import { USDC as SOL_USDC } from './solana/bases.js';
 import * as solStore from './solana/store.js';
@@ -4453,7 +4454,7 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
     );
   } catch (e) {
     console.error(`[sol-lp] ${f.pick.pool} ${fmtSol(lamports)} SOL failed:`, (e as Error).message);
-    return say(msg.msgError('add', (e as Error).message));
+    return say(msg.msgError('add', e));
   }
 }
 
@@ -4501,7 +4502,7 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     const dep = await solToBase(f, lamports, kp);
     if (dep !== lamports) for (const l of legs) l.amount = (l.amount * dep) / lamports;
   } catch (e) {
-    return say(msg.msgError('add', (e as Error).message));
+    return say(msg.msgError('add', e));
   }
   for (let k = 0; k < legs.length; k++) {
     await say(msg.msgProgress(`opening leg ${k + 1}/${legs.length} of ${fmtSol(lamports)} SOL into ${f.pick.pair}…`));
@@ -4527,9 +4528,8 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
       });
     } catch (e) {
       console.error(`[sol-lp] ladder leg ${k + 1}/${legs.length} failed:`, (e as Error).message);
-      return say(
-        msg.msgError('add', `Leg ${k + 1} of ${legs.length} failed: ${(e as Error).message}. ${k} leg${k === 1 ? ' is' : 's are'} open and listed in /positions.`),
-      );
+      const why = new Error(`Leg ${k + 1} of ${legs.length} failed: ${(e as Error).message}. ${k} leg${k === 1 ? ' is' : 's are'} open and listed in /positions.`);
+      return say(msg.msgError('add', Object.assign(why, e)));
     }
   }
   const gas = await solTxFee(sigs[sigs.length - 1]);
@@ -4696,7 +4696,7 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
       // this line existed that sentence was simply untrue: journald held nothing at all
       // for a failed Solana money path.
       console.error(`[sol-buy] ${f.mint} ${fmtSol(lamports)} SOL failed:`, (e as Error).message);
-      return say(msg.msgError('buy', (e as Error).message));
+      return say(msg.msgError('buy', e));
     }
   }
 
@@ -5531,7 +5531,7 @@ async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, a
     return;
   } catch (e) {
     console.error(`[sol-sell] ${h.mint} ${amount} failed:`, (e as Error).message);
-    return show(msg.msgError('swap', (e as Error).message));
+    return show(msg.msgError('swap', e));
   }
 }
 
@@ -5740,11 +5740,11 @@ function solSweepLater(chatId: number, mint: string, amount: bigint, position: s
         .sendMessage(chatId, msg.msgSwept({ symbol, tokenId: position.slice(0, 8), amountLabel: `${Number((Number(out) / 1e9).toFixed(5))} SOL`, dryRun: false }), html)
         .catch(() => {});
     } catch (e) {
-      if (tries >= 30) {
-        console.error(`[sol-sweep] ${symbol} gave up after ${tries} tries:`, (e as Error).message.slice(0, 120));
-        await bot.telegram
-          .sendMessage(chatId, msg.msgError('sweep', `$${symbol} could not be sold for SOL after 15 minutes. It is in your wallet: sell it with /swap.`), html)
-          .catch(() => {});
+      const { message } = e as Error;
+      if (tries >= 30 || mayLand(e)) {
+        console.error(`[sol-sweep] ${symbol} gave up after ${tries} tries:`, message.slice(0, 120));
+        const why = mayLand(e) ? Object.assign(new Error(`$${symbol}: ${message}`), e) : `$${symbol} could not be sold for SOL after 15 minutes. It is in your wallet: sell it with /swap.`;
+        await bot.telegram.sendMessage(chatId, msg.msgError('sweep', why), html).catch(() => {});
         onDone?.(0n);
         return;
       }
@@ -5910,16 +5910,21 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
             // What actually arrived, not the quote: the card has to match the wallet.
             return (await solArrived(kp, before)) ?? BigInt(q.outAmount);
           } catch (e) {
-            if (i >= 4) throw e;
+            if (i >= 4 || mayLand(e)) throw e;
             console.error(`[sol-close] ${what} -> SOL try ${i + 1} failed, retrying:`, (e as Error).message.slice(0, 120));
             await new Promise((r) => setTimeout(r, 1_500));
           }
         }
       } catch (e) {
+        const { message } = e as Error;
+        console.error(`[sol-close] ${what} -> SOL failed:`, message.slice(0, 160));
+        if (mayLand(e)) {
+          notes.push(`${what} → SOL: ${message}. Check /portfolio before you sell it again`);
+          return 0n;
+        }
         // It stays in the wallet and /swap can move it; the close itself succeeded.
         leftover = true;
         unswapped.push({ mint, amount });
-        console.error(`[sol-close] ${what} -> SOL failed:`, (e as Error).message.slice(0, 160));
         notes.push(`Swap ${what} → SOL failed: retrying in the background`);
         return 0n;
       }
@@ -6024,7 +6029,7 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
     return true;
   } catch (e) {
     console.error(`[sol-close] ${ref.position} failed:`, (e as Error).message);
-    await editProgress(ctx, prog, msg.msgError('close', (e as Error).message));
+    await editProgress(ctx, prog, msg.msgError('close', e));
     return false;
   } finally {
     solClosing.delete(ref.position);
@@ -7678,8 +7683,8 @@ async function replay(messageId: number, what: { text?: string; data?: string })
   const n = Date.now();
   await bot.handleUpdate(
     what.data
-      ? ({ update_id: n, callback_query: { id: `lim-${n}`, from, chat_instance: 'limit', data: what.data, message: { message_id: messageId, date: 0, chat, from, text: '' } } } as any)
-      : ({ update_id: n, message: { message_id: messageId, date: Math.floor(n / 1000), chat, from, text: what.text } } as any),
+      ? ({ update_id: n, replay: true, callback_query: { id: `lim-${n}`, from, chat_instance: 'limit', data: what.data, message: { message_id: messageId, date: 0, chat, from, text: '' } } } as any)
+      : ({ update_id: n, replay: true, message: { message_id: messageId, date: Math.floor(n / 1000), chat, from, text: what.text } } as any),
   );
 }
 
@@ -8253,7 +8258,7 @@ bot.catch((err, ctx) => {
   // The button spins until it times out if an error occurs before answerCbQuery.
   if (ctx.callbackQuery) ctx.answerCbQuery('Failed. See the message.').catch(() => {});
   console.error('Bot error:', err);
-  ctx.reply?.(msg.msgError('bot', (err as Error).message), html).catch(() => {});
+  ctx.reply?.(msg.msgError('bot', err), html).catch(() => {});
 });
 
 /**

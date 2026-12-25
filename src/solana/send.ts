@@ -10,7 +10,9 @@ import {
   type AddressLookupTableAccount,
 } from '@solana/web3.js';
 import { rpcUrl } from './rpc.js';
-import { highPriorityMicro, broadcastOfficial } from './fees.js';
+import { highPriorityMicro } from './fees.js';
+import { land } from './land.js';
+import { encodeBase58 } from './addr.js';
 import type { SolKeypair } from './keys.js';
 
 const WSOL = 'So11111111111111111111111111111111111111112';
@@ -23,63 +25,31 @@ export function solConn(): Connection {
 }
 
 /**
- * Sign and land a set of instructions: the official "high" fee bid, sent to our RPC and
- * the official one, re-broadcast every 2s until confirmed. An expired wait asks the chain
- * whether it landed before calling it a failure.
+ * Sign and land a set of instructions at the official "high" fee bid. `what` is what they are
+ * called in an error.
  */
 export async function landInstructions(
   kp: SolKeypair,
   ixs: TransactionInstruction[],
   alts: AddressLookupTableAccount[] = [],
   cuLimit = 200_000,
+  what = 'transaction',
 ): Promise<string> {
   const conn = solConn();
   const user = Keypair.fromSeed(Buffer.from(kp.seed));
   const micro = Math.max(50_000, (await highPriorityMicro())?.micro ?? 0);
-  // A preflight "Blockhash not found" means a lagging node simulated it and nothing was
-  // forwarded, so a fresh hash and a resend cannot land twice (same fix as lp.ts).
-  let blockhash = '', lastValidBlockHeight = 0, raw: Uint8Array = new Uint8Array(), sig = '';
-  for (let i = 0; ; i++) {
-    ({ blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed'));
-    const message = new TransactionMessage({
-      payerKey: user.publicKey,
-      recentBlockhash: blockhash,
-      instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit }), ComputeBudgetProgram.setComputeUnitPrice({ microLamports: micro }), ...ixs],
-    }).compileToV0Message(alts);
-    const tx = new VersionedTransaction(message);
-    tx.sign([user]);
-    raw = tx.serialize();
-    try {
-      sig = await conn.sendRawTransaction(raw, { maxRetries: 3 });
-      break;
-    } catch (e) {
-      if (i < 2 && /blockhash not found/i.test((e as Error).message)) {
-        await new Promise((r) => setTimeout(r, 1_500));
-        continue;
-      }
-      throw e;
-    }
-  }
-  const b64 = Buffer.from(raw).toString('base64');
-  broadcastOfficial(b64);
-  const resend = setInterval(() => {
-    conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
-    broadcastOfficial(b64);
-  }, 2_000);
-  try {
-    const r = await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed').catch(async (e) => {
-      for (let i = 0; i < 5; i++) {
-        const st = (await conn.getSignatureStatus(sig, { searchTransactionHistory: true }).catch(() => null))?.value;
-        if (st) return { value: { err: st.err } };
-        await new Promise((res) => setTimeout(res, 3_000));
-      }
-      throw new Error(`the transaction never landed (${sig}); nothing left the wallet, so it is safe to try again. ${(e as Error).message.slice(0, 60)}`);
-    });
-    if (r.value.err) throw new Error(`the transaction failed on-chain (${sig})`);
-  } finally {
-    clearInterval(resend);
-  }
-  return sig;
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
+  const message = new TransactionMessage({
+    payerKey: user.publicKey,
+    recentBlockhash: blockhash,
+    instructions: [ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit }), ComputeBudgetProgram.setComputeUnitPrice({ microLamports: micro }), ...ixs],
+  }).compileToV0Message(alts);
+  const tx = new VersionedTransaction(message);
+  tx.sign([user]);
+  const signature = encodeBase58(tx.signatures[0]);
+  const err = await land({ base64: Buffer.from(tx.serialize()).toString('base64'), signature, lastValidBlockHeight }, what);
+  if (err) throw new Error(`the ${what} failed on-chain (${signature})`);
+  return signature;
 }
 
 const ata = (owner: PublicKey, mint: PublicKey, program: PublicKey) =>

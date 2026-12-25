@@ -25,7 +25,7 @@ export async function relayQuote(order: {
   if (!config.relay.apiKey) throw new Error('Relay needs RELAY_API_KEY in .env.');
   const res = await fetch(`${RELAY_API}/quote/v3`, {
     method: 'POST',
-    // A hung quote must not hold the command until the 90s bot timeout.
+    // A hung quote must not hold up the command, and every tap after it.
     signal: AbortSignal.timeout(15_000),
     headers: { 'content-type': 'application/json', 'x-api-key': config.relay.apiKey },
     body: JSON.stringify({ ...order, amount: order.amount.toString(), tradeType: 'EXACT_INPUT' }),

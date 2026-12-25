@@ -296,7 +296,8 @@ something else, and the older card answers "Expired" and does nothing. Closing a
 always works, from any card.
 
 **A failed swap is checked before it is tried again.** On BSC the bot has several routes, and
-it moves on to the next one only once the chain shows that the last one spent nothing. When it
+it moves on to the next one only once the chain shows that the last one spent nothing. On Solana
+it says that trying again is safe only once no block can take the transaction any more. When it
 cannot tell, it stops and says that the transaction may still land.
 
 ---
@@ -401,8 +402,7 @@ What the bot does to protect you:
   mempool waiting to be sandwiched.
 - **Every BSC transaction is simulated first.** If the simulation fails, nothing is sent.
 - **A Solana transaction is sent to your RPC and the official one**, and re-sent every
-  2 seconds until it confirms. If it expires, the bot asks the chain whether it landed
-  before telling you anything, so a retry never opens a second position.
+  2 seconds until the chain says what became of it. It is signed once, so it can land only once.
 - **A Solana position is dropped only once the chain says it is gone.** When your RPC fails
   or lags behind, the cards say that positions can be missing, and the deposit, the ladder,
   auto-flip and take profit are all kept.

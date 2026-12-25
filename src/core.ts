@@ -16,7 +16,13 @@ import { CHAINS, getChain } from './chains.js';
  * never the other way, which is what keeps the split of index.ts free of import cycles.
  */
 
-export const bot = new Telegraf(config.telegram.botToken);
+/** The updates behind a tap wait until it is done, but no longer than this. */
+const TAP_MS = 90_000;
+/** A limit order waits for each step of its own. One that hangs must not hold up the other orders for good. */
+const STEP_MS = 5 * 60_000;
+
+// Without Telegraf's own timeout, which called a tap a failure at 90 seconds while it was still working.
+export const bot = new Telegraf(config.telegram.botToken, { handlerTimeout: Infinity });
 // --- Guard: only the owner may use the bot ---
 // FIRST, here in core.ts: ES imports run before index.ts's body, so every command and button
 // registered in commands/*.ts used to sit AHEAD of this guard -- a stranger could open
@@ -39,11 +45,25 @@ bot.use((ctx, next) => {
   // not guessed.
   const t0 = Date.now();
   const what = (ctx.message as any)?.text?.split(' ')[0] ?? (ctx.callbackQuery as any)?.data ?? ctx.updateType;
-  return Promise.resolve(next()).finally(() => {
+  const work = Promise.resolve(next()).finally(() => {
     const ms = Date.now() - t0;
     if (ms > 1500) console.log(`[slow] ${String(what).slice(0, 40)} took ${ms}ms`);
   });
+  return whileItLasts(ctx, work);
 });
+
+/** Wait for a tap. One that takes too long goes on by itself, beside the ones after it. */
+async function whileItLasts(ctx: any, work: Promise<void>): Promise<void> {
+  const step = 'replay' in ctx.update;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<true>((r) => (timer = setTimeout(r, step ? STEP_MS : TAP_MS, true)));
+  if (!(await Promise.race([work, late]).finally(() => clearTimeout(timer)))) return;
+  const note = step ? undefined : await ctx.reply(msg.msgStillWorking(), html).catch(() => undefined);
+  void work
+    .catch((e) => (bot as any).handleError(e, ctx))
+    .finally(() => note && ctx.telegram.deleteMessage(ctx.chat.id, note.message_id).catch(() => {}));
+  if (step) throw Object.assign(new Error(`still not done after ${STEP_MS / 60_000} minutes`), { unsettled: true });
+}
 
 /**
  * The ownership mark at the foot of EVERY message.

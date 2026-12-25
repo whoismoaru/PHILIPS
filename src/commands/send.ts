@@ -437,7 +437,7 @@ async function execSend(ctx: any, order?: SendFlow) {
       ...Markup.inlineKeyboard(txButtons(cc.key, [hash]).map((row) => row.map((x) => Markup.button.url(x.text, x.url)))),
     });
   } catch (e) {
-    await ctx.reply(msg.msgError('send', (e as Error).message), html);
+    await ctx.reply(msg.msgError('send', e), html);
   } finally {
     sending.delete(uid);
     store.endMoneyOp();
