@@ -1,7 +1,7 @@
 import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
-import { swapTokenToEthRobust, swapTokenToStableRobust } from './relay.js';
+import { heldBefore, sellProceeds } from './cashOut.js';
 import { sendTxNonceSafe, mapLimit } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
@@ -297,20 +297,48 @@ function isTransferBlocked(e: unknown): boolean {
   return data.startsWith('0x90bfb865') && data.includes('a9059cbb');
 }
 
+/** What the cash-out after a v4 burn did, for the close card. */
+type CashOutV4 = { notes: string[]; cashTxHashes: string[]; leftover: boolean };
+const NOTHING_SOLD: CashOutV4 = { notes: [], cashTxHashes: [], leftover: false };
+
+/** After a burn: sell the tokens it returned into the base. */
+async function cashOutV4(
+  c: { tokenId: string; symbol: string; base: 'ETH' | 'USDG' | null; other: string | null; before: bigint | null; closeTx: string },
+  cc: ChainCtx,
+): Promise<CashOutV4> {
+  const { base, other } = c;
+  if (!base) return NOTHING_SOLD;
+  const notes: string[] = [];
+  let sold: { txHashes: string[]; leftover: boolean } = { txHashes: [], leftover: false };
+  if (other && other !== ethers.ZeroAddress) sold = await sellProceeds({ ...c, token: other, baseKind: base === 'ETH' ? 'weth' : 'usdt' }, cc, notes);
+
+  // ETH base: Uniswap's fallback route yields WETH, so unwrap to native ETH and make
+  // "everything to ETH" actually true (matching v3's stopAndCashOut).
+  if (base === 'ETH') {
+    try {
+      const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
+      if (wbal > 0n) {
+        await (await cc.weth.withdraw(wbal)).wait();
+        notes.push(`Unwrap W${cc.nativeSymbol} → ${cc.nativeSymbol}`);
+      }
+    } catch {
+      /* WETH stays in the wallet — not fatal, it can be unwrapped manually */
+    }
+  }
+  return { notes, cashTxHashes: sold.txHashes, leftover: sold.leftover };
+}
+
 export async function closePositionV4(
   tokenId: string,
   cc: ChainCtx,
   opts: { dryRun: boolean },
-): Promise<{
+): Promise<CashOutV4 & {
   dryRun?: boolean;
   txHash?: string;
   sym0: string;
   sym1: string;
   base: 'ETH' | 'USDG' | null;
-  other?: string; // token non-base → jurnal & kandidat sweep
-  cashedOut?: string;
-  cashTxHashes?: string[];
-  leftover?: string;
+  other?: string; // the non-base token address, used by the journal
   unprotected?: boolean; // the burn was forced through without a price floor
   /** The symbol of a side that had to be FORFEITED because the token refuses transfers. */
   forfeited?: string;
@@ -383,64 +411,15 @@ export async function closePositionV4(
     forfeited = await tokenSymbol(otherCur, cc).catch(() => 'the token side');
     console.log(`[v4] #${tokenId}: ${forfeited} cannot be transferred out of the pool; closing by forfeiting its dust and taking the ${base}`);
   }
-  if (opts.dryRun) return { dryRun: true, sym0, sym1, base, other: other ?? undefined, unprotected: mins.unprotected, forfeited };
+  const closing = { sym0, sym1, base, other: other ?? undefined, unprotected: mins.unprotected, forfeited };
+  if (opts.dryRun) return { ...NOTHING_SOLD, ...closing, dryRun: true };
 
+  // Tokens of the same kind held before the burn are not this position's, and stay.
+  const before = other ? await heldBefore(other, cc) : null;
   const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(payload, deadline));
   const rc = await tx.wait();
-  const out: {
-    txHash: string;
-    sym0: string;
-    sym1: string;
-    base: 'ETH' | 'USDG' | null;
-    other?: string; // the non-base token address, used by the journal and as a sweep candidate
-    cashedOut?: string;
-    cashTxHashes?: string[];
-    leftover?: string;
-    unprotected?: boolean;
-    forfeited?: string;
-  } = {
-    txHash: rc?.hash ?? tx.hash,
-    sym0,
-    sym1,
-    base,
-    other: other ?? undefined,
-    unprotected: mins.unprotected,
-    forfeited,
-  };
-
-  // Cash out: swap the leftover token to base. Best-effort; on failure it stays as a leftover, not lost.
-  if (base && other && other !== ethers.ZeroAddress) {
-    try {
-      const erc = new ethers.Contract(other, ['function balanceOf(address) view returns (uint256)'], cc.provider);
-      const bal: bigint = await erc.balanceOf(cc.wallet.address);
-      if (bal > 0n) {
-        const r = base === 'ETH'
-          ? await swapTokenToEthRobust(other, bal, cc)
-          : await swapTokenToStableRobust(other, bal, stableOf(cc)!.addr, cc);
-        // The chain's real symbol (USDT on BSC), not the internal 'USDG' kind; route without its
-        // '-stable' suffix, which named the code path, not the asset.
-        out.cashTxHashes = r.txHashes ?? [];
-        out.cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-stable\b/, '')}`;
-      }
-    } catch (e) {
-      out.leftover = (e as Error).message.slice(0, 100); // token receh tetap di wallet (aman)
-    }
-  }
-
-  // ETH base: Uniswap's fallback route yields WETH, so unwrap to native ETH and make
-  // "everything to ETH" actually true (matching v3's stopAndCashOut).
-  if (base === 'ETH') {
-    try {
-      const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
-      if (wbal > 0n) {
-        await (await cc.weth.withdraw(wbal)).wait();
-        out.cashedOut = out.cashedOut ? `${out.cashedOut} + unwrap W${cc.nativeSymbol}` : `${cc.nativeSymbol} (unwrap W${cc.nativeSymbol})`;
-      }
-    } catch {
-      /* WETH stays in the wallet — not fatal, it can be unwrapped manually */
-    }
-  }
-  return out;
+  const txHash = rc?.hash ?? tx.hash;
+  return { ...closing, txHash, ...(await cashOutV4({ tokenId, symbol: `${sym0}/${sym1}`, base, other, before, closeTx: txHash }, cc)) };
 }
 
 /**
@@ -514,7 +493,7 @@ export async function closeLadderV4(
   tokenIds: string[],
   cc: ChainCtx,
   opts: { dryRun: boolean },
-): Promise<{ dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; cashedOut?: string; cashTxHashes?: string[]; unprotected?: string[]; gone?: string[] }> {
+): Promise<CashOutV4 & { dryRun?: boolean; txHash?: string; base: 'ETH' | 'USDG' | null; other?: string; sym0: string; sym1: string; baseOutWei: bigint; unprotected?: string[]; gone?: string[] }> {
   const pmAddr = V4_PM[cc.key];
   if (!pmAddr) throw new Error(`Uniswap v4 is not supported on ${cc.label}.`);
   const pm = new ethers.Contract(pmAddr, V4_WRITE_ABI, cc.wallet);
@@ -573,33 +552,18 @@ export async function closeLadderV4(
   const unlockData = coder.encode(['bytes', 'bytes[]'], [ethers.hexlify(new Uint8Array(actionBytes)), params]);
   const deadline = Math.floor(Date.now() / 1000) + 600;
   await pm.modifyLiquidities.staticCall(unlockData, deadline, { from: cc.wallet.address });
-  if (opts.dryRun) return { dryRun: true, base, other: other ?? undefined, sym0, sym1, baseOutWei: 0n, unprotected: unprotectedIds, gone };
+  const closing = { base, other: other ?? undefined, sym0, sym1, unprotected: unprotectedIds, gone };
+  if (opts.dryRun) return { ...NOTHING_SOLD, ...closing, dryRun: true, baseOutWei: 0n };
 
+  const before = other ? await heldBefore(other, cc) : null;
   const tx = await sendTxNonceSafe(cc.wallet as ethers.Wallet, await pm.modifyLiquidities.populateTransaction(unlockData, deadline));
   const rc = await tx.wait();
-  let cashedOut: string | undefined;
-  let cashTxHashes: string[] = [];
-  // Swap the whole token proceeds (aggregated across legs) to base in one go.
-  if (base && other && other !== ethers.ZeroAddress) {
-    try {
-      const erc = new ethers.Contract(other, ['function balanceOf(address) view returns (uint256)'], cc.provider);
-      const bal: bigint = await erc.balanceOf(cc.wallet.address);
-      if (bal > 0n) {
-        const r = base === 'ETH' ? await swapTokenToEthRobust(other, bal, cc) : await swapTokenToStableRobust(other, bal, stableOf(cc)!.addr, cc);
-        cashTxHashes = r.txHashes ?? [];
-        cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-stable\b/, '')}`;
-      }
-    } catch { /* token receh tetap di wallet */ }
-  }
-  if (base === 'ETH') {
-    try {
-      const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
-      if (wbal > 0n) await (await cc.weth.withdraw(wbal)).wait();
-    } catch { /* leave the WETH as it is */ }
-  }
+  const txHash = rc?.hash ?? tx.hash;
+  // The token proceeds of every leg are sold in one go.
+  const sold = await cashOutV4({ tokenId: tokenIds[0], symbol: `${sym0}/${sym1}`, base, other, before, closeTx: txHash }, cc);
   const afterWei = await readBase();
   const baseOutWei = afterWei > beforeWei ? afterWei - beforeWei : 0n;
-  return { txHash: rc?.hash ?? tx.hash, base, other: other ?? undefined, sym0, sym1, baseOutWei, cashedOut, cashTxHashes, unprotected: unprotectedIds, gone };
+  return { ...closing, ...sold, txHash, baseOutWei };
 }
 
 // Per-chain cache of the v4 list (short TTL): several commands (/status,

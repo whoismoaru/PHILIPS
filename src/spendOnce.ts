@@ -16,7 +16,7 @@ const SETTLE_MS = 20_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** What the wallet holds of a token, at a block. Native counts with its wrapped form: some routes pay out in that. */
-async function held(token: string, ctx: ChainCtx, blockTag?: number): Promise<bigint> {
+export async function held(token: string, ctx: ChainCtx, blockTag?: number): Promise<bigint> {
   const at = blockTag === undefined ? {} : { blockTag };
   const erc20 = (a: string) =>
     new ethers.Contract(a, ['function balanceOf(address) view returns (uint256)'], ctx.provider).balanceOf(ctx.wallet.address, at) as Promise<bigint>;
@@ -29,7 +29,7 @@ async function held(token: string, ctx: ChainCtx, blockTag?: number): Promise<bi
  * Wait until none of these transactions can still land: each has its receipt, or its nonce went to
  * another one. Returns the block to read balances at, undefined for the latest; null when time ran out.
  */
-async function settle(txs: ChainCtx['sent'], ctx: ChainCtx): Promise<{ block?: number } | null> {
+export async function settle(txs: ChainCtx['sent'], ctx: ChainCtx): Promise<{ block?: number } | null> {
   const until = Date.now() + SETTLE_MS;
   for (let overtaken = 0; ; ) {
     const receipts = await Promise.all(txs.map((t) => ctx.provider.getTransactionReceipt(t.hash).catch(() => null)));

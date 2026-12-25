@@ -1,10 +1,11 @@
 import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail } from './uniswap.js';
-import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf, type BaseKind } from './chains.js';
-import { swapTokenToEthRobust, swapTokenToStableRobust } from './relay.js';
+import { getChain, CHAINS, baseOf, baseDecimalsOf, ctxOf } from './chains.js';
+import { leftovers, leftoverOf, recount, setLeftover, swapToBase } from './cashOut.js';
+import { settle } from './spendOnce.js';
 import { ethers } from 'ethers';
-import { chainOf, isSupported } from './retiredChains.js';
+import { chainOf } from './retiredChains.js';
 import * as store from './store.js';
 import * as alerts from './alerts.js';
 import * as journal from './journal.js';
@@ -62,9 +63,7 @@ function dropLadder(base: number): number[] {
 }
 const SWEEP_EVERY_MS = 60_000; // sweep leftover tokens every minute, i.e. on every monitor tick
 const SWEEP_COOLDOWN_MS = 6 * 3_600_000; // per token max 1 percobaan / 6 jam
-const SWEEP_RECENT_MS = 24 * 3_600_000; // cash-out leftovers always surface in the first hours
 const DUST_COOLDOWN_MS = 7 * 24 * 3_600_000; // a token that is "too small" backs off for 7 days
-const SWEEP_RETRY_BACKOFF_MS = 10 * 60_000; // a transient RPC failure backs off for 10 minutes
 const SWEEP_FILE = join(process.cwd(), 'data', 'sweep.json');
 const html = { parse_mode: 'HTML' as const };
 // nextSweep[key] = the earliest epoch ms this token may be swept again. Persisted to
@@ -88,132 +87,57 @@ function saveSweep() {
   }
 }
 
-/** Drop the STOPPED record for this token: its leftover is no longer in the wallet. */
-function reapStopped(ca: string, chain?: string): void {
-  const st = store
-    .all()
-    .find(
-      (x) =>
-        x.status === 'STOPPED' &&
-        chainOf(x) === chainOf({ chain }) &&
-        x.ca?.toLowerCase() === ca.toLowerCase(),
-    );
-  if (st) store.remove(st.tokenId);
-}
-
-/** Sweep leftover tokens from a failed cash-out in the wallet into the position's base. Non-fatal. */
+/** Sell the tokens that closed positions brought back and that would not sell at the time: that amount, never the whole balance. Non-fatal. */
 async function sweepLeftovers(bot: Telegraf) {
   if (Date.now() - lastSweepRun < SWEEP_EVERY_MS) return;
   lastSweepRun = Date.now();
-  const seen = new Set<string>();
-  // Candidates are GENUINE leftovers only: STOPPED positions, plus tokens from a close in
-  // the last 24 hours whose record may already be gone. Never every token ever LP'd --
-  // that would sell a spot bag bought with /buy along with it.
-  const candidates = [
-    ...store
-      .all()
-      .filter((r) => r.status === 'STOPPED')
-      .map((r) => ({
-        tokenId: r.tokenId,
-        ca: r.ca,
-        chain: r.chain,
-        venue: r.venue,
-        symbol: r.symbol,
-        baseKind: r.baseKind,
-        cap: r.leftoverWei ? BigInt(r.leftoverWei) : undefined,
-      })),
-    ...journal
-      .readMine(80)
-      .filter((e) => e.ca && e.chain !== 'solana' && isSupported(chainOf(e)) && Date.now() - e.closedAt < SWEEP_RECENT_MS)
-      .map((e) => ({
-        tokenId: e.tokenId,
-        ca: e.ca as string,
-        chain: e.chain,
-        venue: undefined as string | undefined,
-        symbol: e.symbol,
-        baseKind: e.baseKind as BaseKind | undefined, // a supported chain, so a supported base
-        cap: undefined as bigint | undefined,
-      })),
-  ];
-  for (const r of candidates) {
-    if (!r.ca) continue;
-    const key = `${chainOf(r)}:${r.ca.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (Date.now() < (nextSweep.get(key) ?? 0)) continue;
-    const cc = ctxOf(r);
+  // Older versions kept the amount on the position's own record. One that has no amount cannot
+  // be told from tokens you hold, so those stay in the wallet.
+  for (const r of store.all().filter((x) => x.status === 'STOPPED')) {
+    if (r.ca && r.leftoverWei) {
+      const more = leftoverOf(chainOf(r), r.ca);
+      const amount = BigInt(r.leftoverWei) + BigInt(more?.amountWei ?? 0);
+      setLeftover({ chain: chainOf(r), venue: r.venue, ca: r.ca, symbol: r.symbol, baseKind: r.baseKind ?? 'weth', tokenId: r.tokenId, amountWei: `${amount}`, keepWei: more?.keepWei ?? '0' });
+    }
+    store.remove(r.tokenId);
+  }
+  for (const l of leftovers()) {
+    const key = `${l.chain}:${l.ca.toLowerCase()}`;
+    const cc = ctxOf(l);
+    // The sale that failed may still go through. Until that is clear, nothing is sold again.
+    if (!(await settle(cc.sent.slice(-1), cc))) continue;
+    // Counted every minute, also while the next try is hours away. Sell the leftover by hand and
+    // buy the token again, and none of the new tokens are taken for it.
+    const amt = await recount(l, cc).catch(() => 0n);
+    if (amt === 0n || Date.now() < (nextSweep.get(key) ?? 0)) continue;
+    nextSweep.set(key, Date.now() + SWEEP_COOLDOWN_MS);
+    saveSweep();
+    if (config.safety.dryRun) continue;
     try {
-      const t = new ethers.Contract(r.ca, ERC20_ABI, cc.wallet);
-      const bal: bigint = await t.balanceOf(cc.wallet.address);
-      if (bal === 0n) {
-        // Nothing left to recover: the balance was swept earlier or sold by hand. This
-        // used to just `continue`, so a dead record stayed in the store for good and was
-        // retried every round (币安城 sat there from 11 Aug with a zero on-chain balance).
-        // Reap it here instead.
-        reapStopped(r.ca, r.chain);
-        continue;
-      }
-      // Sell at most THIS position's leftover, never a spot bag of the same token held
-      // separately. An older record without a cap falls back to the whole balance.
-      const amt = r.cap !== undefined && r.cap < bal ? r.cap : bal;
-      if (amt === 0n) continue;
-      nextSweep.set(key, Date.now() + SWEEP_COOLDOWN_MS);
-      saveSweep();
-      if (config.safety.dryRun) continue;
       // Sweep back to the position's OWN base. This always went to native once: closing a
       // USDT position and recovering its dust as BNB quietly changed both the denomination
       // and the exposure, and left the result impossible to match against the deposit.
-      const stableAsset = r.baseKind && r.baseKind !== 'weth' ? baseAssetOf(cc, r.baseKind) : undefined;
-      const stableAddr = stableAsset?.address;
-      const res = stableAddr
-        ? await swapTokenToStableRobust(r.ca, amt, stableAddr, cc).then((x) => ({
-            outEthWei: x.outWei,
-            route: x.route,
-            unit: stableAsset!.symbol,
-            dec: baseDecimalsOf(r.chain, r.baseKind),
-          }))
-        : await swapTokenToEthRobust(r.ca, amt, cc).then((x) => ({
-            outEthWei: x.outEthWei,
-            route: x.route,
-            unit: cc.nativeSymbol,
-            dec: 18,
-          }));
-      // The leftover is recovered, so the STOPPED record has no reason to stay -- kept,
-      // it would pile up for good and be a sweep candidate every round.
-      reapStopped(r.ca, r.chain);
+      const res = await swapToBase(l.ca, amt, l.baseKind, cc);
+      setLeftover({ ...l, amountWei: '0' });
       // The money only arrives NOW, long after the close entry was written. Without this
       // record the journal understates that position's PnL for good.
-      journal.recordRecovery({
-        tokenId: r.tokenId,
-        symbol: r.symbol,
-        ca: r.ca,
-        chain: r.chain,
-        baseKind: stableAddr ? r.baseKind : 'weth',
-        amountWei: res.outEthWei,
-      });
-      const gotLabel = `${Number(ethers.formatUnits(res.outEthWei, res.dec)).toFixed(res.dec >= 18 ? 6 : 2)} ${res.unit}`;
-      console.log(`[sweep] ${r.symbol} (${cc.key}) → +${gotLabel} via ${res.route}`);
+      journal.recordRecovery({ tokenId: l.tokenId, symbol: l.symbol, ca: l.ca, chain: l.chain, baseKind: l.baseKind, amountWei: res.outWei });
+      const base = baseOf(cc, l.baseKind);
+      const gotLabel = `${Number(ethers.formatUnits(res.outWei, base.decimals)).toFixed(base.decimals >= 18 ? 6 : 2)} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
+      console.log(`[sweep] ${l.symbol} (${cc.key}) → +${gotLabel} via ${res.route}`);
       // Default extra = html. Passing {} here used to strip the parse mode, so any
       // markup in this card would have reached the chat as raw tags.
       // Flag on the first line on purpose: smoke-alerts scans these calls line by line to
       // prove every notification respects /alerts, and a wrapped call hides the flag.
-      await notify(bot, null, msgSwept({ symbol: r.symbol, tokenId: r.tokenId, amountLabel: gotLabel, dryRun: config.safety.dryRun }));
+      await notify(bot, null, msgSwept({ symbol: l.symbol, tokenId: l.tokenId, amountLabel: gotLabel, dryRun: config.safety.dryRun }));
     } catch (e) {
       const emsg = (e as Error).message ?? '';
       // Dust, worth too little to swap, backs off for a long time rather than retrying every 6h.
       if (/too small|below minimum|\bminimum\b|dust/i.test(emsg)) {
         nextSweep.set(key, Date.now() + DUST_COOLDOWN_MS);
         saveSweep();
-      } else if (Date.now() >= (nextSweep.get(key) ?? 0)) {
-        // Failed BEFORE the 6-hour cooldown was set, most often while reading the balance
-        // (an RPC reset). With no pause the token is retried every minute for as long as
-        // the RPC misbehaves: on 28 Aug 2026 one token failed 8 times in 15 minutes, adding
-        // load exactly while the network was struggling. Back off briefly, not for 6 hours:
-        // this is a transient failure, not a verdict that the token is not worth sweeping.
-        nextSweep.set(key, Date.now() + SWEEP_RETRY_BACKOFF_MS);
-        saveSweep();
       }
-      console.log(`[sweep] ${r.symbol} failed: ${emsg.slice(0, 120)}`);
+      console.log(`[sweep] ${l.symbol} failed: ${emsg.slice(0, 120)}`);
     }
   }
   await sweepStuckWeth(bot);

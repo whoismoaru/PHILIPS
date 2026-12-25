@@ -2404,7 +2404,7 @@ export function msgCashOut(opts: {
   legs?: number; // for a ladder, how many legs were closed together
   baseSymbol?: string; // the asset cashed out into, which decides the closing sentence
   native?: boolean; // the proceeds were unwrapped into the chain's native asset, not a stablecoin
-  leftover?: boolean; // token dust is still left unswept
+  leftover?: boolean; // some of the token could not be sold and is on the monitor's list
   pair?: string; // "$富贵/USDT": the same label the position card uses
   protocol?: 'V3' | 'V4' | 'DLMM';
 }): string {
@@ -2443,9 +2443,9 @@ export function msgCashOut(opts: {
     out.push('', 'The token swap failed. It is retried in the background and added to this PnL once sold.', '', note(nowWib()));
     return out.join('\n');
   }
-  // Only when a swap actually ran: an untouched range returns the base alone, and the
-  // sentence then described a swap that never happened.
-  const swapped = !opts.notes || opts.notes.some((n: string) => /swap|unwrap/i.test(n));
+  // Only when a swap actually went through: an untouched range returns the base alone, and
+  // the sentence then described a swap that never happened.
+  const swapped = opts.notes.some((n) => /^Swap\b(?!.*\bfailed\b)|swap actually landed/.test(n));
   if (swapped) out.push(
     '',
     opts.native
@@ -2453,7 +2453,7 @@ export function msgCashOut(opts: {
       : `The paired token was swapped into ${bold(sym)} and is in your wallet.`,
   );
   if (opts.leftover) {
-    out.push(note('some dust had no swap route and stays in your wallet, the monitor will retry, or swap it yourself.'));
+    out.push('', note('Some of the token could not be sold and stays in your wallet. The monitor will retry that amount, or swap it yourself.'));
   }
   out.push('', note(nowWib()));
   return out.join('\n');

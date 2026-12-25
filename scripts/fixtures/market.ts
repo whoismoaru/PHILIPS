@@ -68,7 +68,27 @@ const EVM = new ethers.Interface([
   'function slot0() view returns (uint160, int24, uint16, uint16, uint16, uint8, bool)',
   'function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline) p) payable returns (uint256, uint128, uint256, uint256)',
   'event Transfer(address indexed from, address indexed to, uint256 indexed id)',
+  // Closing a position, on a v3 position manager and on the v4 one.
+  'function positions(uint256 id) view returns (uint96, address, address, address, uint24, int24, int24, uint128, uint256, uint256, uint128, uint128)',
+  'function decreaseLiquidity((uint256 id, uint128 liquidity, uint256 amount0Min, uint256 amount1Min, uint256 deadline) p) payable returns (uint256, uint256)',
+  'function collect((uint256 id, address recipient, uint128 amount0Max, uint128 amount1Max) p) payable returns (uint256, uint256)',
+  'function burn(uint256 id) payable',
+  'function multicall(bytes[] calls) payable returns (bytes[])',
+  'function ownerOf(uint256 id) view returns (address)',
+  'function getPoolAndPositionInfo(uint256 id) view returns ((address, address, uint24, int24, address), uint256)',
+  'function getPositionLiquidity(uint256 id) view returns (uint128)',
+  'function modifyLiquidities(bytes data, uint256 deadline) payable',
 ]);
+const coder = ethers.AbiCoder.defaultAbiCoder();
+const LIQUIDITY = 10n ** 18n;
+/** Each open position: its two sides in pool order, with what closing it pays out of each. */
+const positions: Record<string, Array<[token: string, amount: bigint]>> = {};
+/** Give the wallet a position that pays this out when it is closed. Only a v4 pool can pay in BNB itself. */
+export function addPosition(...pays: Array<[token: string, amount: bigint]>): string {
+  const id = String(5001 + Object.keys(positions).length);
+  positions[id] = pays.sort(([a], [b]) => (lc(a) < lc(b) ? -1 : 1));
+  return id;
+}
 /** The events of the transaction being run. */
 let logs: Array<{ address: string; topics: string[]; data: string }> = [];
 
@@ -105,12 +125,44 @@ function evm(to: string, data: string, value: bigint, from: string, moved: Map<s
     add(t, b, arrived);
     return arrived;
   };
+  const position = (id: bigint) => {
+    if (!positions[String(id)] || moved.has(`burned:${id}`))
+      throw Object.assign(new Error('execution reverted'), { code: 3, data: ethers.concat(['0x08c379a0', coder.encode(['string'], ['Invalid token ID'])]) });
+    return positions[String(id)];
+  };
+  const payOut = (id: bigint): void => {
+    for (const [t, n] of position(id)) add(t, from, n - (n * BigInt(Math.round((token(t)?.tax ?? 0) * 100))) / 10_000n);
+  };
   const pairOf = (kind: 'aa' | 'bb', a: string, b: string): string => {
     const ca = [a, b].find((x) => token(x));
     return ca && [a, b].some((x) => same(x, token(ca)!.stable ? USDT : WBNB)) ? poolOf(kind, ca) : ethers.ZeroAddress;
   };
 
   switch (name) {
+    case 'positions': {
+      const [[a], [b]] = position(args.id);
+      return ret(0, ethers.ZeroAddress, a, b, 2500, -5000, 5000, moved.has(`out:${args.id}`) ? 0n : LIQUIDITY, 0, 0, 0, 0);
+    }
+    case 'decreaseLiquidity': position(args.p.id); moved.set(`out:${args.p.id}`, 1n); return ret(0n, 0n);
+    case 'collect': if (moved.has(`out:${args.p.id}`)) payOut(args.p.id); return ret(0n, 0n);
+    case 'burn': position(args.id); moved.set(`burned:${args.id}`, 1n); return '0x';
+    case 'multicall': return ret(args.calls.map((c: string) => evm(to, c, 0n, from, moved)));
+    case 'ownerOf': position(args.id); return ret(wallet);
+    case 'getPositionLiquidity': return ret(moved.has(`burned:${args.id}`) ? 0n : LIQUIDITY);
+    case 'getPoolAndPositionInfo': {
+      const [[a], [b]] = position(args.id);
+      return ret([a, b, 2500, 50, ethers.ZeroAddress], (5000n << 32n) | (BigInt.asUintN(24, -5000n) << 8n));
+    }
+    case 'modifyLiquidities': {
+      const [actions, params] = coder.decode(['bytes', 'bytes[]'], args.data);
+      ethers.getBytes(actions).forEach((action, i) => {
+        if (action !== 0x03) return; // only burning is understood here, and it pays out at once
+        const [id] = coder.decode(['uint256'], params[i]);
+        payOut(id);
+        moved.set(`burned:${id}`, 1n);
+      });
+      return '0x';
+    }
     case 'aggregate3Value': {
       const out: Array<[boolean, string]> = [];
       for (const c of args[0]) {
@@ -221,6 +273,12 @@ function booksAt(tag: string): Map<string, bigint> {
 }
 /** What the wallet holds of a token now, or of BNB. */
 export const holding = (t: string): bigint => (chain.books.at(-1)!.get(`${lc(t)}:${lc(wallet)}`) ?? 0n) + (same(t, BNB) ? FUNDS : (token(t)?.held ?? 0n));
+
+/** Tokens that come in outside the bot, or go out when `n` is negative. */
+export function receive(t: string, n: bigint): void {
+  const key = `${lc(t)}:${lc(wallet)}`;
+  chain.books.at(-1)!.set(key, (chain.books.at(-1)!.get(key) ?? 0n) + n);
+}
 
 /** Run one transaction, keep what it changed, and give its hash. */
 export function mine(raw: string): string {

@@ -44,9 +44,13 @@ assert.match(stable, /^1\. /m, 'the steps must be numbered');
 assert.match(stable, /\d+\. Received /, '"Received" must be the final step');
 assert.match(stable, /Step by step :/);
 
-// Leftover dust is stated, never quietly dropped.
-assert.match(msgCashOut({ ...base, ethOut: '1 ETH', leftover: true }), /dust/i);
-assert.ok(!/dust/i.test(stable));
+// A leftover is stated, never quietly dropped.
+assert.match(msgCashOut({ ...base, ethOut: '1 ETH', leftover: true }), /could not be sold/);
+assert.ok(!/could not be sold/.test(stable));
+
+// Nothing was swapped, so the card does not say it was: a failed swap, or an unwrap alone.
+for (const step of ['Swap attempt 1 failed: All swap routes failed', 'Unwrap 0.5 WBNB → BNB', 'Unwrap failed: the WBNB stays in your wallet (use /unwrap).'])
+  assert.ok(!/was swapped/.test(msgCashOut({ ...base, notes: [base.notes[0], step], ethOut: '0.5 BNB', native: true })), `the card claims a swap after "${step}"`);
 
 // All four close paths share one card.
 const idx = readFileSync('src/index.ts', 'utf8');
