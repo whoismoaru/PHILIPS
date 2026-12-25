@@ -6,6 +6,7 @@ import * as walletStore from './walletStore.js';
 import * as solWallet from './solana/walletStore.js';
 import * as store from './store.js';
 import * as msg from './messages.js';
+import { during } from './running.js';
 import { CHAINS, getChain } from './chains.js';
 
 /**
@@ -45,7 +46,7 @@ bot.use((ctx, next) => {
   // not guessed.
   const t0 = Date.now();
   const what = (ctx.message as any)?.text?.split(' ')[0] ?? (ctx.callbackQuery as any)?.data ?? ctx.updateType;
-  const work = Promise.resolve(next()).finally(() => {
+  const work = during(next, (ctx.callbackQuery?.message ?? ctx.message)?.message_id).finally(() => {
     const ms = Date.now() - t0;
     if (ms > 1500) console.log(`[slow] ${String(what).slice(0, 40)} took ${ms}ms`);
   });

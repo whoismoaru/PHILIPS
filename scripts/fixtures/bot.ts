@@ -93,7 +93,8 @@ const shown = new Map<number, string[]>();
 };
 
 const home = process.cwd();
-const dir = mkdtempSync(join(tmpdir(), 'philips-test-'));
+/** A test that starts the bot more than once says where, so that the next one finds what the last one kept. */
+const dir = process.env.PHILIPS_TEST_DIR ?? mkdtempSync(join(tmpdir(), 'philips-test-'));
 let bot: any;
 
 /**
@@ -101,7 +102,7 @@ let bot: any;
  * LIVE: what a test has to catch is a transaction that would have gone out.
  */
 export async function start(env: Record<string, string> = {}): Promise<void> {
-  mkdirSync(join(dir, 'data'));
+  mkdirSync(join(dir, 'data'), { recursive: true });
   process.chdir(dir);
   Object.assign(process.env, {
     PHILIPS_HARNESS: '1', TELEGRAM_BOT_TOKEN: '1:test', TELEGRAM_ALLOWED_USER_ID: String(ME), PRIVATE_KEY: '0x' + '11'.repeat(32),
@@ -112,7 +113,8 @@ export async function start(env: Record<string, string> = {}): Promise<void> {
   });
   const { d, x } = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
   const { encodeBase58 } = await import('../../src/solana/addr.js');
-  (await import('../../src/solana/walletStore.js')).connect(encodeBase58(Buffer.concat([d!, x!].map((s) => Buffer.from(s, 'base64url')))));
+  const solWallet = await import('../../src/solana/walletStore.js');
+  if (!solWallet.address()) solWallet.connect(encodeBase58(Buffer.concat([d!, x!].map((s) => Buffer.from(s, 'base64url')))));
   ({ bot } = await import('../../src/core.js'));
   await import('../../src/index.js');
   bot.botInfo = { id: 1, is_bot: true, first_name: 't', username: 'test' };

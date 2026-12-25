@@ -7,6 +7,7 @@ import { settle } from './spendOnce.js';
 import { ethers } from 'ethers';
 import { chainOf } from './retiredChains.js';
 import * as store from './store.js';
+import { inBackground } from './running.js';
 import * as alerts from './alerts.js';
 import * as journal from './journal.js';
 import * as v4store from './v4store.js';
@@ -211,7 +212,7 @@ export function startMonitor(bot: Telegraf) {
     if (tickStartedAt) console.log('[monitor] previous tick stuck >5m, carrying on without it');
     tickStartedAt = Date.now();
     try {
-      await tick(bot);
+      await inBackground(() => tick(bot));
     } finally {
       tickStartedAt = 0;
     }

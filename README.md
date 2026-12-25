@@ -300,6 +300,11 @@ it moves on to the next one only once the chain shows that the last one spent no
 it says that trying again is safe only once no block can take the transaction any more. When it
 cannot tell, it stops and says that the transaction may still land.
 
+**A restart finishes what is running.** Stopping the bot waits for a transaction that is on its
+way, up to 90 seconds. If something was cut off all the same, the bot tells you when it is back. It
+does not start a limit entry again after that, and still runs a take profit. What you send while the
+bot is away is dropped, so a tap never runs late.
+
 ---
 
 ## Settings
@@ -418,7 +423,7 @@ Everything lives in `data/`, which is never committed.
   `leftovers.json` (tokens from closed positions still to be sold)
 - **Settings**: `pctpresets.json`, `lpshape.json`, `chains-off.json`, `alerts.json`,
   `pnl-bg.jpg`
-- **Safe to delete**: `poolkeys.json`, `sweep.json`, `pctpending.json`
+- **Safe to delete**: `poolkeys.json`, `sweep.json`, `pctpending.json`, `running.json`
 
 `journal.jsonl` and the positions files are the only record of what you paid for each
 position. Lose them and PnL is lost with them.

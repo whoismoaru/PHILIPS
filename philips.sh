@@ -85,7 +85,7 @@ function clone_repo() {
   info "Installing dependencies (this takes a minute or two)..."
   # Checked by hand: the menu calls this under `|| true`, which turns set -e off, so a failed
   # npm ci used to fall through to "Code ready." and a service whose tsx did not exist.
-  if ! ( cd "$APP_DIR" && npm ci --include=dev ); then  # tsx is a devDependency and ExecStart runs it
+  if ! ( cd "$APP_DIR" && npm ci --include=dev ); then  # tsx is a devDependency and the service needs it
     warn "npm install failed (see the error above). Low RAM? Add swap, then run this again."
     return 1
   fi
@@ -313,6 +313,11 @@ function ensure_free_service() {
   ok "Using service '$SERVICE'."
 }
 
+# The bot itself, not the tsx launcher: on a stop that one kills a bot which is busy for a moment.
+RUN="/usr/bin/env node --import tsx src/index.ts"
+# How long a stop may take. The bot finishes a transaction that is running first, in 90 seconds at most.
+STOP_SEC=100
+
 function setup_service() {
   ensure_free_service || return 1
   info "Creating the systemd service '$SERVICE'..."
@@ -327,10 +332,10 @@ StartLimitIntervalSec=0
 Type=simple
 User=$USER
 WorkingDirectory=$APP_DIR
-ExecStart=$APP_DIR/node_modules/.bin/tsx src/index.ts
+ExecStart=$RUN
 Restart=always
 RestartSec=10
-TimeoutStopSec=15
+TimeoutStopSec=$STOP_SEC
 # 78 means a configuration error: a bad .env or an invalid token. Retrying every 10
 # seconds would only flood the log, so stop and wait for a human to fix it.
 RestartPreventExitStatus=78
@@ -381,11 +386,24 @@ function assert_ours() {
   fi
 }
 
+# Restart or stop the bot. A service made by an older installer cuts it off after 15 seconds, so that
+# is put right first; one that was edited by hand is left alone.
+function end_bot() { # $1 = restart or stop
+  local unit; unit="$(systemctl show -p FragmentPath --value "$SERVICE" 2>/dev/null)"
+  if grep -qx 'TimeoutStopSec=15' "$unit" 2>/dev/null; then
+    sudo sed -i "s|^TimeoutStopSec=15$|TimeoutStopSec=$STOP_SEC|" "$unit"
+    ( cd "$APP_DIR" && node --import tsx -e 0 ) 2>/dev/null && sudo sed -i "s|^ExecStart=.*/tsx src/index.ts$|ExecStart=$RUN|" "$unit"
+    sudo systemctl daemon-reload
+  fi
+  info "A transaction that is running is finished first, which can take 90 seconds..."
+  sudo systemctl "$1" "$SERVICE"
+}
+
 # assert_ours guards each of these with && , never ; -- with a semicolon a refusal is
 # printed and the command runs anyway, which once stopped a DIFFERENT installation's bot.
 function show_logs()   { assert_ours && sudo journalctl -u "$SERVICE" -f; }
-function restart_bot() { assert_ours && sudo systemctl restart "$SERVICE" && verify_running "The bot restarted and is running."; }
-function stop_bot()    { assert_ours && sudo systemctl stop "$SERVICE" && ok "The bot was stopped."; }
+function restart_bot() { assert_ours && end_bot restart && verify_running "The bot restarted and is running."; }
+function stop_bot()    { assert_ours && end_bot stop && ok "The bot was stopped."; }
 
 function go_live() {
   local f="$APP_DIR/.env"
@@ -397,7 +415,7 @@ function go_live() {
   [ "$REPLY_VAL" = "LIVE" ] || { ok "Cancelled, staying in DRY RUN."; return; }
   assert_ours || return 1
   sed -i 's/^DRY_RUN=.*/DRY_RUN=false/' "$f"
-  sudo systemctl restart "$SERVICE"
+  end_bot restart
   verify_running "LIVE mode is on. Start small."
 }
 
