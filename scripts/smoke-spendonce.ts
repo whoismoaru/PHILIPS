@@ -199,7 +199,7 @@ for (const [fault, set] of LANDED) {
   await (await cc.weth.withdraw(holding(WBNB))).wait();
   const [known, swaps] = [cc.sent, count('swapAt')];
   cc.sent = [];
-  const { card, spent } = await buy(LANDED[2][1]);
+  const { card, spent } = await buy(STOPPED[1][1]);
   cc.sent = known;
   assert.match(card.last, /DID land/);
   assert.ok(count('swapAt') - swaps === 1 && spent - PRICE < GAS, `paid ${spent}`);

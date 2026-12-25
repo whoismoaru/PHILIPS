@@ -12,7 +12,7 @@ import * as explore from '../src/explore.js';
  */
 const src = readFileSync('src/index.ts', 'utf8');
 assert.match(src, /alchemy_getTokenBalances/, 'the wallet scan is gone');
-// A FallbackProvider has no .send(), so the call must go to the primary endpoint itself.
+// Only the primary endpoint's vendor can know the method, so the call must go there itself.
 assert.match(src, /new ethers\.JsonRpcProvider\(cc\.rpcUrl/, 'the scan must use the primary endpoint directly');
 // Spam guard: a token with no market price is only offered if we have traded it before.
 assert.match(src, /\(prices\.get\(ca\) \?\? 0\) > 0 \|\| known\.has\(ca\)/, 'the airdrop-spam guard is gone');

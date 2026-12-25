@@ -717,7 +717,7 @@ export async function executeRemoveBatch(
       await close(tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL));
     } catch (e) {
       if (!closed) throw e;
-      return { notes, failed: new Error(`${closed} of ${tokenIds.length} legs are closed, the rest are still yours and still tracked. ${(e as Error).message}`) };
+      return { notes, failed: Object.assign(new Error(`${closed} of ${tokenIds.length} legs are closed, the rest are still yours and still tracked. ${(e as Error).message}`), e) };
     }
   }
   return { notes };

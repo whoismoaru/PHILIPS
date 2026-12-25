@@ -257,9 +257,11 @@ for (const kind of KINDS) {
 for (const during of [true, false]) {
   const ca = addToken({ held: 100n * COIN });
   let late: string | undefined;
+  let landed = false;
   node = (method, q) => {
+    if (late && method === 'eth_getTransactionReceipt') skipped += 5_000; // it is waited for by the minute
+    if (late && method === 'eth_call' && during && !landed) landed = !!mine(late); // the wait is over: the bot counts again
     if (method !== 'eth_sendRawTransaction' || callOf(q[0]) !== SWAP || (late && late !== q[0])) return undefined;
-    if (!late && during) setTimeout(() => void mine(late!), 24_000);
     late = q[0];
     throw noAnswer();
   };

@@ -102,7 +102,7 @@ bot.action('unwrap:go', async (ctx) => {
       return void (await ctx.editMessageText(msg.msgUnwrapDone(msg.fmtEth(total), null, wrapped, native), html));
     }
     const done: string[] = [];
-    const failed: string[] = [];
+    const failed: Error[] = [];
     let lastHash: string | null = null;
     let total = 0n;
     for (const { cc, bal } of stuck) {
@@ -117,18 +117,16 @@ bot.action('unwrap:go', async (ctx) => {
         console.log(`[unwrap] ${ethers.formatEther(bal)} ${s.wrapped} → ${s.native} (${cc.key}) tx ${lastHash}`);
       } catch (e) {
         // One chain failing must not cancel the rest: the money is separate.
-        failed.push(`${cc.label}: ${(e as Error).message.slice(0, 80)}`);
+        failed.push(Object.assign(new Error(`${cc.label}: ${(e as Error).message}`), e));
         console.log(`[unwrap] ${cc.key} failed: ${(e as Error).message.slice(0, 120)}`);
       }
     }
     if (done.length) {
       await ctx.editMessageText(msg.msgUnwrapDone(msg.fmtEth(total), lastHash, wrapped, native), html);
     }
-    if (failed.length) {
-      await ctx.reply(msg.msgError('unwrap', failed.join('\n')), html);
-    }
+    for (const e of failed) await ctx.reply(msg.msgError('unwrap', e), html);
   } catch (e) {
-    await ctx.reply(msg.msgError('unwrap', (e as Error).message), html);
+    await ctx.reply(msg.msgError('unwrap', e), html);
   } finally {
     for (const x of stuck) unwrapping.delete(x.cc.key);
     store.endMoneyOp();

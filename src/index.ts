@@ -164,8 +164,8 @@ const HOLDINGS_CAND_MAX = 20;
 
 
 /**
- * Wait until the RPC answering reads has the block holding `hash` (a FallbackProvider can
- * route a read to a member a block behind). Replaces fixed 1.5s "settle" sleeps: usually
+ * Wait until the RPC answering reads has the block holding `hash` (one address can stand for
+ * many nodes, some a block behind). Replaces fixed 1.5s "settle" sleeps: usually
  * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
  */
 async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
@@ -3184,10 +3184,8 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
         const stray = await adoptStrayV4(cc, idBefore, legs.length);
         if (stray.length === 0) throw e;
         ids = stray;
-        await ctx.reply(
-          msg.msgError('add v4 ladder', `${(e as Error).message.slice(0, 160)}\n\n${stray.length} leg(s) had already been minted, and are now tracked by the bot.`),
-          html,
-        );
+        const why = new Error(`${stray.length} leg(s) are open all the same, and now tracked by the bot. ${(e as Error).message}`);
+        await ctx.reply(msg.msgError('add v4 ladder', Object.assign(why, { landed: true })), html);
       }
       // Succeeded but short: recover the remainder through the same path.
       if (ids.length < legs.length) {
@@ -3230,7 +3228,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
     } catch (err) {
       console.error('[open v4 ladder] failed:', (err as Error).message.slice(0, 200));
       await recoverStrayWeth(getChain(chain), 'add v4 ladder').catch(() => {});
-      await ctx.reply(msg.msgError('add v4 ladder', (err as Error).message), html);
+      await ctx.reply(msg.msgError('add v4 ladder', err), html);
     } finally {
       store.endMoneyOp();
     }
@@ -3365,7 +3363,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
       console.error('[open ladder] failed:', (err as Error).message.slice(0, 200));
       await recoverStrayWeth(getChain(flow.chain), 'add ladder').catch(() => {});
       const note = opened.length ? `${opened.length} leg(s) are open and saved, the others are not. ` : '';
-      await ctx.reply(msg.msgError('add ladder', note + (err as Error).message), html);
+      await ctx.reply(msg.msgError('add ladder', Object.assign(new Error(note + (err as Error).message), err)), html);
     } finally {
       store.endMoneyOp();
     }
@@ -5131,8 +5129,7 @@ type SellHolding = {
  */
 async function walletErc20s(cc: ChainCtx): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>();
-  // Straight at the primary endpoint: cc.provider may be a FallbackProvider, which has no
-  // .send() for a vendor method like this one.
+  // Straight at the primary endpoint: only its vendor can know this method.
   // Fail fast: with ethers' default 429 backoff a capped Alchemy plan held /portfolio for
   // 196s (30 Sep 2026). A miss here only costs the tokens the bot never touched.
   const req = new ethers.FetchRequest(cc.rpcUrl);
@@ -6745,7 +6742,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
     return true;
   } catch (err) {
     await recoverStrayWeth(cc, 'close ladder').catch(() => {});
-    await ctx.reply(msg.msgError('close ladder', (err as Error).message), html);
+    await ctx.reply(msg.msgError('close ladder', err), html);
     return false;
   } finally {
     for (const l of legs) closingInFlight.delete(l.tokenId);
@@ -6873,7 +6870,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
       for (const l of legs) v4store.removeV4(l.tokenId);
       invalidateV4ListCache();
     }
-    await ctx.reply(msg.msgError('close v4 ladder', (err as Error).message), html);
+    await ctx.reply(msg.msgError('close v4 ladder', err), html);
     return gone;
   } finally {
     for (const l of legs) closingInFlight.delete(`v4:${l.tokenId}`);

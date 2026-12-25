@@ -142,7 +142,7 @@ async function doClaim(ctx: any, proto: string, chainKey: string, id: string) {
       (otherRaw > 0n ? ` + ${Number(ethers.formatUnits(otherRaw, d.otherDecimals)).toFixed(4)} ${d.otherSymbol}` : '');
     await ctx.editMessageText(msg.msgClaimDone(id, label, res.txHash), html);
   } catch (e) {
-    await ctx.reply(msg.msgError('claim', (e as Error).message), html);
+    await ctx.reply(msg.msgError('claim', e), html);
   } finally {
     claiming.delete(tag);
     store.endMoneyOp();
@@ -241,7 +241,7 @@ bot.action(/^rmok:(\d+):(\d+)$/, async (ctx) => {
     });
     await ctx.editMessageText(msg.msgRemoveDone(id, pct, txHash), html);
   } catch (e) {
-    await ctx.reply(msg.msgError('remove', (e as Error).message), html);
+    await ctx.reply(msg.msgError('remove', e), html);
   } finally {
     removing.delete(id);
     store.endMoneyOp();

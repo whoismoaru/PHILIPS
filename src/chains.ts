@@ -1,4 +1,5 @@
 import { officialHighFees } from './feeOracle.js';
+import { Nodes } from './nodes.js';
 import { ethers } from 'ethers';
 import { config } from './config.js';
 import * as walletStore from './walletStore.js';
@@ -23,9 +24,8 @@ export type ChainCtx = {
   dexKey: string; // chainId versi DexScreener
   dexLabel: string; // the DEX a position is opened on ('Uniswap' | 'PancakeSwap')
   venue?: string; // a non-default DEX on this chain (e.g. 'uniswapv3' on BSC); empty means the default
-  provider: ethers.Provider; // a JsonRpcProvider, or a FallbackProvider where backup RPCs exist
-  /** The PRIMARY endpoint's URL. `provider` may be a FallbackProvider, which has no .send(),
-   *  so a caller needing a vendor-specific method (alchemy_getTokenBalances) builds its own. */
+  provider: ethers.Provider;
+  /** The PRIMARY endpoint's URL, for a method only its vendor has (alchemy_getTokenBalances). */
   rpcUrl: string;
   /** The active signer. A VoidSigner (address 0x0) when no wallet is connected. */
   wallet: ethers.Wallet | ethers.VoidSigner;
@@ -135,9 +135,8 @@ type Def = {
   stableDecimals: number; // this chain's USDT decimals (18 on BSC)
   feeTiers: number[];
   tickSpacing: Record<number, number>;
-  noBatch?: boolean; // public RPCs that refuse JSON-RPC batching, bsc-dataseed for one
   routerHasDeadline?: boolean; // default false (SwapRouter02 Uniswap)
-  fallbackRpc?: string[]; // backup RPCs for when the primary `rpc` is down (FallbackProvider, in priority order)
+  fallbackRpc: string[]; // asked in this order when the primary `rpc` cannot answer
   privateRpc?: string; // a private relay for broadcasting, which protects against MEV and sandwiching
 };
 
@@ -168,11 +167,9 @@ const DEFS: Record<string, Def> = {
     // Registered in Pancake's factory: 100/500/2500/10000. 3000 does NOT exist.
     feeTiers: [100, 500, 2500, 10000],
     tickSpacing: { 100: 1, 500: 10, 2500: 50, 10000: 200 },
-    noBatch: true,
     routerHasDeadline: true, // PancakeSwap v3 SwapRouter, verified with a staticCall
-    // Primary RPC is BSC_RPC_URL (Alchemy). If it goes down the public one
-    // takes over, and once it recovers the next request returns to it
-    // (FallbackProvider re-evaluates priority per request).
+    // The primary RPC is BSC_RPC_URL. When it cannot answer these do, and it is asked first again
+    // half a minute later.
     fallbackRpc: ['https://bsc-dataseed.binance.org', 'https://bsc-dataseed1.defibit.io'],
     // Broadcast through 48 Club's private relay (anti-sandwich). Set
     // BSC_PRIVATE_RPC='' to disable and fall back to the public mempool.
@@ -187,114 +184,11 @@ function basesOf(d: Def): BaseAsset[] {
   ];
 }
 
-/**
- * How often tx.wait() asks for the receipt. ethers' default is 4s, which cost up to 4s per
- * step on chains with sub-second blocks (a close waits 2-3 times). Polling only runs while
- * something is waiting: the bot keeps no permanent block listener.
- */
-const POLL_MS = 500;
-
-/**
- * The node read the transaction and turned it down, so it cannot land. A timeout says nothing of
- * the kind, nor does "already known"; and a used nonce may have been used by this very transaction,
- * through the relay tried before.
- */
-const refusedByNode = (e: any): boolean =>
-  e?.code === 'INSUFFICIENT_FUNDS' || e?.code === 'REPLACEMENT_UNDERPRICED' || (typeof e?.error?.message === 'string' && !/already known|known transaction|nonce/i.test(e.error.message));
-
 function build(key: string, d: Def): ChainCtx {
-  // staticNetwork: we already know the chainId, so do not spend a round-trip
-  // detecting it. batchMaxCount 1: public BSC RPCs reject batched JSON-RPC and
-  // ethers batches by default, which failed every read at once ("failed to detect
-  // network").
-  const jsonOpts = { staticNetwork: true, pollingInterval: POLL_MS, ...(d.noBatch ? { batchMaxCount: 1 } : {}) };
-  const mkJson = (url: string) => new ethers.JsonRpcProvider(url, d.chainId, jsonOpts);
-  // One RPC gives a plain JsonRpcProvider. With a backup it becomes a
-  // FallbackProvider: the primary (priority 1) is used while healthy; on a
-  // failure or stall it falls to the public one, and as soon as the primary
-  // recovers the next request returns to it (quorum 1, evaluated per call).
-  //
-  // Members fail FAST. ethers retries a 429 with growing backoff, and FallbackProvider
-  // waits on every member before its first answer, so one throttled RPC froze the whole
-  // chain: 29 Sep 2026, Alchemy's monthly cap hung every read for 45s+ while
-  // both public RPCs were healthy (sweep-weth failed ~400 times in 24h).
-  const mkMember = (url: string) => {
-    const req = new ethers.FetchRequest(url);
-    req.timeout = 10_000;
-    req.setThrottleParams({ maxAttempts: 1 });
-    return new ethers.JsonRpcProvider(req, d.chainId, jsonOpts);
-  };
-  const provider: ethers.Provider =
-    d.fallbackRpc && d.fallbackRpc.length
-      ? new ethers.FallbackProvider(
-          [
-            { provider: mkMember(d.rpc), priority: 1, stallTimeout: 1500, weight: 1 },
-            ...d.fallbackRpc.map((u, i) => ({ provider: mkMember(u), priority: 2 + i, stallTimeout: 1500, weight: 1 })),
-          ],
-          d.chainId,
-          { quorum: 1, pollingInterval: POLL_MS },
-        )
-      : mkJson(d.rpc);
-
-  // MEV protection: broadcast through a PRIVATE relay, so the tx never hits the
-  // public mempool and cannot be sandwiched. ONLY the broadcast is diverted; nonce,
-  // gas and wait still go through the main provider, because private relays often
-  // will not serve receipt reads. If the private path fails it falls back to a
-  // public broadcast so a tx NEVER fails to land. Active when d.privateRpc is set.
-  if (d.privateRpc) {
-    const req = new ethers.FetchRequest(d.privateRpc);
-    req.timeout = 10_000; // ethers waits 5 minutes by default, and a stalled relay would hold the swap that long
-    const priv = new ethers.JsonRpcProvider(req, d.chainId, jsonOpts);
-    const publicBroadcast = provider.broadcastTransaction.bind(provider);
-    provider.broadcastTransaction = async (signedTx: string) => {
-      let resp;
-      try {
-        resp = await priv.broadcastTransaction(signedTx);
-      } catch (e) {
-        console.log('[mev] the private broadcast failed, falling back to public:', (e as Error).message.slice(0, 80));
-        return publicBroadcast(signedTx);
-      }
-      // Track the receipt through the main provider, not the private relay. That one hands over the
-      // receipt of a failed transaction like any other, where ethers' own wait() throws. So this
-      // throws the same error, or a send, an LP or a bridge that failed is reported as done.
-      resp.wait = async (confirms?: number, timeout?: number) => {
-        const receipt = await provider.waitForTransaction(resp.hash, confirms, timeout);
-        if (receipt?.status === 0) {
-          throw ethers.makeError('transaction execution reverted', 'CALL_EXCEPTION', {
-            action: 'sendTransaction', data: null, reason: null, invocation: null, revert: null,
-            transaction: { to: receipt.to, from: receipt.from, data: '' }, receipt,
-          });
-        }
-        return receipt;
-      };
-      return resp;
-    };
-  }
-
-  // What was sent, for a swap route that fails without knowing whether its transaction got out.
-  // Noted before the answer comes: an answer that never comes is the case that matters.
-  const sent: ChainCtx['sent'] = [];
-  {
-    const broadcast = provider.broadcastTransaction.bind(provider);
-    provider.broadcastTransaction = async (signedTx: string) => {
-      const { hash, nonce } = ethers.Transaction.from(signedTx);
-      const tx = { hash: hash!, nonce };
-      sent.push(tx);
-      try {
-        return await broadcast(signedTx);
-      } catch (e) {
-        // One node can take it without answering, and the next then calls its nonce used. That
-        // error made the caller sign it again under a new nonce, which pays twice.
-        for (let i = 0; i < 3; i++) {
-          if (i) await new Promise((r) => setTimeout(r, 700)); // a node a block behind does not know it yet
-          const got = await provider.getTransaction(hash!).catch(() => null);
-          if (got) return got;
-        }
-        if (refusedByNode(e)) sent.splice(sent.indexOf(tx), 1);
-        throw e;
-      }
-    };
-  }
+  // MEV protection: a transaction goes out through the PRIVATE relay when there is one, so it never
+  // hits the public mempool and cannot be sandwiched. A relay that does not take it is passed over
+  // for a public broadcast.
+  const provider = new Nodes([d.rpc, ...d.fallbackRpc], d.chainId, d.privateRpc);
 
   // GAS PRICE: the chain's official "high" rate on every transaction (feeOracle.ts), with
   // the provider's own figures only when the official endpoint does not answer.
@@ -316,7 +210,7 @@ function build(key: string, d: Def): ChainCtx {
     dexLabel: d.dexLabel,
     provider,
     wallet,
-    sent,
+    sent: provider.sent,
     factory: new ethers.Contract(d.factory, FACTORY_ABI, wallet),
     positionManager: new ethers.Contract(d.pm, POSITION_MANAGER_ABI, wallet),
     weth: new ethers.Contract(d.weth, WETH_ABI, wallet),

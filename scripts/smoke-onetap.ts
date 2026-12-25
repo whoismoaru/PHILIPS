@@ -316,8 +316,12 @@ for (const [name, open, spend, when] of [
 {
   // A plan that failed sent nothing, so the amount can be given again.
   const { id } = await lpCard();
-  hold = { when: SLOT0, then: async () => Promise.reject(new Error('rate limited')) };
+  const down = { on: true };
+  bsc.push((method, p) => {
+    if (down.on && SLOT0.test(`${method} ${p[0]?.data ?? ''}`)) throw new Error('rate limited');
+  });
   assert.match((await tap('addamt:0.05', id)).last, /TRANSACTION ERROR/);
+  down.on = false;
   const before = opens();
   await tap('addamt:0.05', id);
   assert.equal(opens(), before + 1, 'one failed read closed the wizard');
