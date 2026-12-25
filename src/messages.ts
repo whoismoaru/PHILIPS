@@ -1158,6 +1158,11 @@ export function msgStillWorking(): string {
   return [`⏳ ${bold('STILL WORKING')}`, '', 'This is taking longer than usual. Do not send it again: its own card will say how it ended.'].join('\n');
 }
 
+/** A reply to what was asked for, when a stop cut it off. */
+export function msgCutOff(): string {
+  return [`⚠️ ${bold('INTERRUPTED')}`, '', 'The bot stopped while it was working on this, so its result is not known. Check /positions and /portfolio before you do it again.', '', note(nowWib())].join('\n');
+}
+
 export function msgCancelled(): string {
   return card(title('CANCELLED'), [note('action cancelled.')]);
 }
@@ -2915,7 +2920,7 @@ export function msgLimitResult(l: LimitView, why: string | null): string {
     `${why ? '❌' : '✅'} ${bold(why ? 'LIMIT ORDER FAILED' : 'LIMIT ORDER FILLED')}`,
     '',
     limitLine(l),
-    ...(why ? ['', `» ${esc(why)}`, '', note('the order was removed. Set it again from the token or position card.')] : []),
+    ...(why ? ['', `» ${esc(why)}`, '', note('the order was removed. Check /positions before you set it again.')] : []),
     '',
     note(nowWib()),
   ].join('\n');

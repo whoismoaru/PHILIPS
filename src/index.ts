@@ -81,6 +81,7 @@ import { swapTokenToEthRobust, swapTokenToStableRobust, NATIVE } from './relay.j
 import { heldBefore, sellProceeds } from './cashOut.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
+import { cutOff, finish, inBackground, stopping, told } from './running.js';
 import * as journal from './journal.js';
 import * as msg from './messages.js';
 import { gmgnTokenStats } from './gmgn.js';
@@ -5724,7 +5725,7 @@ bot.action(/^solcl:(\w{8})$/, async (ctx) => {
  */
 function solSweepLater(chatId: number, mint: string, amount: bigint, position: string, symbol: string, onDone?: (lamports: bigint) => void): void {
   let tries = 0;
-  const tick = async () => {
+  const tick = () => inBackground(async () => {
     const kp = solWallet.keypair();
     if (!kp) return;
     tries++;
@@ -5750,7 +5751,7 @@ function solSweepLater(chatId: number, mint: string, amount: bigint, position: s
       }
       setTimeout(tick, 30_000);
     }
-  };
+  });
   setTimeout(tick, 5_000);
 }
 
@@ -7719,6 +7720,9 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   }
   const head = await bot.telegram.sendMessage(uid, msg.msgLimitTriggered(l, now), html);
   const mid = head.message_id;
+  // An entry is off the list before its first step: cut off half way and tried again, it could open
+  // a second position. A take profit stays on it, or the position would lose it: closing twice does no harm.
+  if (l.kind === 'entry') limits.remove(l.id);
   limitSeen = [];
   let why: string | null = null;
   try {
@@ -7939,6 +7943,7 @@ async function checkLimits(): Promise<void> {
   limitBusy = true;
   try {
     for (const l of limits.all()) {
+      if (stopping()) break;
       if (l.chain === 'solana' && !solOn()) continue; // switched off: its orders wait until it is on again
       if (Date.now() < (limitWait.get(l.id)?.until ?? 0)) continue;
       const now = await limitNow(l);
@@ -7951,7 +7956,7 @@ async function checkLimits(): Promise<void> {
     limitBusy = false;
   }
 }
-if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void checkLimits(), 5_000);
+if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void inBackground(checkLimits), 5_000);
 else (globalThis as any).__checkLimits = checkLimits; // an audit script drives it by hand
 
 // ─── Auto-flip ────────────────────────────────────────────────────────────────────
@@ -8083,7 +8088,7 @@ async function runFlip(e: solStore.SolEntry, kp: SolKeypair): Promise<void> {
     })
     .catch(() => {});
 }
-if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void checkFlips(), 2_000);
+if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void inBackground(checkFlips), 2_000);
 else (globalThis as any).__checkFlips = checkFlips;
 
 /** An amount typed at the /add wizard's amount step. Returns true when the message was consumed. */
@@ -8376,16 +8381,23 @@ async function registerBotCommands() {
   }
 }
 
+/** How long a stop waits for what is running. systemd allows a little more (philips.sh). */
+const STOP_MS = 90_000;
+
 // --- Start up ---
 // A failed launch() (a 409 conflict during an overlapping deploy, or the network) RETRIES
 // with backoff rather than exiting. A 409 means the old instance is still polling; wait for it.
 // Give up after maxTries with exit(1), and let systemd restart.
 function launchWithRetry(attempt = 1, maxTries = 6) {
+  if (stopping()) return;
   // onLaunch fires when polling STARTS. Its promise only settles when the bot STOPS
   // (Telegraf v4) — "online" and the menu installation used to hang there, so the "/" menu
   // was only sent as the process died and was always one version behind.
   bot
-    .launch(() => {
+    // On every launch, whatever Telegram still holds is dropped. A tap is delivered again when the bot
+    // stopped before it could say it had it, and would buy a second time; one made while the bot was
+    // away would buy at the price of now.
+    .launch({ dropPendingUpdates: true }, () => {
       console.log(
         'PHILIPS online | wallet:',
         walletStore.address() ?? '(not connected)',
@@ -8403,6 +8415,12 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
         );
       }
       registerBotCommands().catch((e) => console.error('[menu]', (e as Error).message));
+      for (const message_id of cutOff) {
+        bot.telegram
+          .sendMessage(config.telegram.allowedUserId, msg.msgCutOff(), { ...html, reply_parameters: { message_id, allow_sending_without_reply: true } })
+          .then(() => told(message_id))
+          .catch((e) => console.error('[running]', (e as Error).message));
+      }
     })
     .then(
       () => console.log('PHILIPS stopped'),
@@ -8422,7 +8440,7 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
               '  Open @BotFather, send /mybots, pick your bot, then "API Token".\n' +
               '  Copy the whole line (it looks like 1234567890:AA...) into .env and restart.',
           );
-          process.exit(EXIT_CONFIG);
+          void finish(STOP_MS).then(() => process.exit(EXIT_CONFIG));
           return;
         }
 
@@ -8432,7 +8450,7 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
         );
         if (attempt >= maxTries) {
           console.error('Giving up. Check the network, the RPC, and TELEGRAM_BOT_TOKEN.');
-          process.exit(1);
+          void finish(STOP_MS).then(() => process.exit(1));
           return;
         }
         setTimeout(() => launchWithRetry(attempt + 1, maxTries), is409 ? 5000 : 2000);
@@ -8471,7 +8489,7 @@ function startWatchdog() {
       if (fails >= MAX_FAILS) {
         console.error('[watchdog] Telegram is unreachable, restarting through systemd.');
         await notifyCrash('watchdog', 'long-poll ngadat. Restart otomatis').catch(() => {});
-        setTimeout(() => process.exit(1), 2000).unref();
+        await shutdown('watchdog', 1);
       }
     }
   }, EVERY_MS).unref();
@@ -8513,14 +8531,16 @@ process.on('unhandledRejection', (err) => {
   console.error('unhandledRejection:', err);
 });
 
-// Clean shutdown: stop polling, then EXIT (it used to hang until SIGKILL).
-const shutdown = (sig: string) => {
+// Clean shutdown: stop polling, finish what is running, then EXIT (it used to hang until SIGKILL).
+async function shutdown(why: string, code = 0) {
+  if (stopping()) return; // tsx can hand the same signal on a second time
   try {
-    bot.stop(sig);
+    bot.stop(why);
   } catch {
     /* ignored */
   }
-  setTimeout(() => process.exit(0), 1500).unref();
-};
-process.once('SIGINT', () => shutdown('SIGINT'));
-process.once('SIGTERM', () => shutdown('SIGTERM'));
+  await finish(STOP_MS);
+  setTimeout(() => process.exit(code), 1500).unref();
+}
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
