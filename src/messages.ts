@@ -644,6 +644,7 @@ export function msgStatus(opts: {
   }>;
   /** The Solana wallet, native first; null when none is connected or it could not be read. */
   sol?: Holding[] | null;
+  solUnread?: boolean; // Solana's balances or positions could not all be read
   totalUsd: number | null; // null means the native price could not be read; never 0
   lpUsd?: number | null; // the value of the active LP positions
   lpFailed?: number; // positions that failed to read, so the total is incomplete
@@ -721,6 +722,7 @@ export function msgStatus(opts: {
   }
 
   if (opts.lpFailed) parts.push('', `⚠️ ${note(`${opts.lpFailed} position(s) failed to read — total is incomplete`)}`);
+  if (opts.solUnread) parts.push('', `⚠️ ${note('Solana could not be read in full, so the total is incomplete')}`);
   parts.push('', opts.dryRun ? `⚪ ${bold('DRY RUN')} · ${note(nowWib())}` : note(nowWib()));
   return parts.join('\n');
 }
@@ -845,7 +847,10 @@ export function msgPriceDrop(
   ].join('\n');
 }
 
-export function msgCloseAllPick(countV3: number, countV4 = 0): string {
+/** For a card that lists positions, when Solana's could not all be read. Missing is not closed. */
+const solUnreadLine = () => `⚠️ ${note('Solana could not be read in full, so positions can be missing here. Try again in a moment.')}`;
+
+export function msgCloseAllPick(countV3: number, countV4 = 0, solUnread = false): string {
   const total = countV3 + countV4;
   return [
     `\u26D4 ${bold('CLOSE A POSITION')}`,
@@ -853,6 +858,7 @@ export function msgCloseAllPick(countV3: number, countV4 = 0): string {
     `${bold(`${total} active position${total === 1 ? '' : 's'}`)}${countV4 ? ` (${countV3} v3, ${countV4} v4)` : ''}`,
     'Pick one below, then close it from its card.',
     '',
+    ...(solUnread ? [solUnreadLine()] : []),
     note('each close still goes through its own confirmation.'),
     note(nowWib()),
   ].join('\n');
@@ -1347,6 +1353,7 @@ export function msgPositionsList(opts: {
     converted?: boolean; // the price has crossed the ENTIRE range, so the position is 100% the other asset
     convertedInto?: string | null; // the symbol of the asset it converted into
   }>;
+  solUnread?: boolean; // Solana's positions could not all be read, so `rows` can lack some
 }): string {
   const MAX_ROWS = 12;
   const shown = opts.rows.slice(0, MAX_ROWS);
@@ -1416,17 +1423,16 @@ export function msgPositionsList(opts: {
           : convCount > 0
             ? 'Part of your liquidity has fully converted, the rest is out of range and waiting.'
             : 'Your liquidity is out of range and not earning fees yet.';
-  out.push('', tail, '', note(nowWib()));
+  out.push('', tail, '', ...(opts.solUnread ? [solUnreadLine(), ''] : []), note(nowWib()));
   return out.join('\n');
 }
 
-export function msgNoPositions(): string {
+export function msgNoPositions(solUnread = false): string {
   return [
     `\u{1F4CA} ${bold('POSITIONS')}`,
     '',
     // /add_lp is menu-hidden now; pasting the CA is the way in, so that is what this says.
-    note('no LP positions recorded yet'),
-    note('open one with paste your CA'),
+    ...(solUnread ? [note('no LP positions on BSC'), solUnreadLine()] : [note('no LP positions recorded yet'), note('open one with paste your CA')]),
     '',
     note(nowWib()),
   ].join('\n');
@@ -2370,10 +2376,10 @@ export function msgStopConfirm(opts: {
   ].join('\n');
 }
 
-export function msgNoActiveToStop(): string {
+export function msgNoActiveToStop(solUnread = false): string {
   return card(
     title('STOP LP'),
-    [note('no active positions.')],
+    solUnread ? [note('no active positions on BSC.'), solUnreadLine()] : [note('no active positions.')],
   );
 }
 
@@ -2796,13 +2802,14 @@ export function msgSwept(o: {
 }
 
 /** Summary after Close All. Names what failed rather than reporting a round number. */
-export function msgCloseAllDone(done: number, total: number, failed: string[]): string {
-  const ok = failed.length === 0;
+export function msgCloseAllDone(done: number, total: number, failed: string[], solUnread = false): string {
+  const ok = failed.length === 0 && !solUnread;
   return [
     `${ok ? '\u2705' : '\u{1F7E1}'} ${bold(ok ? 'ALL POSITIONS CLOSED' : 'CLOSE ALL PARTLY DONE')}`,
     '',
     `» Closed ${bold(`${done} of ${total}`)}`,
     ...failed.map((f) => `» Still open ${bold(esc(f))}`),
+    ...(solUnread ? ['» Solana could not be read in full, so positions there can still be open'] : []),
     '',
     note(nowWib()),
   ].join('\n');
@@ -2877,6 +2884,19 @@ export function msgLimits(list: LimitView[], nows: Array<number | null>): string
 
 export function msgLimitTriggered(l: LimitView, nowMcap: number): string {
   return [`⏰ ${bold('LIMIT TRIGGERED')}`, '', limitLine(l), limitNowLine(l, nowMcap), '', note('running it now…')].join('\n');
+}
+
+/** A take profit is due, but which positions are open could not be read. */
+export function msgLimitWaiting(l: LimitView): string {
+  return [
+    `⚠️ ${bold('TAKE PROFIT WAITING')}`,
+    '',
+    limitLine(l),
+    '',
+    'The target is reached, but your Solana positions could not be read, so nothing is closed yet.',
+    '',
+    note('the order stays set and keeps trying on its own.'),
+  ].join('\n');
 }
 
 export function msgLimitResult(l: LimitView, why: string | null): string {

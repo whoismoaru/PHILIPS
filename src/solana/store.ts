@@ -84,18 +84,32 @@ export const group = (groupId: string): SolEntry[] =>
     .sort((a, b) => (a.legIndex ?? 0) - (b.legIndex ?? 0));
 
 export function record(e: SolEntry): void {
+  if (isClosed(e.position)) return; // read before it closed
   const next = { ...load(), [e.position]: { ...e, wallet: e.wallet ?? ownerOf('solana') } };
   cache = next;
   writeJson(FILE, next);
 }
 
-/** Drop entries whose positions are gone, so the file does not grow forever. */
-export function keepOnly(positions: string[]): void {
-  const live = new Set(positions);
+/** Drop entries whose positions are gone from the chain, so the file does not grow forever. */
+export function forget(positions: string[]): void {
   const cur = load();
-  // `positions` is the CONNECTED wallet's list: another wallet's entries are not judged by it.
-  const next = Object.fromEntries(Object.entries(cur).filter(([k, e]) => live.has(k) || !mine(e)));
+  const next = Object.fromEntries(Object.entries(cur).filter(([k]) => !positions.includes(k)));
   if (Object.keys(next).length === Object.keys(cur).length) return;
   cache = next;
   writeJson(FILE, next);
 }
+
+/** Positions the bot closed since it started. An address is used once, so a node that still lists one is behind. */
+const closed = new Set<string>();
+export const isClosed = (position: string): boolean => closed.has(position);
+export function markClosed(position: string): void {
+  closed.add(position);
+  try {
+    forget([position]);
+  } catch (e) {
+    console.error('[sol] a closed position is still on file:', (e as Error).message); // no reason to stop a close halfway
+  }
+}
+
+/** Whether every node in service knows this position by now. One that is minutes behind is taken out of service. */
+export const settled = (e: SolEntry): boolean => Date.now() - e.openedAt > 2 * 60_000;

@@ -57,8 +57,8 @@ assert.ok(/p\.position\.slice\(0, 8\)/.test(rows), 'the position id must be shor
 const open = idx.slice(idx.indexOf('async function solLpOpen'), idx.indexOf("bot.action(/^sollpa"));
 assert.ok(open.indexOf('await openPosition') < open.indexOf('solStore.record'), 'an entry must never be recorded before the position exists');
 assert.ok(/console\.error\('\[sol-lp\] opened but not recorded/.test(open), 'a failed record must be logged, not swallowed');
-// Entries for positions that are gone are dropped, or the file grows forever.
-assert.ok(/solStore\.keepOnly/.test(rows), 'dead entries must be cleaned up');
+// Entries for positions that are gone are dropped, or the file grows forever. smoke-solunread covers when.
+assert.ok(/solStore\.forget/.test(src), 'dead entries must be cleaned up');
 
 // --- The range reads as MARKET CAP, the same way every other row does ---
 // Market cap scales linearly with price, so mc(edge) = mcNow x (edge price / current
@@ -86,7 +86,7 @@ assert.ok(/\.slice\(0, 3\)/.test(rows), '/positions must not turn into a crawl o
 assert.ok(/solStore\.record/.test(rows), 'a recovered entry must be stored, not re-derived on every refresh');
 
 // --- /positions must still ask for them ---
-assert.ok(/const solRows = await solanaRows\(\)/.test(idx), '/positions must ask for Solana rows');
+assert.ok(/const \{ rows: solRows, unread: solUnread \} = await solanaRows\(\)/.test(idx), '/positions must ask for Solana rows');
 assert.ok(/v4\.length === 0 && solRows\.length === 0/.test(idx), 'the empty check must count Solana rows');
 assert.ok(/\.concat\(solRows\)/.test(idx), 'Solana rows must join the same array');
 assert.ok(/isSolAddress\(wallet\)/.test(idx), 'the configured wallet must be validated as base58');

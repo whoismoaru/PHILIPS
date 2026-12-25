@@ -19,6 +19,7 @@ import { baseOfMint, type SolBase } from './bases.js';
 import { binPrice } from './lbpair.js';
 import { readMint } from './mintSafety.js';
 import { rpcUrl } from './rpc.js';
+import * as solStore from './store.js';
 
 const req = createRequire(import.meta.url);
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -66,12 +67,37 @@ export async function mintDecimals(mint: string): Promise<number | null> {
   return m.decimals;
 }
 
-/** Every DLMM position this wallet owns. Empty when it holds none. */
-export async function solPositions(owner: string): Promise<SolPosition[]> {
+export type SolRead = {
+  list: SolPosition[];
+  /** On record and still open, but left out by the node, so what is in them is unknown. */
+  missing: solStore.SolEntry[];
+};
+
+/**
+ * Every DLMM position this wallet owns. Throws when they cannot be read, which is not the same as
+ * holding none.
+ *
+ * The bot's own record of a position is not on the chain: the deposit, the ladder, the auto-flip.
+ * So it is dropped only once the position's account is gone, and not because a list leaves the
+ * position out. The node that made the list can be behind.
+ */
+export async function solPositions(owner: string): Promise<SolRead> {
   if (!isSolAddress(owner)) throw new Error('not a Solana address');
   const url = rpcUrl();
   if (!url) throw new Error('SOLANA_RPC_URL is not set');
   const conn = new Connection(url, 'confirmed');
+  for (let look = 1; ; look++) {
+    const list = (await listPositions(conn, owner)).filter((p) => !solStore.isClosed(p.position));
+    const unlisted = solStore.all().filter((e) => e.wallet === owner && !list.some((p) => p.position === e.position));
+    const accounts: Array<{ owner: PublicKey } | null> = await DLMM.chunkedGetMultipleAccountInfos(conn, unlisted.map((e) => new PublicKey(e.position)));
+    const missing = unlisted.filter((e, i) => accounts[i]?.owner.toBase58() === DLMM_PROGRAM || !solStore.settled(e));
+    solStore.forget(unlisted.filter((e) => !missing.includes(e)).map((e) => e.position));
+    if (!missing.length || look === 2) return { list, missing };
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+}
+
+async function listPositions(conn: Connection, owner: string): Promise<SolPosition[]> {
   // The owner goes in verbatim. Base58 is case-sensitive, and a folded key would match
   // nothing and read as "you have no positions".
   const byPair: Map<string, any> = await DLMM.getAllLbPairPositionsByUser(conn, new PublicKey(owner));

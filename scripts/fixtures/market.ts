@@ -393,6 +393,7 @@ web.push((url, init) => {
 
 // ── Solana ──────────────────────────────────────────────────────────────────
 export const WSOL = 'So11111111111111111111111111111111111111112';
+const DLMM_PROGRAM = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 export type SolToken = {
@@ -403,6 +404,8 @@ export type SolToken = {
   verified?: boolean;
   /** The node cannot read its mint account right now. */
   unreadable?: boolean;
+  /** Its market cap, 1M when left out. */
+  mcap?: number;
 };
 export const solTokens: Record<string, SolToken> = {};
 /** Turns off Jupiter's token list, and nothing else of Jupiter. */
@@ -413,8 +416,20 @@ export const solSwaps: string[] = [];
 
 /** Pools the bot asked Meteora to open a position in. Like every Solana transaction here, none gets signed. */
 export const solOpens: string[] = [];
-createRequire(import.meta.url)('@meteora-ag/dlmm').create = async (_: unknown, pool: { toBase58(): string }) => ({
-  lbPair: { binStep: 100, tokenXMint: pool, tokenYMint: { toBase58: () => WSOL } },
+type Key = { toBase58(): string };
+const key = (address: string): Key => ({ toBase58: () => address });
+/** The open Meteora positions by address, each 1 SOL in bins 0 to 9 of the token's pool. A closed one is gone from here. */
+export const solPositions = new Map<string, { owner: string; mint: string }>();
+const inPosition = { lowerBinId: 0, upperBinId: 9, totalXAmount: '0', totalYAmount: '1000000000', feeX: 0, feeY: 0 };
+/** What the node knows of them when it is behind: a position it has not heard of yet, or one that is still open to it. */
+export const solNode: { lists: (position: string) => boolean; has: (position: string) => boolean; closing: (position: string) => void } = {
+  lists: (position) => solPositions.has(position),
+  has: (position) => solPositions.has(position),
+  closing: () => {}, // called before a position closes, to make that fail
+};
+const dlmm = createRequire(import.meta.url)('@meteora-ag/dlmm');
+dlmm.create = async (_: unknown, pool: Key) => ({
+  lbPair: { binStep: 100, tokenXMint: pool, tokenYMint: key(WSOL) },
   getActiveBin: async () => ({ binId: 0 }),
   quoteCreatePosition: async () => ({ positionCost: 0.057, binArrayCost: 0, bitmapExtensionCost: 0 }),
   refetchStates: async () => {},
@@ -422,7 +437,35 @@ createRequire(import.meta.url)('@meteora-ag/dlmm').create = async (_: unknown, p
     solOpens.push(pool.toBase58());
     throw new Error('nothing is ever signed');
   },
+  getPosition: async (position: Key) => {
+    if (!solPositions.has(position.toBase58())) throw new Error('position account not found');
+    return { publicKey: position, positionData: inPosition };
+  },
+  // Closing takes no transaction here: the position is simply gone.
+  removeLiquidity: async ({ position }: { position: Key }) => {
+    solNode.closing(position.toBase58());
+    solPositions.delete(position.toBase58());
+    return [];
+  },
 });
+const seen = new Map<string, { owner: string; mint: string }>(); // also the ones that are closed by now
+dlmm.getAllLbPairPositionsByUser = async (conn: any, owner: Key) => {
+  await conn.getProgramAccounts(owner); // so a test can make it fail like every other request
+  for (const [position, p] of solPositions) seen.set(position, p);
+  const pools = new Map<string, any>();
+  for (const [position, p] of seen) {
+    if (p.owner !== owner.toBase58() || !solNode.lists(position)) continue;
+    const pool = pools.get(p.mint) ?? {
+      tokenX: { publicKey: key(p.mint), mint: { decimals: 6 } },
+      tokenY: { publicKey: key(WSOL), mint: { decimals: 9 } },
+      lbPair: { binStep: 100, activeId: 20 },
+      lbPairPositionsData: [],
+    };
+    pool.lbPairPositionsData.push({ publicKey: key(position), positionData: inPosition });
+    pools.set(p.mint, pool);
+  }
+  return pools;
+};
 
 /** The account of a Meteora pool: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
 const lbPair = Buffer.alloc(152);
@@ -432,10 +475,13 @@ lbPair.writeUInt16LE(100, 80);
 solana.push((method, p) => {
   if (method === 'getBalance') return { value: 5_000_000_000 };
   if (method === 'getTokenAccountsByOwner') return { value: [] };
+  if (method === 'getProgramAccounts') return [];
+  if (method === 'getMultipleAccounts')
+    return { context: { slot: 1 }, value: p[0].map((k: string) => (solNode.has(k) ? { owner: DLMM_PROGRAM, data: ['', 'base64'], executable: false, lamports: 57_000_000, rentEpoch: 0 } : null)) };
   if (method !== 'getAccountInfo') return undefined;
   // Each token has one pool, which sits at the token's own address and is told apart by how it is asked for.
   const t = solTokens[p[0]];
-  if (!t) return { value: null };
+  if (!t) return { context: { slot: 1 }, value: null };
   if (p[1]?.encoding !== 'jsonParsed') return { value: { data: [lbPair.toString('base64'), 'base64'] } };
   if (t.unreadable) throw new Error('rate limited');
   return { value: { data: { parsed: { type: 'mint', info: { decimals: 6, supply: '1000000000000000', mintAuthority: null, freezeAuthority: null, extensions: [], ...t.mint } } } } };
@@ -461,7 +507,7 @@ web.push((url, init) => {
     return {
       pairs: [{
         chainId: 'solana', dexId: 'meteora', labels: ['DLMM'], pairAddress: mint, baseToken: { address: mint, symbol: t.sym, name: t.sym }, quoteToken: { address: WSOL, symbol: 'SOL' },
-        priceUsd: '0.01', priceNative: '0.0001', liquidity: { usd: 90_000 }, volume: { h24: 50_000 }, txns: { h24: { buys: 10, sells: 10 } }, marketCap: 1e6, pairCreatedAt: Date.now() - 5 * 86_400_000,
+        priceUsd: '0.01', priceNative: '0.0001', liquidity: { usd: 90_000 }, volume: { h24: 50_000 }, txns: { h24: { buys: 10, sells: 10 } }, marketCap: t.mcap ?? 1e6, pairCreatedAt: Date.now() - 5 * 86_400_000,
       }],
     };
 });
