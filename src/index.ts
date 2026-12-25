@@ -8201,8 +8201,8 @@ bot.on(message('text'), async (ctx) => {
     const prog = await ctx.reply(msg.msgProgress('detecting chain…'), html);
     return buyStartFromCA(ctx, raw.trim(), { message_id: prog.message_id });
   }
-  if (tflow?.awaitingAmount && tflow.sellList) {
-    // /sell, holdings flow: the user types a token amount (absolute) or "all".
+  if (tflow?.awaitingAmount && !tflow.buy) {
+    // A sell, from the /swap list or the token card: the user types a token amount or "all".
     const bal = tflow.tokenBalWei ?? 0n;
     let amountWei: bigint;
     if (/^(all|max)$/i.test(raw)) {
@@ -8219,39 +8219,15 @@ bot.on(message('text'), async (ctx) => {
     return sellPreview(ctx, tflow, amountWei, amtLabel);
   }
   if (tflow?.awaitingAmount) {
+    // A buy.
     const cc = CHAINS[tflow.chainKey]!;
     const base = tflow.base!;
     try {
-      let amountWei: bigint;
-      let amountInLabel: string;
-      let fromAddr: string;
-      let toAddr: string;
-      if (tflow.buy) {
-        const w = parseAmt(raw, base.decimals);
-        if (w === null) return ctx.reply(msg.msgInvalidAmount(), html);
-        amountWei = w;
-        // A wrappable base is funded from native (ETH/BNB), so that is what the card names.
-        amountInLabel = `${raw} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
-        fromAddr = base.address;
-        toAddr = tflow.token!;
-      } else {
-        const tc = new ethers.Contract(tflow.token!, ['function balanceOf(address) view returns (uint256)'], cc.provider);
-        const balTok: bigint = await tc.balanceOf(cc.wallet.address);
-        if (/^(all|max)$/i.test(raw)) {
-          amountWei = balTok;
-        } else {
-          const w = parseAmt(raw, tflow.tokenDec!);
-          if (w === null) return ctx.reply(msg.msgInvalidAmount(), html);
-          amountWei = w;
-        }
-        if (amountWei <= 0n || amountWei > balTok) {
-          return ctx.reply(msg.msgError('swap', `Not enough token balance (you have ${ethers.formatUnits(balTok, tflow.tokenDec!)}).`), html);
-        }
-        amountInLabel = `${Number(ethers.formatUnits(amountWei, tflow.tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 4 })} ${tflow.tokenSym}`;
-        fromAddr = tflow.token!;
-        toAddr = base.address;
-      }
-      return tswapQuoteConfirm(ctx, tflow, cc, fromAddr, toAddr, amountWei, amountInLabel);
+      const amountWei = parseAmt(raw, base.decimals);
+      if (amountWei === null) return ctx.reply(msg.msgInvalidAmount(), html);
+      // A wrappable base is funded from native (ETH/BNB), so that is what the card names.
+      const amountInLabel = `${raw} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
+      return tswapQuoteConfirm(ctx, tflow, cc, base.address, tflow.token!, amountWei, amountInLabel);
     } catch (e) {
       tswapFlows.delete(ctx.from.id);
       return ctx.reply(msg.msgError('swap', e), html);
