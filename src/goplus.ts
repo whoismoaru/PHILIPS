@@ -1,13 +1,8 @@
 /**
  * Screening gap-filler backed by GoPlus Security (https://gopluslabs.io).
  *
- * Free, no API key. Used specifically for BSC: that chain has no Blockscout
- * (chains.ts -> blockscout: null), so Verified / Proxy / Total Holders had been
- * blank all along. GoPlus fills all three at once.
- *
- * Robinhood is left unmapped DELIBERATELY. Chain 4663 is listed under
- * /supported_chains, but the answer carries only a name and symbol — even
- * is_in_dex=0 for tokens plainly trading on Uniswap. Listed is not indexed.
+ * Free, no API key. The source for Verified / Proxy / Total Holders on BSC, which has no
+ * explorer API the bot can read.
  *
  * EVERY failure fails open (null), like gmgn.ts and insightx.ts.
  */

@@ -12,11 +12,7 @@
 import { ethers } from 'ethers';
 
 export const OFFICIAL_RPC: Record<number, string> = {
-  4663: 'https://rpc.mainnet.chain.robinhood.com',
   56: 'https://bsc-dataseed.bnbchain.org',
-  8453: 'https://mainnet.base.org',
-  999: 'https://rpc.hyperliquid.xyz/evm',
-  57073: 'https://rpc-gel.inkonchain.com',
 };
 
 /** The tip percentile read from fee history: 75 is "high". */

@@ -3,6 +3,7 @@ import { CHAINS, ctxOf, isStableBase, type ChainCtx } from './chains.js';
 import { getEthUsd } from './screening.js';
 import { getPositionDetail } from './uniswap.js';
 import { listPositionsV4, v4BaseDecimals } from './uniswapV4.js';
+import { chainOf } from './retiredChains.js';
 import * as store from './store.js';
 import * as v4store from './v4store.js';
 
@@ -33,7 +34,7 @@ export async function unrealizedUsd(chain?: string): Promise<{ usd: number | nul
 
   // v3 — the bot's own records carry the deposit.
   for (const rec of store.active()) {
-    if (!want(rec.chain ?? 'robinhood')) continue;
+    if (!want(chainOf(rec))) continue;
     total++;
     if (rec.imported) continue; // no cost basis was ever recorded, so there is no PnL to state
     try {
@@ -74,7 +75,7 @@ export async function unrealizedUsd(chain?: string): Promise<{ usd: number | nul
       const per = await usdPer(cc, p.base === 'USDG');
       if (per === null) continue;
       // The entry's OWN rate when it was stamped, so a move in ETH's price does not read
-      // as LP profit. Without it a USDG figure and an ETH figure are not comparable.
+      // as LP profit. Without it a USDT figure and a BNB figure are not comparable.
       const entryPer = tracked.entryEthUsd && tracked.entryEthUsd > 0 ? tracked.entryEthUsd : per;
       usd += now * per - cost * entryPer;
       read++;

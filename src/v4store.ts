@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJson } from './store.js';
 import { ownerOf, isMine } from './owner.js';
+import { chainOf, partition, RETIRED_CHAINS } from './retiredChains.js';
 
 /**
  * Lightweight tracking for the Uniswap v4 positions the bot OPENED, kept separate from the
@@ -17,10 +18,12 @@ export type V4Record = {
   fee: number;
   tickSpacing: number;
   hooks: string;
+  /** 'ETH' means the native coin (BNB) and 'USDG' the stablecoin base (USDT). The names are
+   *  older than BSC support and are stored in every v4 record, so they stay. */
   base: 'ETH' | 'USDG' | null;
   baseIsCurrency0: boolean;
   entryBaseWei: string; // the base deposited at open (raw, base decimals)
-  entryEthUsd?: number; // the base price in USD at open, for LP-Agent-style USD PnL (ETH's price for ETH, 1 for USDG)
+  entryEthUsd?: number; // the base price in USD at open, for LP-Agent-style USD PnL (BNB's price, or 1 for the stablecoin)
   entryTick?: number; // the pool tick at open; the card's range % is anchored here so it stays still
   entryMcap?: number; // the USD market cap at open; the card's mcap bounds are anchored here
   groupId?: string; // a v4 bid-ask ladder: N legs sharing a groupId make one logical position
@@ -42,7 +45,10 @@ export function groupV4(groupId: string): V4Record[] {
 
 const FILE = join(process.cwd(), 'data', 'v4positions.json');
 
-let records: V4Record[] = load();
+// Same rule as store.ts: records on removed chains are kept on disk and out of reach.
+const { live, retired } = partition(load());
+let records: V4Record[] = live;
+if (retired.length) console.log(`[v4store] ${retired.length} position record(s) on removed chains kept in v4positions.json, not managed`);
 
 function load(): V4Record[] {
   try {
@@ -56,12 +62,18 @@ function load(): V4Record[] {
 }
 
 function persist(): void {
-  writeJson(FILE, records);
+  writeJson(FILE, [...retired, ...records]);
 }
 
 export const allV4 = (): V4Record[] => records.filter((r) => isMine(r.chain, r.wallet));
 export const getV4 = (tokenId: string): V4Record | undefined =>
   records.find((r) => r.tokenId === tokenId && isMine(r.chain, r.wallet));
+
+/** The chain name of a v4 position kept only as history, or undefined. */
+export const retiredLabelV4 = (tokenId: string): string | undefined => {
+  const r = retired.find((x) => x.tokenId === tokenId);
+  return r && (RETIRED_CHAINS[chainOf(r)]?.label ?? chainOf(r));
+};
 
 export function trackV4(rec: Omit<V4Record, 'openedAt' | 'lastInRange'> & { openedAt?: number }): void {
   if (records.some((r) => r.tokenId === rec.tokenId)) return;

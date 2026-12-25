@@ -12,12 +12,7 @@
 const BASE = 'https://api.insightx.network/dex-metrics/v1';
 const TIMEOUT_MS = 4_000;
 
-/**
- * PHILIPS key -> InsightX chain name. Not in the map means no call is made.
- *
- * `robinhood` is absent DELIBERATELY: the API rejects it with 422 ("Input should
- * be 'eth', 'sol', 'base', 'bsc' or 'sui'"). Mapping it would only burn quota.
- */
+/** PHILIPS key -> InsightX chain name. Not in the map means no call is made. */
 const CHAIN: Record<string, string> = { bsc: 'bsc' };
 
 export type InsightXMetrics = {

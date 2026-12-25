@@ -29,7 +29,8 @@ assert.ok(!/\$0\.00\b/.test(card), 'a $0.00 cost: a price or RPC failed while th
 for (const op of ['SWAP', 'OPEN LP', 'CLOSE LP', 'WITHDRAW &amp; APPROVE'])
   assert.ok(card.includes(`<b>${op}</b>`), `section ${op} is missing`);
 // The rank is the ORDER, drawn as a tree rather than numbered.
-assert.ok(/├ \w[^\n]*: <b>\$/.test(card), 'the top row carries no USD figure');
+// With Solana switched off BSC is the only row, and a lone row closes its own tree.
+assert.ok(/[├└] \w[^\n]*: <b>\$/.test(card), 'the top row carries no USD figure');
 // "$0" for a cost that really is paid is a lie, and the cheapest section is where
 // it happens first.
 assert.ok(!/= <b>\$0<\/b>/.test(card), 'a cost printed as "$0" when the gas is really paid');
@@ -43,7 +44,7 @@ for (const op of ['SWAP', 'OPEN LP', 'CLOSE LP', 'WITHDRAW & APPROVE']) {
   assert.ok(blok.every((l) => /^[├└] /.test(l)), `section ${op} is not a tree block`);
   assert.ok(/^└ /.test(blok[blok.length - 1]), `section ${op} does not close with └`);
   const figures = blok.map((l) => Number((l.match(/\$([\d.]+)/) ?? [])[1])).filter((n) => isFinite(n));
-  assert.ok(figures.length >= 2, `section ${op} is empty`);
+  assert.ok(figures.length >= 1, `section ${op} is empty`);
   for (let i = 1; i < figures.length; i++)
     assert.ok(figures[i] >= figures[i - 1], `${op} is not ordered cheapest first: ${figures.join(' , ')}`);
 }

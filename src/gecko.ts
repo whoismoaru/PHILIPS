@@ -1,7 +1,7 @@
 /**
  * GeckoTerminal: the complete pool index, and the token-stats fallback.
  *
- * Why it is the pool source (measured 23 Sep 2026, six tokens on BSC and Robinhood): it
+ * Why it is the pool source (measured 23 Sep 2026, six tokens): it
  * answered in ~0.6s and named 9-20 pools per token, where Krystal's own list named 2-4 and
  * missed the biggest ones outright ($GPU/USDT 7.55% at $16K TVL, $GPU/BNB 10% at $6K). A v4
  * pool it finds still needs a poolKey to be opened; that comes from Krystal's DETAIL
@@ -19,7 +19,7 @@ import { v4Supported } from './uniswapV4.js';
 import { baseOfPair, v4KeyFor } from './krystal.js';
 
 const API = 'https://api.geckoterminal.com/api/v2';
-const NET: Record<string, string> = { robinhood: 'robinhood', bsc: 'bsc', base: 'base', hyperevm: 'hyperevm', arc: 'arc', ink: 'ink' };
+const NET: Record<string, string> = { bsc: 'bsc' };
 const CACHE_MS = 3_000;
 const BENCH_MS = 60_000;
 /** v4 keys resolved per token, deepest first: each is a Krystal call the first time. */

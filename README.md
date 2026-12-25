@@ -1,8 +1,8 @@
 # PHILIPS
 
-**A Telegram bot that opens single-sided liquidity positions for you, on EVM chains and Solana.**
+**A Telegram bot that opens single-sided liquidity positions for you, on BSC and Solana.**
 
-You deposit one asset: ETH, BNB, SOL or a stablecoin. The position sits below the
+You deposit one asset: BNB, SOL or USDT. The position sits below the
 current price like a limit buy. While it waits it earns trading fees, and if the price
 comes down to it, your deposit turns into the token. You were paid to wait for your
 entry.
@@ -28,10 +28,10 @@ Have these ready:
 |---|---|
 | A bot token | [@BotFather](https://t.me/BotFather), send `/newbot` |
 | Your Telegram user id | [@userinfobot](https://t.me/userinfobot) |
-| RPC endpoints | A keyed provider such as Alchemy. Public endpoints rate-limit and then every read fails. |
+| A BSC RPC endpoint | A keyed provider such as Alchemy. Public endpoints rate-limit and then every read fails. |
 | For Solana | A keyed Solana RPC (Helius, QuickNode, Triton) and a free Jupiter API key from [developers.jup.ag/portal](https://developers.jup.ag/portal) |
 
-Every EVM chain also has a public backup RPC that takes over when yours errors or stalls.
+BSC also has public backup RPCs that take over when yours errors or stalls.
 
 ---
 
@@ -41,7 +41,7 @@ Every EVM chain also has a public backup RPC that takes over when yours errors o
    or user id shows up before this point. If the bot stays silent, run
    `journalctl -u philips-bot -n 50`. A 409 there means another copy of the bot is
    using the same token.
-2. **Connect a wallet.** `/settings` → **Connect Wallet** for EVM, **Connect SOL Wallet**
+2. **Connect a wallet.** `/settings` → **Connect Wallet** for BSC, **Connect SOL Wallet**
    for Solana. Paste a private key or seed phrase. The bot deletes your message right
    away and stores the key encrypted on your server (`data/keystore.json`, scrypt + AES,
    file mode 600).
@@ -56,28 +56,26 @@ Every EVM chain also has a public backup RPC that takes over when yours errors o
 
 | Chain | Where it LPs | You deposit | On by default |
 |---|---|---|---|
-| Robinhood | Uniswap v3 + v4 | ETH, USDG | yes (primary) |
-| BSC | PancakeSwap v3, Uniswap v3 + v4 | BNB, USDT | yes |
-| Base | Uniswap v3 + v4 | ETH, USDC | yes |
-| HyperEVM | HyperSwap v3 | HYPE, USDT0 | yes |
+| BSC | PancakeSwap v3, Uniswap v3 + v4 | BNB, USDT | always |
 | Solana | Meteora DLMM | SOL | when `SOLANA_ENABLED` and an RPC are set |
-| Arc | Uniswap v3 + v4 | USDC only | no, needs `ARC_RPC_URL` |
-| Ink | Velodrome Slipstream | ETH, USDT0 | no |
 
-You can switch chains on and off at any time: `/settings` → **Chains on/off**.
+Solana can be switched on and off at any time: `/settings` → **Chains on/off**.
 
-**Arc** pays gas in USDC, so USDC is the only thing you can deposit there. `/bridge`
-reaches it through Circle's CCTP.
-
-**Solana** runs on its own code path rather than through the EVM chain registry. It
+**Solana** runs on its own code path rather than through the BSC one. It
 LPs only in Meteora DLMM pools, and every close ends in native SOL.
+
+**Coming from an older version?** Robinhood, Base, HyperEVM, Ink and Arc are no longer
+supported. Close positions and move balances there with the old version *before* you update.
+Old records in `data/` are kept as they are: closed trades still show in `/pnl`, but positions
+on those chains are no longer listed, monitored or closable from the bot. The settings
+`RPC_URL`, `CHAIN_ID`, `UNISWAP_V3_*`, `WETH_ADDRESS`, `BSC_ENABLED` and the other chains'
+`*_ENABLED` and `*_RPC_URL` are ignored and can be deleted from `.env`.
 
 ---
 
 ## Looking at a token
 
-Paste any contract address, EVM or Solana. The bot finds which chain it lives on and
-shows one card:
+Paste any contract address, BSC or Solana. The bot shows one card:
 
 ```
 📊 TOKEN STATISTICS
@@ -111,14 +109,14 @@ pool's creation event on-chain.
 
 Tap a pool on the token card.
 
-**The bot screens the token first** (EVM). It checks whether the contract is verified,
+**The bot screens the token first** (BSC). It checks whether the contract is verified,
 how concentrated the holders are, how deep the liquidity is, how old the pool is, and it
 simulates a sell to catch honeypots. The card tells you what it found. A token that fails
 the hard checks stops the flow, and there is no button to override that.
 
 **Pick a range**: `-10%`, `-30%`, `-50%`, `-70%` or `-90%` below the current price. Every
-position here is single-sided from the top: you deposit the base (ETH, BNB, SOL, a
-stablecoin), never the token, and it converts only as the price falls into your range.
+position here is single-sided from the top: you deposit the base (BNB, SOL or
+USDT), never the token, and it converts only as the price falls into your range.
 
 **Pick an amount.** Tap one of four fixed amounts or four percentages, or type a number.
 Percentages come from your usable balance, after the gas reserve is set aside.
@@ -129,14 +127,14 @@ transaction.
 
 ### Spot or bid-ask
 
-`/settings` → **LP shape** decides how every deposit is laid out, on both EVM and Solana.
+`/settings` → **LP shape** decides how every deposit is laid out, on both BSC and Solana.
 
 - **Spot**: one position across the whole range. Simple, and it earns the most fees.
 - **Bid-ask**: a ladder of several positions with more money at the lower prices. It
   buys more of the token the further it drops, but earns less in fees. After the range,
   the bot asks how many legs you want. The choices come from **Ladder legs** in settings.
 
-On EVM, all the legs open in one batched transaction. On Solana each leg is its own
+On BSC, all the legs open in one batched transaction. On Solana each leg is its own
 DLMM position and opens in its own transaction.
 
 ### Solana notes
@@ -148,21 +146,21 @@ DLMM position and opens in its own transaction.
   of the cost comes back.
 - **Wide ranges.** One DLMM position holds at most 69 bins. With bid-ask, a range that
   needs more bins is split across legs, so `-90%` still works.
-- **The range is shown as market cap**, the same way as on EVM.
+- **The range is shown as market cap**, the same way as on BSC.
 
 ---
 
 ## Closing a position
 
-`/positions` lists everything that is open, across every chain:
+`/positions` lists everything that is open, on both chains:
 
 ```
 📊 POSITIONS
 
-🟢 $VYNEX/USDG | #1234568 (V4)
-├ Chain: Robinhood
-├ Strategy: USDG Single Side (buy the dip)
-├ Invested: 199,0800 USDG
+🟢 $VYNEX/USDT | #1234568 (V4)
+├ Chain: BSC
+├ Strategy: USDT Single Side (buy the dip)
+├ Invested: $199.08 USDT
 ├ Total Fees: +$6,70
 ├ PnL: +3.1% / $7
 ├ Range: $1.68M ⇄ $165.5K / now $1.70M
@@ -173,14 +171,14 @@ Tap one for detail and a **Close Position** button. Closing runs straight away:
 withdraw the liquidity, collect the fees, swap the token back, and send you a POSITION
 CLOSED card plus a PnL picture.
 
-- **EVM** positions cash out into what you deposited (ETH, BNB or the stablecoin).
+- **BSC** positions cash out into what you deposited (BNB or USDT).
 - **Solana** positions always cash out into native SOL.
 - **A ladder closes as one**: every leg, one swap, one card, one PnL.
 - If the swap back fails on Solana, the bot keeps retrying in the background for 15
   minutes, then adds the result to that position's PnL.
 
 `/stop` shows every open position with its own close button, and **Close All** in
-`/positions` closes them all, EVM and Solana.
+`/positions` closes them all, BSC and Solana.
 
 ![Closed position card](assets/pnl-closed.jpg)
 
@@ -232,13 +230,13 @@ How it works, and what that means for you:
 | Command | What it does |
 |---|---|
 | `/start` | The main menu |
-| `/portfolio` | Total equity, what is in LP, and your balances on every chain |
-| `/positions` | Open positions on every chain; tap one to see it, close it, or set a take profit |
+| `/portfolio` | Total equity, what is in LP, and your balances on both chains |
+| `/positions` | Open positions on both chains; tap one to see it, close it, or set a take profit |
 | `/limits` | Your take-profit orders |
 | `/pnl` | Pick a chain and a period; the recap comes back as a picture |
 | paste an address | The token card: buy, sell, or open an LP |
-| `/swap` | Sell anything in your wallets, EVM or Solana, sorted by value |
-| `/bridge` | Move funds between EVM chains, or between an EVM chain and Solana |
+| `/swap` | Sell anything in your wallets, BSC or Solana, sorted by value |
+| `/bridge` | Move funds between BSC and Solana |
 | `/withdraw` | Send funds to another address. Paste a `0x…` or a Solana address |
 | `/claim_fees` | Collect fees and keep the position running |
 | `/gas` | What a swap, an LP and a withdrawal cost right now on each chain, in USD and Rupiah |
@@ -263,8 +261,8 @@ guarded against a double tap.
 
 **EVM Settings**
 - **Buy, Swap and Add LP presets.** Each has four amounts and four percentages. Native
-  presets are in each chain's own coin (ETH, BNB, HYPE). Stablecoin presets are in
-  dollars and are used when a pool or purchase is paid in USDG, USDT or USDC.
+  presets are in BNB. Stablecoin presets are in dollars and are used when a pool or
+  purchase is paid in USDT.
 - **LP shape** and **Ladder legs**.
 - **Close LP %**: the buttons for a partial close.
 
@@ -288,7 +286,7 @@ Everything is saved in `data/` and survives restarts.
 
 ## Limits the bot enforces
 
-These are fixed in the code, on every chain:
+These are fixed in the code, on both chains:
 
 | Rule | Value |
 |---|---|
@@ -306,12 +304,9 @@ pool's own fee is not counted as impact.
 
 ## Bridging
 
-`/bridge` picks the route for you:
-
-- **EVM to EVM**: LI.FI or Relay, whichever returns more. USDC to USDC goes through
-  Circle's CCTP.
-- **EVM and Solana**: Relay, in both directions. You choose the asset to send (native
-  or stablecoin), and when sending from Solana, whether to receive native or a stablecoin.
+`/bridge` moves funds between BSC and Solana through Relay, in both directions. You choose
+the asset to send (BNB or USDT, or SOL), and when sending from Solana, whether to receive
+BNB or USDT.
 
 The result card shows what arrived, the bridge fee, the gas, and buttons to the
 explorer and the bridge's tracker. When Relay can confirm the funds have landed, the
@@ -346,7 +341,7 @@ What the bot does to protect you:
 - **Closing sells only what the position returned.** Tokens you already held are left alone.
 - **On BSC, transactions go through a private relay**, so they never sit in the public
   mempool waiting to be sandwiched.
-- **Every EVM transaction is simulated first.** If the simulation fails, nothing is sent.
+- **Every BSC transaction is simulated first.** If the simulation fails, nothing is sent.
 - **A Solana transaction is sent to your RPC and the official one**, and re-sent every
   2 seconds until it confirms. If it expires, the bot asks the chain whether it landed
   before telling you anything, so a retry never opens a second position.

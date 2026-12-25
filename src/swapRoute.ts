@@ -11,7 +11,7 @@ import { lifiQuoteOut, swapViaLifi } from './lifi.js';
  *
  * The safety rules hold throughout: minOut comes from the quoter and is never 0, the
  * balance is verified to have really moved, and the fallback chain is complete. This is
- * the BUY side (base -> token); the sell side keeps the proven swapTokenTo{Eth,Usdg}Robust.
+ * the BUY side (base -> token); the sell side keeps the proven swapTokenTo{Eth,Stable}Robust.
  */
 
 // The struct shape follows the chain: PancakeSwap (the original v3 SwapRouter) takes a

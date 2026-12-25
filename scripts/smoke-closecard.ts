@@ -1,5 +1,5 @@
 /**
- * One close card for EVERY path: v3 and v4, single and ladder, five chains.
+ * One close card for EVERY path: v3 and v4, single and ladder, any chain.
  * Two lies this card has printed before:
  *  - "unwrapped back into native ETH" on a close that paid out USDT;
  *  - "Received … ETH" on a BSC close, where what arrived was BNB.
@@ -10,7 +10,7 @@ import { msgCashOut } from '../src/messages.js';
 
 const base = {
   tokenId: '7286107',
-  notes: ['Close position #7286107 (tx 0xaa11)', 'Swap 1: token → USDT via uniswap-usdg(slip 15%)'],
+  notes: ['Close position #7286107 (tx 0xaa11)', 'Swap 1: token → USDT via uniswap-stable(slip 15%)'],
   txHashes: ['0xbb22'],
 };
 

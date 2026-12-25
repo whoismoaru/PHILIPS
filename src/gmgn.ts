@@ -22,9 +22,7 @@ const BIN = process.env.GMGN_CLI_BIN || 'gmgn-cli';
 const TIMEOUT_MS = 4_000;
 
 /** Our chain key -> GMGN's chain name. Absent from the map means GMGN has no such chain. */
-// NOTE: 'arc' and 'stable' need gmgn-cli >= 1.5.8 -- older builds validate the chain name
-// LOCALLY and reject arc before the request is ever made. Check with `gmgn-cli --version`.
-const CHAIN: Record<string, string> = { robinhood: 'robinhood', bsc: 'bsc', arc: 'arc' };
+const CHAIN: Record<string, string> = { bsc: 'bsc' };
 
 export type GmgnExtra = {
   buyTaxPct: number | null;
@@ -117,8 +115,8 @@ function run(args: string[]): Promise<any | null> {
   });
 }
 
-/** Chains whose PRICE GMGN's `token info` supports. HyperEVM and Ink are absent: DexScreener. */
-const PRICE_CHAIN: Record<string, string> = { robinhood: 'robinhood', bsc: 'bsc', base: 'base', arc: 'arc' };
+/** Chains whose PRICE GMGN's `token info` supports. */
+const PRICE_CHAIN: Record<string, string> = { bsc: 'bsc' };
 const priceCache = new Map<string, { t: number; v: { priceUsd: number; mcapUsd: number | null } | null }>();
 
 /**
@@ -157,7 +155,7 @@ const boolOf = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : nul
  *
  * Exported so it can be tested WITHOUT a network call: the bug it exists to
  * prevent is a silent one. GMGN's vocabulary does NOT use the names this code
- * once looked for — a Robinhood payload carries `dev_team` and `creator`, never
+ * once looked for — a payload carries `dev_team` and `creator`, never
  * a bare `dev` — so Dev Wallet printed a confident 0% for tokens whose developer
  * was tagged and holding. That is a lie in the safe direction, the one this card
  * must never tell. Matching a set of aliases keeps a future rename from silently

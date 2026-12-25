@@ -151,42 +151,18 @@ function warn_if_conflicting() {
   warn "with @BotFather and put its token in .env (option 3)."
 }
 
-# Ask the CHAIN whether these addresses belong together. Four of these used to default
-# to Ethereum mainnet's addresses under a label that said "Robinhood Chain defaults", and
-# three of the four DO carry bytecode on Robinhood -- something unrelated is deployed
-# there -- so "does the address exist" passed while every pool read returned 0x. Only a
-# real call catches it: the position manager must name the factory it was given, and the
-# wrapped native it was given.
-# eth_call selectors: factory() = 0xc45a0155, WETH9() = 0x4aa4a4fc.
-function rpc_call() { # $1 = rpc, $2 = to, $3 = data -> prints the last 40 hex chars
-  local r
-  r="$(curl -sS --max-time 20 -X POST "$1" -H 'content-type: application/json' \
-      --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"$2\",\"data\":\"$3\"},\"latest\"]}" 2>/dev/null)"
-  sed -n 's/.*"result":"0x\([0-9a-fA-F]*\)".*/\1/p' <<<"$r" | tail -c 41
-}
-
-function verify_contracts() { # $1 = rpc, $2 = factory, $3 = position manager, $4 = weth
-  local got
-  info "Checking those addresses against the chain..."
-  got="$(rpc_call "$1" "$3" "0xc45a0155")"
-  if [ -z "$got" ]; then
-    warn "The position manager at $3 did not answer factory() on this RPC."
-    warn "Either the address is not a Uniswap v3 position manager, or CHAIN_ID/RPC_URL point elsewhere."
-    return 1
-  fi
-  if [ "$(tr '[:upper:]' '[:lower:]' <<<"${2#0x}")" != "$(tr '[:upper:]' '[:lower:]' <<<"$got")" ]; then
-    warn "These contracts do not belong together on this chain:"
-    warn "  the position manager says its factory is 0x$got"
-    warn "  you gave                                 $2"
-    warn "Swaps and pool reads would fail with \"could not decode result data\"."
-    return 1
-  fi
-  got="$(rpc_call "$1" "$3" "0x4aa4a4fc")"
-  if [ -n "$got" ] && [ "$(tr '[:upper:]' '[:lower:]' <<<"${4#0x}")" != "$(tr '[:upper:]' '[:lower:]' <<<"$got")" ]; then
-    warn "WETH_ADDRESS does not match this deployment: the position manager wraps 0x$got"
-    return 1
-  fi
-  ok "The factory, position manager and wrapped native agree on this chain."
+# eth_chainId must answer 0x38 (56). An endpoint for another network answers every call
+# politely and wrongly, so the bot would start and then find nothing.
+function check_bsc_rpc() { # $1 = rpc
+  local id
+  id="$(curl -sS --max-time 20 -X POST "$1" -H 'content-type: application/json' \
+      --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' 2>/dev/null \
+      | sed -n 's/.*"result": *"\(0x[0-9a-fA-F]*\)".*/\1/p')"
+  case "$id" in
+    0x38) ok "That RPC answers as BSC." ;;
+    "")   warn "That RPC did not answer eth_chainId. Check the URL and the key in it."; return 1 ;;
+    *)    warn "That RPC is for chain $((id)), not BSC (56)."; return 1 ;;
+  esac
 }
 
 # -- 3. Configuration -----------------------------------------------
@@ -213,64 +189,14 @@ function setup_env() {
   check_delivery "$TOKEN" "$UID_TG" "PHILIPS: token and id confirmed. Setup continues." || return 1
 
   echo
-  echo "  --- Primary chain ---"
+  echo "  --- BSC ---"
   echo "  Use your own keyed RPC; public ones get rate limited."
-  ask "RPC_URL" ""; local RPC="$REPLY_VAL"
-  # An empty RPC_URL is fatal, not optional: the bot exits 78 on it, and exit 78 is
-  # the one code the service never retries. Catch it here, where it is still one
-  # question, instead of in the journal after the install reports success.
-  [ -n "$RPC" ] || { warn "RPC_URL cannot be empty: the bot cannot read a chain without it."; return 1; }
-  [[ "$RPC" =~ ^https?:// ]] || { warn "RPC_URL must start with http:// or https://"; return 1; }
-  ask "CHAIN_ID" "4663"; local CID="$REPLY_VAL"
-  [[ "$CID" =~ ^[0-9]+$ ]] || { warn "CHAIN_ID is digits only (Robinhood is 4663)."; return 1; }
-
-  echo
-  echo "  The Uniswap v3 contract addresses on that chain."
-  echo "  (Press Enter to accept the Robinhood Chain defaults)"
-  ask "UNISWAP_V3_FACTORY"          "0x1f7d7550B1b028f7571E69A784071F0205FD2EfA"; local F="$REPLY_VAL"
-  ask "UNISWAP_V3_POSITION_MANAGER" "0x73991a25c818bf1f1128deaab1492d45638de0d3"; local PM="$REPLY_VAL"
-  ask "UNISWAP_V3_QUOTER"           "0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7"; local Q="$REPLY_VAL"
-  ask "UNISWAP_V3_SWAP_ROUTER"      "0xcaf681a66d020601342297493863e78c959e5cb2"; local R="$REPLY_VAL"
-  # This one used to be the only address with no default, right after four that had one.
-  # Pressing Enter -- the natural thing by then -- wrote an empty WETH_ADDRESS, and the
-  # bot then died at startup with "an ENS name used for a contract target", which names
-  # nothing the user did. Robinhood's WETH is the default, and empty is refused below.
-  ask "WETH_ADDRESS"                "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"; local W="$REPLY_VAL"
-  [ -n "$W" ] || { warn "WETH_ADDRESS cannot be empty: the chain's wrapped native is an LP base."; return 1; }
-  # A typo here does not fail loudly: ethers treats a non-address as an ENS name and the
-  # bot dies at boot with "network does not support ENS", which names nothing the user
-  # typed. Addresses are 0x + 40 hex, or empty.
-  for a in "$F" "$PM" "$Q" "$R" "$W"; do
-    [ -z "$a" ] && continue
-    [[ "$a" =~ ^0x[0-9a-fA-F]{40}$ ]] || { warn "Not a contract address: $a (expected 0x + 40 hex characters)."; return 1; }
-  done
-
-  verify_contracts "$RPC" "$F" "$PM" "$W" || return 1
-
-  echo
-  echo "  --- Extra chains (optional) ---"
-  ask "Enable BSC? (y/N)" "N"; local BSC="false" BSC_RPC=""
-  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
-    BSC="true"; ask "BSC_RPC_URL (Enter = the public dataseed)" ""; BSC_RPC="$REPLY_VAL"
-  fi
-  ask "Enable Base? (y/N)" "N"; local BASE="false" BASE_RPC=""
-  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
-    BASE="true"; ask "BASE_RPC_URL (Enter = mainnet.base.org)" ""; BASE_RPC="$REPLY_VAL"
-  fi
-  ask "Enable HyperEVM? (y/N)" "N"; local HYPE="false" HYPE_RPC=""
-  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
-    HYPE="true"; ask "HYPEREVM_RPC_URL (Enter = the public endpoint)" ""; HYPE_RPC="$REPLY_VAL"
-  fi
-  ask "Enable Ink? (y/N)" "N"; local INK="false" INK_RPC=""
-  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
-    INK="true"; ask "INK_RPC_URL (Enter = rpc-gel.inkonchain.com)" ""; INK_RPC="$REPLY_VAL"
-  fi
-  # Arc has no usable public RPC, and the chain stays out of the registry without one,
-  # so asking for the flag alone would enable nothing. The RPC is the question.
-  ask "Enable Arc? (y/N)" "N"; local ARC="false" ARC_RPC=""
-  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
-    ask "ARC_RPC_URL (required: Arc has no dependable public endpoint)" ""; ARC_RPC="$REPLY_VAL"
-    if [ -n "$ARC_RPC" ]; then ARC="true"; else warn "No Arc RPC given, so Arc stays off."; fi
+  ask "BSC_RPC_URL (Enter = the public dataseed)" ""; local BSC_RPC="$REPLY_VAL"
+  # Checked here, where it is still one question, instead of in the journal after the
+  # install reports success. A wrong network is refused: every read on it would fail.
+  if [ -n "$BSC_RPC" ]; then
+    [[ "$BSC_RPC" =~ ^https?:// ]] || { warn "BSC_RPC_URL must start with http:// or https://"; return 1; }
+    check_bsc_rpc "$BSC_RPC" || return 1
   fi
 
   echo
@@ -291,7 +217,7 @@ function setup_env() {
   echo
   echo "  --- Safety limits ---"
   echo "  The most one transaction may spend. 'off' removes the cap."
-  ask "Max native per tx (ETH/BNB/HYPE)" "0.05"; local MAXETH="$REPLY_VAL"
+  ask "Max native per tx (BNB)" "0.05"; local MAXETH="$REPLY_VAL"
   ask "Max stablecoin per tx (USD)"      "250";  local MAXSTABLE="$REPLY_VAL"
 
   local SECRET="" SECRET_NOTE="A WALLET_SECRET was generated for you."
@@ -322,28 +248,7 @@ TELEGRAM_ALLOWED_USER_ID=$UID_TG
 
 WALLET_SECRET=$SECRET
 
-RPC_URL=$RPC
-CHAIN_ID=$CID
-UNISWAP_V3_FACTORY=$F
-UNISWAP_V3_POSITION_MANAGER=$PM
-UNISWAP_V3_QUOTER=$Q
-UNISWAP_V3_SWAP_ROUTER=$R
-WETH_ADDRESS=$W
-
-BSC_ENABLED=$BSC
 BSC_RPC_URL=$BSC_RPC
-
-BASE_ENABLED=$BASE
-BASE_RPC_URL=$BASE_RPC
-
-HYPEREVM_ENABLED=$HYPE
-HYPEREVM_RPC_URL=$HYPE_RPC
-
-INK_ENABLED=$INK
-INK_RPC_URL=$INK_RPC
-
-ARC_ENABLED=$ARC
-ARC_RPC_URL=$ARC_RPC
 
 MAX_ETH_PER_TX=$MAXETH
 MAX_STABLE_PER_TX=$MAXSTABLE

@@ -102,7 +102,7 @@ bot.action('snd:back', async (ctx: any) => {
   return cmdSend(ctx);
 });
 
-/** An address is pasted: scan all five chains and offer the ones holding something. */
+/** An address is pasted: find what BSC holds and offer it. */
 /** True while /withdraw is waiting for a destination address. */
 export const sendWantsAddress = (uid: number): boolean => !!flows.get(uid)?.awaitingAddress;
 
@@ -208,9 +208,8 @@ bot.action(/^snd:(\w+):(native|0x[0-9a-fA-F]{40})$/, async (ctx) => {
   const cc = CHAINS[ctx.match[1]];
   if (!cc) return ctx.answerCbQuery('Chain unavailable.');
   await ctx.answerCbQuery();
-  // Compare addresses in lower case: the base addresses in chains.ts are not uniformly cased
-  // (Robinhood's USDG is stored lower case, the rest checksummed), so comparing
-  // comparing the strings verbatim makes an asset that plainly exists read as "missing".
+  // Compare addresses in lower case: addresses are not uniformly cased, and comparing the strings
+  // verbatim makes an asset that plainly exists read as "missing".
   const addr = ctx.match[2] === 'native' ? null : ctx.match[2].toLowerCase();
   const list = await assetsOn(cc).catch(() => []);
   const a = list.find((x) => (x.address?.toLowerCase() ?? 'native') === (addr ?? 'native'));
