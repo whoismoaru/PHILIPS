@@ -401,11 +401,25 @@ bsc.push((method, p) => {
   }
 });
 
+/**
+ * Relay, held to its documentation: a quote comes from /quote/v3 and nowhere else, for whoever brings
+ * the key, and for an order without a field it does not know. `answer` says what the quote is.
+ */
+export function relayQuotes(url: string, init: any, answer: (order: any) => { details: any; send: any[]; [more: string]: any }): any {
+  const no = (status: number, errorCode: string) => new Response(JSON.stringify({ message: `Relay says ${errorCode}`, errorCode }), { status });
+  if (url !== 'https://api.relay.link/quote/v3') return no(404, 'NOT_FOUND');
+  if (new Headers(init.headers).get('x-api-key') !== process.env.RELAY_API_KEY) return no(401, 'UNAUTHORIZED_QUOTE');
+  const order = JSON.parse(init.body);
+  if (Object.keys(order).sort().join(' ') !== 'amount destinationChainId destinationCurrency originChainId originCurrency recipient tradeType user') return no(400, 'INVALID_REQUEST_PARAMS');
+  const { send, ...rest } = answer(order);
+  return { requestId: '0x1d', fees: {}, steps: send.map((data) => ({ id: 'deposit', action: '', description: '', kind: 'transaction', status: 'incomplete', data })), ...rest };
+}
+
 /** The BSC swap quotes asked for, newest last: what each would have bought or sold. */
 export const quotes: string[] = [];
 /** The contract LI.FI's transactions go to. Relay's go wherever Relay says. */
 export const DIAMOND = '0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE';
-const RELAY = '0x00000000000000000000000000000000000be1a7';
+export const RELAY = '0x00000000000000000000000000000000000be1a7';
 /** An aggregator's transaction: `amount` of `a` into `b`, at the market price. */
 export const swapAt = (to: string, a: string, b: string, amount: bigint) => ({ to, data: EVM.encodeFunctionData('swapAt', [a, b, amount]), value: hex(same(a, BNB) ? amount : 0n) });
 
@@ -419,9 +433,10 @@ web.push((url, init) => {
   }
   if (url.includes('api.relay.link')) {
     quotes.push(String(init?.body));
-    const q = JSON.parse(init.body);
-    const [a, b, amount] = [q.originCurrency, q.destinationCurrency, BigInt(q.amount)];
-    return { details: { currencyOut: { amount: String(price(amount, a, b)) } }, steps: chain.mining ? [{ items: [{ data: swapAt(RELAY, a, b, amount) }] }] : [] };
+    return relayQuotes(url, init, (q) => {
+      const [a, b, amount] = [q.originCurrency, q.destinationCurrency, BigInt(q.amount)];
+      return { details: { currencyOut: { amount: String(price(amount, a, b)) } }, send: chain.mining ? [swapAt(RELAY, a, b, amount)] : [] };
+    });
   }
   if (!ca || !t) return undefined;
   const usd = t.usd ?? 80_000;

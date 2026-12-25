@@ -1,4 +1,5 @@
 import { Markup } from 'telegraf';
+import { config } from '../config.js';
 import { bot, html } from '../core.js';
 import * as msg from '../messages.js';
 import { solBridgeChains, clearSolBridge } from './bridgeSol.js';
@@ -12,7 +13,8 @@ import { solBridgeChains, clearSolBridge } from './bridgeSol.js';
  */
 export async function cmdBridge(ctx: any) {
   const chains = solBridgeChains();
-  if (chains.length === 0) return ctx.reply(msg.msgBridgeUnavailable(), html);
+  if (chains.length === 0) return ctx.reply(msg.msgBridgeUnavailable('solana'), html);
+  if (!config.relay.apiKey) return ctx.reply(msg.msgBridgeUnavailable('key'), html);
   clearSolBridge(ctx.from.id);
   const rows = chains.map((c) => [
     Markup.button.callback(`${c.label} → Solana`, `brs:${c.key}:in`),

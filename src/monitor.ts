@@ -133,7 +133,8 @@ async function sweepLeftovers(bot: Telegraf) {
     } catch (e) {
       const emsg = (e as Error).message ?? '';
       // Dust, worth too little to swap, backs off for a long time rather than retrying every 6h.
-      if (/too small|below minimum|\bminimum\b|dust/i.test(emsg)) {
+      // Relay is the route that says so.
+      if (/AMOUNT_TOO_LOW|too small|below minimum|\bminimum\b|dust/i.test(emsg)) {
         nextSweep.set(key, Date.now() + DUST_COOLDOWN_MS);
         saveSweep();
       }

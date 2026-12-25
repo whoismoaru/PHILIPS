@@ -77,6 +77,11 @@ export const config = {
   krystal: {
     apiKey: optional('KRYSTAL_API_KEY', ''),
   },
+  // Relay: the bridge between BSC and Solana, and one of the swap routes on BSC. It quotes for
+  // nobody without a key. Empty means no bridge, and swaps over the other routes.
+  relay: {
+    apiKey: optional('RELAY_API_KEY', ''),
+  },
 };
 
 /**

@@ -44,9 +44,9 @@ async function later(ms = 61_000): Promise<string> {
 }
 
 // ── Faults a test can switch on.
-/** No swap route works. */
+/** No swap route works, and Relay gives this code for it. */
 let closed: string | false = false;
-web.push((url) => (closed && /li\.quest|relay\.link/.test(url) ? new Response(closed, { status: 400 }) : undefined));
+web.push((url) => (closed && /li\.quest|relay\.link/.test(url) ? new Response(JSON.stringify({ message: 'This order cannot be filled as it is, so change it and ask for another quote', errorCode: closed }), { status: 400 }) : undefined));
 /** How much LI.FI sells of what it is asked to, in percent. */
 let sells = 100n;
 web.push((url) => {
@@ -111,7 +111,7 @@ for (const kind of KINDS)
 for (const kind of KINDS) {
   const ca = addToken({ held: 100n * COIN });
   const p = open(kind, ca, WBNB, 40n * COIN);
-  closed = 'no route';
+  closed = 'NO_SWAP_ROUTES_FOUND';
   const text = card(await p.close());
   assert.equal(coins(ca), 140, kind);
   assert.match(text, /Swap attempt 1 failed.*Some of the token could not be sold and stays in your wallet/s, kind);
@@ -143,7 +143,7 @@ for (const kind of KINDS) {
 {
   // Sold by hand in the meantime, then bought again. The new ones are not the leftover.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'no route';
+  closed = 'NO_SWAP_ROUTES_FOUND';
   card(await open('v3', ca, WBNB, 40n * COIN).close());
   await later(); // tried once: the next try is hours away, and the counting goes on
   receive(ca, -15n * COIN);
@@ -160,7 +160,7 @@ for (const kind of KINDS) {
 {
   // The same the other way round: more is bought first, and then as much as the leftover is sold.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'no route';
+  closed = 'NO_SWAP_ROUTES_FOUND';
   card(await open('v4', ca, WBNB, 40n * COIN).close());
   receive(ca, 30n * COIN);
   await later();
@@ -174,14 +174,14 @@ for (const kind of KINDS) {
 {
   // An earlier leftover of the same token belongs to the position it came from.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'no route';
+  closed = 'NO_SWAP_ROUTES_FOUND';
   const first = open('v3', ca, WBNB, 40n * COIN);
   card(await first.close());
   closed = false;
   card(await open('v4', ca, WBNB, 10n * COIN).close());
   assert.equal(coins(ca), 140, 'the second close sold more than its own 10');
   assert.deepEqual(book(), [[ca, first.id, 40n, 100n]]);
-  closed = 'no route';
+  closed = 'NO_SWAP_ROUTES_FOUND';
   const third = open('v3', ca, WBNB, 5n * COIN);
   card(await third.close());
   assert.deepEqual(book(), [[ca, third.id, 45n, 100n]]);
@@ -192,11 +192,11 @@ for (const kind of KINDS) {
 {
   // A try that finds no route is not repeated every minute, and dust is left alone for a week.
   const ca = addToken({ held: 100n * COIN });
-  closed = 'amount too small';
+  closed = 'AMOUNT_TOO_LOW';
   card(await open('v3', ca, WBNB, 40n * COIN).close());
   const tries = async (ms: number) => {
     const n = quotes.length;
-    closed = 'amount too small';
+    closed = 'AMOUNT_TOO_LOW';
     await later(ms);
     closed = false;
     return coins(ca) === 140 && quotes.length === n;
