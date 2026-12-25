@@ -521,14 +521,17 @@ bot.action('history', async (ctx) => {
  */
 bot.action('closeall_confirm', async (ctx: any) => {
   await ctx.answerCbQuery();
-  const v3 = store.active();
-  const v4: Array<{ id: string; chain: ChainCtx }> = [];
+  // Closing one leg of a ladder closes all of it, so only the first leg of each is listed.
+  const ladders = new Set<string>();
+  const first = (groupId?: string): boolean => !groupId || (!ladders.has(groupId) && !!ladders.add(groupId));
+  const v3 = store.active().filter((r) => first(r.groupId));
+  const v4: string[] = [];
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
-    for (const p of await listPositionsV4(c).catch(() => [])) v4.push({ id: p.tokenId, chain: c });
+    for (const p of await listPositionsV4(c).catch(() => [])) if (first(v4store.getV4(p.tokenId)?.groupId)) v4.push(p.tokenId);
   }
   // Solana DLMM too: "Close All" that leaves a chain open is not close all.
   const { rows: sol, unread } = await solanaRows();
-  collapseLadderRows(sol); // a ladder closes as one: every leg in a single run
+  collapseLadderRows(sol); // the same for its ladders
   const total = v3.length + v4.length + sol.length;
   if (total === 0) return ctx.reply(msg.msgNoActiveToStop(unread), html);
 
@@ -547,18 +550,18 @@ bot.action('closeall_confirm', async (ctx: any) => {
   };
   for (const rec of v3) {
     try {
-      await execCloseV3(shim(rec.tokenId));
-      done++;
+      if (await execCloseV3(shim(rec.tokenId))) done++;
+      else failed.push(`#${rec.tokenId}: see its card above`);
     } catch (e) {
       failed.push(`#${rec.tokenId}: ${(e as Error).message.slice(0, 60)}`);
     }
   }
-  for (const p of v4) {
+  for (const id of v4) {
     try {
-      await execCloseV4(shim(p.id));
-      done++;
+      if (await execCloseV4(shim(id))) done++;
+      else failed.push(`#${id}: see its card above`);
     } catch (e) {
-      failed.push(`#${p.id}: ${(e as Error).message.slice(0, 60)}`);
+      failed.push(`#${id}: ${(e as Error).message.slice(0, 60)}`);
     }
   }
   // Each Solana close sends its own closed card and PnL image, like its button does.
@@ -3318,7 +3321,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
       await ensureGasForLegs(ccAdd, usable.length, base.wrappable ? usable.reduce((s, lp) => s + lp.baseAmountWei, 0n) : 0n);
       await ctx.editMessageText(msg.msgProgress(`opening ${usable.length}-leg ladder (batched)…`), html);
       // BATCH multicall: every leg in ~1 atomic tx per chunk (closing the N-tx weakness).
-      const { tokenIds, notes: batchNotes } = await executeAddBatch(usable, flow.token, flow.fee, ccAdd);
+      const { tokenIds, notes: batchNotes, failed } = await executeAddBatch(usable, flow.token, flow.fee, ccAdd);
       const batchTx = batchNotes.map((n) => n.match(/\(tx (0x[0-9a-fA-F]+)\)/)?.[1]).find(Boolean) ?? null;
       for (let i = 0; i < tokenIds.length; i++) {
         const lp = usable[i];
@@ -3347,6 +3350,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
         });
         opened.push(tokenIds[i]);
       }
+      if (failed) throw failed;
       await sendOpened(ctx, ccAdd, {
         pair: `$${msg.posPair(`${legPlans[0].baseSymbol} / ${legPlans[0].otherSymbol}`, legPlans[0].baseSymbol)}`,
         tokenId: opened[0],
@@ -3358,8 +3362,8 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
     } catch (err) {
       console.error('[open ladder] failed:', (err as Error).message.slice(0, 200));
       await recoverStrayWeth(getChain(flow.chain), 'add ladder').catch(() => {});
-      const note = opened.length ? ` (${opened.length} leg(s) already opened and saved)` : '';
-      await ctx.reply(msg.msgError('add ladder', (err as Error).message + note), html);
+      const note = opened.length ? `${opened.length} leg(s) are open and saved, the others are not. ` : '';
+      await ctx.reply(msg.msgError('add ladder', note + (err as Error).message), html);
     } finally {
       store.endMoneyOp();
     }
@@ -6611,9 +6615,12 @@ async function sendProfitCard(
  * multicall (~1 tx per chunk), then ONE aggregate token->base swap. Proceeds are split
  * proportionally to each leg (by capital) so the per-leg PnL journal stays correct.
  */
-async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
+async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): Promise<boolean> {
   await ctx.answerCbQuery('Closing ladder…');
-  if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunClose(groupId), html));
+  if (config.safety.dryRun) {
+    await ctx.editMessageText(msg.msgDryRunClose(groupId), html);
+    return true;
+  }
   const cc = ctxOf(legs[0]);
   const tokenIds = legs.map((l) => l.tokenId);
   for (const l of legs) closingInFlight.set(l.tokenId, Date.now());
@@ -6646,7 +6653,8 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     ]);
     const notes: string[] = [];
     const feesWei = feeList.reduce((a, b) => a + b, 0n);
-    notes.push(...(await executeRemoveBatch(tokenIds, cc)).notes);
+    const { notes: closeNotes, failed } = await executeRemoveBatch(tokenIds, cc);
+    notes.push(...closeNotes);
     // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
     // mark LIVE positions as closed and then delete their records — exactly what happened
     // on 28 Aug 2026.
@@ -6680,6 +6688,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
       totalOut = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
     }
 
+    if (failed) throw failed;
     // PROVE the burn, exactly as the single-position and v4 paths do. A ladder is where it
     // matters most: the legs are closed together, so a silent failure orphans all of them.
     const aliveLegsV3 = await v3StillOpen(cc, legs.map((l) => l.tokenId));
@@ -6741,9 +6750,11 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     } else {
       await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
     }
+    return true;
   } catch (err) {
     await recoverStrayWeth(cc, 'close ladder').catch(() => {});
     await ctx.reply(msg.msgError('close ladder', (err as Error).message), html);
+    return false;
   } finally {
     for (const l of legs) closingInFlight.delete(l.tokenId);
     store.endMoneyOp();
@@ -6751,9 +6762,12 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
 }
 
 /** Close a v4 ladder group in one batch (BURN x N + TAKE_PAIR in a single tx) plus an aggregate swap, journalled per leg. */
-async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.js').V4Record[]) {
+async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.js').V4Record[]): Promise<boolean> {
   await ctx.answerCbQuery('Closing v4 ladder…');
-  if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunClose(groupId), html));
+  if (config.safety.dryRun) {
+    await ctx.editMessageText(msg.msgDryRunClose(groupId), html);
+    return true;
+  }
   const cc = getChain(legs[0].chain);
   const tokenIds = legs.map((l) => l.tokenId);
   for (const l of legs) closingInFlight.set(`v4:${l.tokenId}`, Date.now());
@@ -6857,23 +6871,26 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
     } else {
       await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
     }
+    return true;
   } catch (err) {
     await recoverStrayWeth(cc, 'close v4 ladder').catch(() => {});
     // The entire group turns out to be absent from the chain, so drop its records. Leaving
     // them makes every later close attempt fail for the same reason.
-    if (/no longer exist on-chain/i.test((err as Error).message)) {
+    const gone = /no longer exist on-chain/i.test((err as Error).message);
+    if (gone) {
       for (const l of legs) v4store.removeV4(l.tokenId);
       invalidateV4ListCache();
     }
     await ctx.reply(msg.msgError('close v4 ladder', (err as Error).message), html);
+    return gone;
   } finally {
     for (const l of legs) closingInFlight.delete(`v4:${l.tokenId}`);
     store.endMoneyOp();
   }
 }
 
-/** Close ONE v3 position. Registered as the Close button, and reused by Close All. */
-async function execCloseV3(ctx: any) {
+/** Close ONE v3 position. Registered as the Close button, and reused by Close All. False when it is still open. */
+async function execCloseV3(ctx: any): Promise<boolean> {
   const tokenId = ctx.match[1];
   const tappedRec = store.get(tokenId);
   // For a ladder, closing one leg closes the WHOLE group, since it is one logical position.
@@ -6882,7 +6899,10 @@ async function execCloseV3(ctx: any) {
     const legs = store.group(tappedRec.groupId).filter((r) => !closeLocked(r.tokenId));
     if (legs.length > 1) return closeGroup(ctx, tappedRec.groupId, legs);
   }
-  if (closeLocked(tokenId)) return ctx.answerCbQuery('Processing…');
+  if (closeLocked(tokenId)) {
+    await ctx.answerCbQuery('Processing…');
+    return false;
+  }
   closingInFlight.set(tokenId, Date.now());
   const closingRec = store.get(tokenId); // capture it BEFORE finalizeClose removes it
   // A close is remove + collect + swap + unwrap and can take 1-2 minutes. Without this
@@ -6893,7 +6913,7 @@ async function execCloseV3(ctx: any) {
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) {
       await ctx.editMessageText(msg.msgDryRunClose(tokenId), html);
-      return;
+      return true;
     }
     // MUST be venue-aware: a position opened on Uniswap v3 on BSC has to be closed through
     // Uniswap's PositionManager. With getChain() alone it uses PancakeSwap's PM, and
@@ -6938,17 +6958,19 @@ async function execCloseV3(ctx: any) {
     void sendProfitCard(ctx, tokenId, closingRec, summary.baseOutWei, summary.feesBaseWei).catch((e) =>
       console.log('[profit-card] failed:', (e as Error).message.slice(0, 120)),
     );
+    return true;
   } catch (err) {
     if (isGoneErr(err)) {
       finalizeClose(tokenId, { reason: 'gone' });
       await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
-    } else {
-      // A close that fails part-way usually leaves WETH from the remove behind. That used
-      // to mean a manual /unwrap (or waiting up to a minute for the monitor's sweep). Tidy
-      // it up here too: withdraw() is safe and idempotent — no WETH means no tx.
-      await recoverStrayWeth(getChain(closingRec?.chain), 'close').catch(() => {});
-      await ctx.reply(msg.msgError('close', err), html);
+      return true;
     }
+    // A close that fails part-way usually leaves WETH from the remove behind. That used
+    // to mean a manual /unwrap (or waiting up to a minute for the monitor's sweep). Tidy
+    // it up here too: withdraw() is safe and idempotent — no WETH means no tx.
+    await recoverStrayWeth(getChain(closingRec?.chain), 'close').catch(() => {});
+    await ctx.reply(msg.msgError('close', err), html);
+    return false;
   } finally {
     closingInFlight.delete(tokenId);
     store.endMoneyOp();
@@ -7125,8 +7147,8 @@ bot.action(/^closev4:(\d+)$/, async (ctx) => {
   });
 });
 
-/** Close ONE v4 position. Registered as the Close button, and reused by Close All. */
-async function execCloseV4(ctx: any) {
+/** Close ONE v4 position. Registered as the Close button, and reused by Close All. False when it is still open. */
+async function execCloseV4(ctx: any): Promise<boolean> {
   const tokenId = ctx.match[1];
   // A v4 ladder closes the WHOLE group in one batched transaction (BURN x N + TAKE_PAIR).
   const trk = v4store.getV4(tokenId);
@@ -7135,7 +7157,10 @@ async function execCloseV4(ctx: any) {
     if (legs.length > 1) return closeGroupV4(ctx, trk.groupId, legs);
   }
   const key = `v4:${tokenId}`;
-  if (closeLocked(key)) return ctx.answerCbQuery('Processing…');
+  if (closeLocked(key)) {
+    await ctx.answerCbQuery('Processing…');
+    return false;
+  }
   closingInFlight.set(key, Date.now());
   // The POSITION's chain, with NO fallback to the default one. v4ChainOf already searched
   // every v4 chain for a position this wallet owns; undefined is its answer that there is
@@ -7144,7 +7169,8 @@ async function execCloseV4(ctx: any) {
   if (!cc) {
     closingInFlight.delete(key);
     v4store.removeV4(tokenId);
-    return ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
+    await ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
+    return true;
   }
   const tracked = v4store.getV4(tokenId); // captured BEFORE removeV4
   // The base is read from the poolKey BEFORE the close (after the burn, pool info is gone).
@@ -7289,6 +7315,7 @@ async function execCloseV4(ctx: any) {
       // so say why rather than staying silent.
       await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
     }
+    return true;
   } catch (e) {
     await recoverStrayWeth(cc, 'close v4').catch(() => {});
     // Already closed is not an error: stop tracking it and say so plainly. It used to
@@ -7297,9 +7324,10 @@ async function execCloseV4(ctx: any) {
       v4store.removeV4(tokenId);
       invalidateV4ListCache();
       await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
-    } else {
-      await ctx.reply(msg.msgError('close v4', e), html);
+      return true;
     }
+    await ctx.reply(msg.msgError('close v4', e), html);
+    return false;
   } finally {
     closingInFlight.delete(key);
     store.endMoneyOp();

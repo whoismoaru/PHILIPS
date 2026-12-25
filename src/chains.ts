@@ -254,9 +254,19 @@ function build(key: string, d: Def): ChainCtx {
         console.log('[mev] the private broadcast failed, falling back to public:', (e as Error).message.slice(0, 80));
         return publicBroadcast(signedTx);
       }
-      // Track the receipt through the main provider, not the private relay.
-      resp.wait = (confirms?: number, timeout?: number) =>
-        provider.waitForTransaction(resp.hash, confirms, timeout) as ReturnType<typeof resp.wait>;
+      // Track the receipt through the main provider, not the private relay. That one hands over the
+      // receipt of a failed transaction like any other, where ethers' own wait() throws. So this
+      // throws the same error, or a send, an LP or a bridge that failed is reported as done.
+      resp.wait = async (confirms?: number, timeout?: number) => {
+        const receipt = await provider.waitForTransaction(resp.hash, confirms, timeout);
+        if (receipt?.status === 0) {
+          throw ethers.makeError('transaction execution reverted', 'CALL_EXCEPTION', {
+            action: 'sendTransaction', data: null, reason: null, invocation: null, revert: null,
+            transaction: { to: receipt.to, from: receipt.from, data: '' }, receipt,
+          });
+        }
+        return receipt;
+      };
       return resp;
     };
   }

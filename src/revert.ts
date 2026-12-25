@@ -31,10 +31,20 @@ const SELECTORS: Record<string, (arg: bigint | null) => RevertInfo> = {
 };
 
 /**
- * Read a revert payload out of an error message and explain it. Null when the payload is
- * absent or not one we know.
+ * What ethers says of a transaction that was mined and failed there. The simulation before it had
+ * passed, and the chain keeps no reason, so the hash is all there is to show.
+ */
+const MINED = /transaction execution reverted \(.*?"hash": "(0x[0-9a-f]{64})".*?version=[\w.-]+\)/s;
+
+/**
+ * Read a revert out of an error message and explain it. Null when it is absent or not one we know.
  */
 export function explainRevert(message: string): RevertInfo | null {
+  const mined = MINED.exec(message);
+  if (mined) {
+    const why = `The transaction failed on-chain: it changed nothing and only cost gas (tx ${mined[1]}).`;
+    return { text: message.replace(mined[0], why), deterministic: false };
+  }
   const m = /data="(0x[0-9a-fA-F]{8,})"/.exec(message);
   if (!m) return null;
   const data = m[1].toLowerCase();

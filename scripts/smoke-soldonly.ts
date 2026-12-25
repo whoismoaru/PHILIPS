@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { ethers } from 'ethers';
 import { bsc, done, noAnswer, sent, start, tap, web, type Reply } from './fixtures/bot.js';
-import { BNB, DIAMOND, USDT, WBNB, addPosition, addToken, chain, count, holding, mine, quotes, receive, swapAt, token } from './fixtures/market.js';
+import { DIAMOND, USDT, WBNB, addToken, chain, count, holding, mine, quotes, receive, swapAt } from './fixtures/market.js';
 
 // The bot gives a chain seconds to catch up. Here a second takes 50 ms, and hours are skipped.
 const FAST = 20;
@@ -24,8 +24,8 @@ chain.mining = true;
 const { bot } = await import('../src/core.js');
 const { startMonitor } = await import('../src/monitor.js');
 const store = await import('../src/store.js');
-const v4store = await import('../src/v4store.js');
 const journal = await import('../src/journal.js');
+const { KINDS, open } = await import('./fixtures/positions.js');
 const COIN = 10n ** 18n;
 
 /** The monitor looks when the test says so, after this much time has passed. */
@@ -64,24 +64,6 @@ bsc.push((method, p) => {
 const callOf = (raw: string): string => ethers.Transaction.from(raw).data.slice(0, 10);
 const SWAP = ethers.id('swapAt(address,address,uint256)').slice(0, 10);
 
-// ── The four ways to close.
-const KINDS = ['v3', 'v3 ladder', 'v4', 'v4 ladder'] as const;
-let groups = 0;
-/** Open a position that has turned into `amount` of the token and 0.1 of the base, and give the tap that closes it. */
-function open(kind: (typeof KINDS)[number], ca: string, base: string, amount: bigint): { id: string; close: () => Promise<Reply> } {
-  const v4 = kind.startsWith('v4');
-  const legs = kind.endsWith('ladder') ? 2 : 1;
-  const ladder = legs > 1 ? { groupId: `g${++groups}`, legCount: legs, shape: 'spot' as const } : {};
-  const ids = Array.from({ length: legs }, (_, legIndex) => {
-    const other = v4 && base === WBNB ? BNB : base; // a v4 pool holds BNB itself
-    const tokenId = addPosition([ca, amount / BigInt(legs)], [other, COIN / 10n]);
-    const [currency0, currency1] = [ca, other].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));
-    if (v4) v4store.trackV4({ tokenId, chain: 'bsc', currency0, currency1, fee: 2500, tickSpacing: 50, hooks: ethers.ZeroAddress, base: base === USDT ? 'USDG' : 'ETH', baseIsCurrency0: currency0 === other, entryBaseWei: `${COIN}`, ...ladder, legIndex });
-    else store.add({ tokenId, chain: 'bsc', ca, fee: 2500, symbol: token(ca)!.sym, baseKind: base === USDT ? 'usdt' : 'weth', initialWethWei: `${COIN}`, openedAt: Date.now(), status: 'ACTIVE', ...ladder, legIndex });
-    return tokenId;
-  });
-  return { id: ids[0], close: () => tap(`${v4 ? 'closev4go' : 'close'}:${ids[0]}`) };
-}
 const card = (r: Reply): string => r.texts.find((t) => t.includes('POSITION CLOSED')) ?? assert.fail(`not closed: ${r.texts.join(' | ').slice(0, 400)}`);
 const FILE = 'data/leftovers.json';
 /** What is written down as still to sell: whose it is, how much, and how much is not for sale. */

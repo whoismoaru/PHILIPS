@@ -27,21 +27,21 @@ export const web: Array<(url: string, init?: any) => any> = [];
 export const noAnswer = (): Error => Object.assign(new Error('timed out'), { name: 'TimeoutError' });
 
 /**
- * Answers for the BSC node: (method, params). Undefined passes to the next; a throw comes back as
- * an RPC error, except noAnswer(), which breaks the connection.
+ * Answers for the BSC node: (method, params, its address). Undefined passes to the next; a throw
+ * comes back as an RPC error, except noAnswer(), which breaks the connection.
  */
-export const bsc: Array<(method: string, params: any[]) => any> = [];
+export const bsc: Array<(method: string, params: any[], url: string) => any> = [];
 
 /** Answers for the Solana RPC, the same way. */
-export const solana: Array<(method: string, params: any[]) => any> = [];
+export const solana: typeof bsc = [];
 
 const SOLANA_URL = 'https://solana.test/';
 
-async function rpc(answers: typeof bsc, body: any): Promise<any> {
+async function rpc(answers: typeof bsc, body: any, url: string): Promise<any> {
   const one = async (q: any) => {
     try {
       for (let i = answers.length - 1; i >= 0; i--) {
-        const result = await answers[i](q.method, q.params ?? []);
+        const result = await answers[i](q.method, q.params ?? [], url);
         if (result !== undefined) return { jsonrpc: '2.0', id: q.id, result };
       }
       throw new Error(`no answer for ${q.method}`);
@@ -56,7 +56,7 @@ async function rpc(answers: typeof bsc, body: any): Promise<any> {
 globalThis.fetch = (async (input: any, init?: any) => {
   const url = String(input?.url ?? input);
   const json = (v: any) => new Response(typeof v === 'string' ? v : JSON.stringify(v), { headers: { 'content-type': 'application/json' } });
-  if (url.startsWith(SOLANA_URL)) return json(await rpc(solana, JSON.parse(init.body)));
+  if (url.startsWith(SOLANA_URL)) return json(await rpc(solana, JSON.parse(init.body), url));
   for (let i = web.length - 1; i >= 0; i--) {
     const v = await web[i](url, init);
     if (v !== undefined) return v instanceof Response ? v : json(v);
@@ -69,7 +69,7 @@ ethers.FetchRequest.registerGetUrl(async (req) => ({
   statusCode: 200,
   statusMessage: 'OK',
   headers: { 'content-type': 'application/json' },
-  body: ethers.toUtf8Bytes(JSON.stringify(await rpc(bsc, JSON.parse(ethers.toUtf8String(req.body ?? new Uint8Array()))))),
+  body: ethers.toUtf8Bytes(JSON.stringify(await rpc(bsc, JSON.parse(ethers.toUtf8String(req.body ?? new Uint8Array())), req.url))),
 }));
 
 let messageId = 100;
