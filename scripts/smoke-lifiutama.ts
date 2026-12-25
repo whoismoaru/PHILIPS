@@ -23,7 +23,8 @@ assert.equal(LIFI_TOL, 0.015, 'the tolerance changed by accident');
 console.log('ok: LI.FI-first route selection holds in every case');
 
 // Slippage band: every swap steps 1% -> 3% -> 5% -> 10%, and 10 is a ceiling nobody escapes.
-import { slipLadder, SLIP_MAX_PCT } from '../src/relay.js';
+import { slipLadder } from '../src/relay.js';
+import { SLIP_MAX_PCT } from '../src/tradeLimit.js';
 assert.deepEqual(slipLadder(), [1, 3, 5, 10], 'the default ladder is 1-10%');
 assert.deepEqual(slipLadder(10), [1, 3, 5, 10], 'cap 10 = tangga penuh');
 assert.deepEqual(slipLadder(3), [1, 3], 'a cap of 3 stops at 3%');

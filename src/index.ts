@@ -29,7 +29,7 @@ import { mintRisk } from './solana/mintSafety.js';
 import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
-import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT } from './tradeLimit.js';
+import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SLIP_MAX_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
 import { USDC as SOL_USDC } from './solana/bases.js';
 import * as solStore from './solana/store.js';
 import * as limits from './limits.js';
@@ -76,7 +76,7 @@ import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4Pos
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
 import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
-import { swapTokenToEthRobust, swapTokenToStableRobust, NATIVE, SLIP_MAX_PCT } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToStableRobust, NATIVE } from './relay.js';
 import { heldBefore, sellProceeds } from './cashOut.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
@@ -4198,10 +4198,6 @@ const solBuyFlows = new FlowMap<SolBuyFlow>(/^(?:solamt|solbuya):|^solgo$/, 'Exp
 /** Left behind for fees and the token account's rent, so a 100% buy still lands.
  *  0.01 covers a Jupiter swap's fee many times over; the token account rent is 0.00204. */
 const SOL_RESERVE_LAMPORTS = 10_000_000n;
-/** 3%, which is what a DLMM-era token actually needs. Not yet adjustable from /settings. */
-const SOL_SLIPPAGE_BPS = 300;
-/** Sell retries (close, sweep) widen step by step, never past 10% -- same ceiling as SLIP_MAX_PCT on EVM. */
-const SOL_SLIP_LADDER = [300, 500, 800, 1000];
 
 const fmtSol = (lamports: bigint): string => (Number(lamports) / jupiter.LAMPORTS).toFixed(4);
 
@@ -6071,7 +6067,7 @@ async function sendSolProfitCard(ctx: any, e: solStore.SolEntry, outRaw: bigint,
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${e.position.slice(0, 8)}.png`));
 }
 
-/** Price impact, slippage and gas all stop at 3%. */
+/** Price impact when buying. Slippage has its own ceiling, SLIP_MAX_PCT. */
 const MAX_IMPACT_PCT = TRADE_LIMIT_PCT;
 
 /**
@@ -6287,8 +6283,8 @@ async function recoverStrayWeth(cc: ChainCtx, why: string): Promise<void> {
 }
 
 const TSWAP_QUOTE_TTL_MS = 120_000;
-/** Maximum slippage for /buy and /sell. Now simply the bot-wide ceiling: close and
- *  sweep are held to the same 1-3% band, so this is no longer a stricter special case. */
+/** Maximum slippage for /buy and /sell: the bot-wide ceiling, the same as for a close and a
+ *  sweep. */
 const MAX_SLIP_PCT = SLIP_MAX_PCT;
 
 async function wrapWithGasReserve(cc: ChainCtx, wrapWei: bigint): Promise<void> {
@@ -6377,9 +6373,9 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
     }
     await ctx.editMessageText(msg.msgProgress('swapping via the best route…'), html);
     // The price floor is the number the user ACTUALLY saw on the Preview card, minus 3%.
-    // The execution route re-quotes itself and steps 1% -> 2% -> 3%, never beyond;
-    // without this comparison nothing ties the executed result back to the figure shown.
-    // agreed to. The check runs BEFORE the first tx, so aborting here costs 1 RPC.
+    // The execution route re-quotes itself and may fill up to MAX_SLIP_PCT below its own quote;
+    // without this comparison nothing ties that quote back to the figure the user agreed to.
+    // The check runs BEFORE the first tx, so aborting here costs 1 RPC.
     if (flow.quotedOutWei && flow.quotedOutWei > 0n) {
       const [qFrom, qTo] = buy ? [base!.address, token!] : [token!, base!.address];
       const fresh = await previewSwapOut(qFrom, qTo, amountWei, cc).catch(() => null);
