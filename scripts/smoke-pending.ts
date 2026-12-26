@@ -21,4 +21,8 @@ assert.ok(/bot\.action\(\/\^pct:[^\n]*\n[\s\S]{0,400}?clearEdit/.test(w), 'the B
 assert.ok(/registerFlowReset\([\s\S]{0,200}?clearEdit\(uid\)/.test(w), 'another command does not cancel the prompt');
 assert.ok(/PENDING_TTL_MS/.test(readFileSync(join(process.cwd(), 'src', 'pctPresets.ts'), 'utf8')), 'the prompt never expires');
 
-console.log('ok: the settings prompt no longer swallows messages.');
+// A sweep that fails transiently backs off rather than retrying every minute.
+const m = readFileSync(join(process.cwd(), 'src', 'monitor.ts'), 'utf8');
+assert.ok(/SWEEP_RETRY_BACKOFF_MS/.test(m), 'a failed sweep has no backoff');
+
+console.log('ok: the settings prompt no longer swallows messages, and a failed sweep backs off first.');

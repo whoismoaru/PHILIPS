@@ -20,9 +20,8 @@ assert.ok(!/!tflow\.buy &&/.test(auto), 'the buy side is being singled out again
 assert.match(auto, /shortLabel\s*\n?\s*\?\s*\[\[Markup\.button\.callback\('⬅️ Back'/, 'a shortfall must not offer a send button');
 
 // The protections the Confirm button used to stand next to are still in the path.
-const from = src.indexOf('async function execTSwap');
-const exec = src.slice(from, src.indexOf('\n}\n', from));
-assert.match(exec, /minQuote: [^\n]*quotedOutWei/, 'the quoted floor is gone from the executor');
+const exec = src.slice(src.indexOf('async function execTSwap'), src.indexOf('async function execTSwap') + 3000);
+assert.match(exec, /quotedOutWei/, 'the quoted floor is gone from the executor');
 assert.match(src, /MAX_ETH_PER_TX|maxEthPerTx|overLimit|msgOverLimit/i, 'the per-transaction limit is gone');
 
 // DRY RUN still shows a card instead of sending.

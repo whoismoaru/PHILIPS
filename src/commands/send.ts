@@ -1,8 +1,7 @@
 import { Markup } from 'telegraf';
 import { ethers } from 'ethers';
 import { config } from '../config.js';
-import { bot, html, editProgress, parseAmt, isStaleFlow, resetFlows } from '../core.js';
-import { FlowMap } from '../flows.js';
+import { bot, html, editProgress, parseAmt, isStaleFlow, registerFlowReset, resetFlows } from '../core.js';
 import { CHAINS, isStableBase, type ChainCtx, type BaseAsset } from '../chains.js';
 import { ERC20_ABI } from '../chain.js';
 
@@ -58,8 +57,9 @@ type SendFlow = {
   startedAt: number;
 };
 
-const flows = new FlowMap<SendFlow>(/^(?:snd:\w+|snds|sndpct):|^sndgo$/, 'Expired. Start again with /withdraw.');
+const flows = new Map<number, SendFlow>();
 const sending = new Set<number>();
+registerFlowReset((uid) => flows.delete(uid));
 
 /** Native that MUST be left for gas -- sending everything fails the transaction itself. */
 const fmtAmt = (wei: bigint, dec: number) => Number(ethers.formatUnits(wei, dec)).toLocaleString('id-ID', {
@@ -102,7 +102,7 @@ bot.action('snd:back', async (ctx: any) => {
   return cmdSend(ctx);
 });
 
-/** An address is pasted: find what BSC holds and offer it. */
+/** An address is pasted: scan all five chains and offer the ones holding something. */
 /** True while /withdraw is waiting for a destination address. */
 export const sendWantsAddress = (uid: number): boolean => !!flows.get(uid)?.awaitingAddress;
 
@@ -208,8 +208,9 @@ bot.action(/^snd:(\w+):(native|0x[0-9a-fA-F]{40})$/, async (ctx) => {
   const cc = CHAINS[ctx.match[1]];
   if (!cc) return ctx.answerCbQuery('Chain unavailable.');
   await ctx.answerCbQuery();
-  // Compare addresses in lower case: addresses are not uniformly cased, and comparing the strings
-  // verbatim makes an asset that plainly exists read as "missing".
+  // Compare addresses in lower case: the base addresses in chains.ts are not uniformly cased
+  // (Robinhood's USDG is stored lower case, the rest checksummed), so comparing
+  // comparing the strings verbatim makes an asset that plainly exists read as "missing".
   const addr = ctx.match[2] === 'native' ? null : ctx.match[2].toLowerCase();
   const list = await assetsOn(cc).catch(() => []);
   const a = list.find((x) => (x.address?.toLowerCase() ?? 'native') === (addr ?? 'native'));
@@ -352,15 +353,13 @@ export async function handleSendAmount(ctx: any, raw: string): Promise<boolean> 
 }
 
 async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
-  // One amount per flow, and none after a Cancel tapped while the balance was read.
-  if (flows.get(ctx.from.id) !== flow || !flow.awaitingAmount) return;
+  const cc = CHAINS[flow.chainKey!] ?? (null as unknown as ChainCtx);
   flow.amountWei = wei;
   flow.awaitingAmount = false;
   // No confirm step, matching /swap and /bridge. What the button used to guard is still
   // guarded: the amount was checked against the spendable balance (gas reserve included)
   // before this is reached, and a dry run still sends nothing.
   if (!config.safety.dryRun) {
-    flows.spend(ctx.from.id, flow);
     const prog = await ctx.reply(
       msg.msgProgress(`withdrawing ${fmtAmt(wei, flow.asset!.decimals)} ${flow.asset!.symbol} on ${chainLabelOf(flow.chainKey!)}…`),
       html,
@@ -371,7 +370,7 @@ async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
     auto.answerCbQuery = async () => {};
     auto.editMessageText = (text: string, extra?: any) =>
       ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
-    return execSend(auto, flow);
+    return execSend(auto);
   }
   return ctx.reply(
     msg.msgSendConfirm({
@@ -395,14 +394,13 @@ async function confirm(ctx: any, flow: SendFlow, wei: bigint) {
 /**
  * Send the withdrawal the flow describes. Registered as Confirm, and called directly
  * when an amount is entered -- one implementation, so the two entry points cannot drift
- * on the one path in this bot that sends money OUT of the wallet. The second hands over
- * `order`, a flow it has already used up.
+ * on the one path in this bot that sends money OUT of the wallet.
  */
-async function execSend(ctx: any, order?: SendFlow) {
+async function execSend(ctx: any) {
   const uid = ctx.from!.id;
-  const flow = order ?? flows.get(uid);
+  const flow = flows.get(uid);
   if (!flow?.amountWei || !flow.asset || !flow.to) return ctx.answerCbQuery('Expired. Start again with /send.');
-  if (sending.has(uid)) return ctx.editMessageText(msg.msgError('send', 'Another withdrawal is still running, so this one was not sent. Start it again when that one is done.'), html);
+  if (sending.has(uid)) return ctx.answerCbQuery('Processing…');
   sending.add(uid);
   store.beginMoneyOp();
   const cc = CHAINS[flow.chainKey!] ?? (null as unknown as ChainCtx);
@@ -437,7 +435,7 @@ async function execSend(ctx: any, order?: SendFlow) {
       ...Markup.inlineKeyboard(txButtons(cc.key, [hash]).map((row) => row.map((x) => Markup.button.url(x.text, x.url)))),
     });
   } catch (e) {
-    await ctx.reply(msg.msgError('send', e), html);
+    await ctx.reply(msg.msgError('send', (e as Error).message), html);
   } finally {
     sending.delete(uid);
     store.endMoneyOp();

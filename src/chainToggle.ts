@@ -1,7 +1,9 @@
 /**
- * The Solana switch in /settings, stored in data/chains-off.json. It is read where Solana's
- * RPC URL is (solana/rpc.ts), which every Solana path goes through. BSC is always on; other
- * keys an older version left in the file are ignored and kept.
+ * Chains switched off from /settings, stored in data/chains-off.json.
+ *
+ * An off chain is dropped from CHAINS itself (chains.ts), so every card, list and flow that
+ * walks CHAINS skips it with no change of its own. Solana is not in CHAINS; its switch is
+ * read where its RPC URL is (solana/rpc.ts), which every Solana path goes through.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';

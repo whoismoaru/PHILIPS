@@ -2,8 +2,8 @@ import { Markup, Input } from 'telegraf';
 import { rmSync, writeFileSync } from 'node:fs';
 import { loadImage } from '@napi-rs/canvas';
 import { config } from '../config.js';
-import { CAPS, bot, capLabel, html, editProgress, registerFlowReset, resetFlows, startKeyboard, startCard } from '../core.js';
-import { getChain, rebuildChains, CHAINS, DEFAULT_CHAIN } from '../chains.js';
+import { bot, html, editProgress, maxEthLabel, registerFlowReset, startKeyboard, startCard } from '../core.js';
+import { getChain, rebuildChains, CHAINS, ALL_CHAIN_DEFS, DEFAULT_CHAIN } from '../chains.js';
 import * as chainToggle from '../chainToggle.js';
 import * as walletStore from '../walletStore.js';
 import * as solWallet from '../solana/walletStore.js';
@@ -108,7 +108,7 @@ bot.action('disconnectsol', async (ctx: any) => {
   const addr = solWallet.address();
   if (!addr) return ctx.answerCbQuery('No Solana wallet connected');
   await ctx.answerCbQuery();
-  const open = await solPositions(addr).then((r) => r.list.length + r.missing.length).catch(() => null);
+  const open = await solPositions(addr).then((l) => l.length).catch(() => null);
   return ctx.reply(msg.msgSolDisconnectConfirm(addr, open), {
     ...html,
     ...Markup.inlineKeyboard([
@@ -173,9 +173,17 @@ bot.command('settings', cmdSettings);
 
 // ---------- chains on/off ----------
 function chainsCard() {
-  const row = [Markup.button.callback(`🟢 ${getChain().label} · default`, 'chains')];
-  if (config.solana.enabled) row.push(Markup.button.callback(`${chainToggle.isOff('solana') ? '🔴' : '🟢'} Solana`, 'chaintg:solana'));
-  const rows: any[] = [row, [Markup.button.callback('⬅️ Back', 'settings')]];
+  const list = [
+    ...ALL_CHAIN_DEFS(),
+    ...(config.solana.enabled ? [{ key: 'solana', label: 'Solana' }] : []),
+  ];
+  const btn = (c: { key: string; label: string }) =>
+    c.key === DEFAULT_CHAIN
+      ? Markup.button.callback(`🟢 ${c.label} · default`, 'chains')
+      : Markup.button.callback(`${chainToggle.isOff(c.key) ? '🔴' : '🟢'} ${c.label}`, `chaintg:${c.key}`);
+  const rows: any[] = [];
+  for (let i = 0; i < list.length; i += 2) rows.push(list.slice(i, i + 2).map(btn));
+  rows.push([Markup.button.callback('⬅️ Back', 'settings')]);
   return { text: msg.msgChainsToggle(), extra: { ...html, ...Markup.inlineKeyboard(rows) } };
 }
 
@@ -188,8 +196,9 @@ bot.action('chains', async (ctx) => {
 bot.action(/^chaintg:([a-z0-9_-]+)$/, async (ctx) => {
   const key = ctx.match[1];
   if (key === DEFAULT_CHAIN) return ctx.answerCbQuery('The default chain stays on.');
-  if (key !== 'solana') return ctx.answerCbQuery('Chain unavailable.'); // a button for a removed chain
   const on = chainToggle.toggle(key);
+  // Contexts are built from the switch list, so they are rebuilt to drop or add this chain.
+  rebuildChains();
   await ctx.answerCbQuery(on ? 'On' : 'Off');
   const c = chainsCard();
   return ctx.editMessageText(c.text, c.extra).catch(() => {});
@@ -321,8 +330,7 @@ function chainMenu(evm: boolean) {
         [shapeBtn, legsBtn],
         [Markup.button.callback('⬅️ Back', 'settings')],
       ];
-  const limits = (evm ? [CAPS.native, CAPS.stable] : [CAPS.sol]).map(capLabel).join(' or ');
-  return { text: msg.msgPresetMenu(evm, limits, sh, pctPresets.get('legs').join('/')), extra: { ...html, ...Markup.inlineKeyboard(rows) } };
+  return { text: msg.msgPresetMenu(evm, maxEthLabel, sh, pctPresets.get('legs').join('/')), extra: { ...html, ...Markup.inlineKeyboard(rows) } };
 }
 
 bot.action(/^presets:(evm|sol)$/, async (ctx) => {
@@ -387,8 +395,6 @@ bot.action(/^pct:(buy|sell|add|stop|bridge|legs|send|solrange|solsize)$/, async 
 
 bot.action(/^pctedit:((?:buy|sell|add)(?:\.evms|\.sol)?|stop|bridge|legs|send|solrange|solsize)$/, async (ctx) => {
   const flow = ctx.match[1] as pctPresets.PctFlow;
-  // The next number typed is for this prompt, not for a buy or LP card left open.
-  resetFlows(ctx.from!.id);
   pctPresets.askEdit(ctx.from!.id, flow);
   await ctx.answerCbQuery();
   const dual = dualOf(flow);

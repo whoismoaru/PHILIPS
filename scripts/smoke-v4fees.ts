@@ -2,10 +2,10 @@ import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { getChain } from '../src/chains.js';
-import { listPositionsV4, stableOf, V4_POOL_MANAGER } from '../src/uniswapV4.js';
+import { listPositionsV4 } from '../src/uniswapV4.js';
 import { allV4 } from '../src/v4store.js';
 
-const PM: Record<string, string> = { bsc: '0x7A4a5c919aE2541AeD11041A1AEeE68f1287f95b' };
+const PM: Record<string, string> = { robinhood: '0x58daec3116aae6D93017bAAea7749052E8a04fA7' };
 
 for (const chainKey of Object.keys(PM)) {
   const cc = getChain(chainKey as any);
@@ -43,7 +43,7 @@ for (const chainKey of Object.keys(PM)) {
     const got0 = BigInt(sim[0].calls[1].returnData) - before[0];
     const got1 = BigInt(sim[0].calls[2].returnData) - before[1];
 
-    const mgrAddr = V4_POOL_MANAGER[chainKey];
+    const mgrAddr = '0x8366a39CC670B4001A1121B8F6A443A643e40951';
     const coder2 = ethers.AbiCoder.defaultAbiCoder();
     const poolId = ethers.keccak256(coder2.encode(['tuple(address,address,uint24,int24,address)'],
       [[p.poolKey.currency0, p.poolKey.currency1, p.poolKey.fee, p.poolKey.tickSpacing, p.poolKey.hooks]]));
@@ -54,7 +54,7 @@ for (const chainKey of Object.keys(PM)) {
     const Q96 = 2n ** 96n;
     const p2 = sqrtP * sqrtP;
     const bIs0 = p.poolKey.currency0.toLowerCase() ===
-      (p.base === 'USDG' ? stableOf(cc)!.addr : cc.wethAddress).toLowerCase() || p.poolKey.currency0 === ethers.ZeroAddress;
+      (p.base === 'USDG' ? cc.usdgAddress! : cc.wethAddress).toLowerCase() || p.poolKey.currency0 === ethers.ZeroAddress;
     const gotBase = bIs0 ? got0 + (p2 === 0n ? 0n : (got1 * Q96 * Q96) / p2)
                          : got1 + (got0 * p2) / (Q96 * Q96);
     const totalCard = p.valueBaseWei! + (p.feesBaseWei ?? 0n);

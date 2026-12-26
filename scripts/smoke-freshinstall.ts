@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-for (const f of ['src/alerts.ts', 'src/pctPresets.ts', 'src/v4store.ts', 'src/monitor.ts', 'src/cashOut.ts']) {
+for (const f of ['src/alerts.ts', 'src/pctPresets.ts', 'src/v4store.ts', 'src/monitor.ts']) {
   const s = readFileSync(f, 'utf8');
   const raw = [...s.matchAll(/writeFileSync\(([^,)]+)/g)].map((m) => m[1].trim());
   const intoData = raw.filter((a) => /FILE|PENDING|SHAPE|join\(/i.test(a));

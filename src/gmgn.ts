@@ -22,7 +22,9 @@ const BIN = process.env.GMGN_CLI_BIN || 'gmgn-cli';
 const TIMEOUT_MS = 4_000;
 
 /** Our chain key -> GMGN's chain name. Absent from the map means GMGN has no such chain. */
-const CHAIN: Record<string, string> = { bsc: 'bsc' };
+// NOTE: 'arc' and 'stable' need gmgn-cli >= 1.5.8 -- older builds validate the chain name
+// LOCALLY and reject arc before the request is ever made. Check with `gmgn-cli --version`.
+const CHAIN: Record<string, string> = { robinhood: 'robinhood', bsc: 'bsc', arc: 'arc' };
 
 export type GmgnExtra = {
   buyTaxPct: number | null;
@@ -76,8 +78,6 @@ const cache = new Map<string, { t: number; v: GmgnExtra }>();
  * `bustGmgnCache`), so a longer TTL never blocks a deliberate re-read.
  */
 const TTL = 15 * 60_000;
-/** How long a missing answer is remembered. */
-const MISS_TTL = 60_000;
 
 /** Drop one token's cached answer, so Refresh really re-reads. */
 export function bustGmgnCache(addr: string): void {
@@ -117,8 +117,8 @@ function run(args: string[]): Promise<any | null> {
   });
 }
 
-/** Chains whose PRICE GMGN's `token info` supports. */
-const PRICE_CHAIN: Record<string, string> = { bsc: 'bsc' };
+/** Chains whose PRICE GMGN's `token info` supports. HyperEVM and Ink are absent: DexScreener. */
+const PRICE_CHAIN: Record<string, string> = { robinhood: 'robinhood', bsc: 'bsc', base: 'base', arc: 'arc' };
 const priceCache = new Map<string, { t: number; v: { priceUsd: number; mcapUsd: number | null } | null }>();
 
 /**
@@ -147,39 +147,17 @@ export async function gmgnPrice(ca: string, chainKey: string): Promise<{ priceUs
 
 /** GMGN ratios arrive as 0..1 ("0.1672"); the card wants percentages. */
 const ratioToPct = (v: unknown): number | null => {
-  // An empty field means "not known". Number('') is 0, which would print an unread tax as "0%".
-  if (v == null || v === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n * 100 : null;
 };
-/**
- * A yes/no field. GMGN documents these as the strings "yes", "no" and "unknown" (or empty),
- * and has sent plain booleans as well. Reading only one of the two shapes turns a "yes" to
- * is_honeypot into "no answer" without a sound, so both are read.
- */
-const boolOf = (v: unknown): boolean | null => {
-  const t = String(v ?? '').toLowerCase();
-  return t === 'yes' || t === 'true' || t === '1' ? true : t === 'no' || t === 'false' || t === '0' ? false : null;
-};
-
-/** What `token security` says about the contract. Exported so the reading can be tested without a call. */
-export function securityOf(sec: any): Pick<GmgnExtra, 'buyTaxPct' | 'sellTaxPct' | 'honeypot' | 'renounced' | 'openSource' | 'top10Pct'> {
-  return {
-    buyTaxPct: ratioToPct(sec.buy_tax),
-    sellTaxPct: ratioToPct(sec.sell_tax),
-    honeypot: boolOf(sec.is_honeypot),
-    renounced: boolOf(sec.is_renounced ?? sec.owner_renounced),
-    openSource: boolOf(sec.is_open_source ?? sec.open_source),
-    top10Pct: ratioToPct(sec.top_10_holder_rate),
-  };
-}
+const boolOf = (v: unknown): boolean | null => (typeof v === 'boolean' ? v : null);
 
 /**
  * Holder tags rolled up into the four figures the audit card shows.
  *
  * Exported so it can be tested WITHOUT a network call: the bug it exists to
  * prevent is a silent one. GMGN's vocabulary does NOT use the names this code
- * once looked for — a payload carries `dev_team` and `creator`, never
+ * once looked for — a Robinhood payload carries `dev_team` and `creator`, never
  * a bare `dev` — so Dev Wallet printed a confident 0% for tokens whose developer
  * was tagged and holding. That is a lie in the safe direction, the one this card
  * must never tell. Matching a set of aliases keeps a future rename from silently
@@ -225,7 +203,12 @@ export async function gmgnExtra(ca: string, chainKey: string): Promise<GmgnExtra
   const out: GmgnExtra = { ...EMPTY };
 
   if (sec) {
-    Object.assign(out, securityOf(sec));
+    out.buyTaxPct = ratioToPct(sec.buy_tax);
+    out.sellTaxPct = ratioToPct(sec.sell_tax);
+    out.honeypot = boolOf(sec.is_honeypot);
+    out.renounced = boolOf(sec.is_renounced);
+    out.openSource = boolOf(sec.is_open_source);
+    out.top10Pct = ratioToPct(sec.top_10_holder_rate);
     // privileges/flags may hold strings or objects, so take whatever reads as a name. An
     // empty array is an ANSWER ("no privileges"), not "unknown".
     const names = [...(sec.privileges ?? []), ...(sec.flags ?? [])]
@@ -253,9 +236,7 @@ export async function gmgnExtra(ca: string, chainKey: string): Promise<GmgnExtra
     Object.assign(out, tagStats(list));
   }
 
-  // No security answer (a timeout, a rate limit) is kept for a minute, not a quarter of an hour:
-  // it is what says whether the token can be sold, and the next look should ask again.
-  cache.set(key, { t: sec ? Date.now() : Date.now() - TTL + MISS_TTL, v: out });
+  cache.set(key, { t: Date.now(), v: out });
   return out;
 }
 

@@ -22,7 +22,7 @@ for (const f of readdirSync(SRC).filter((x) => x.endsWith('.ts'))) {
 assert.deepEqual(offenders, [], `unlimited approvals remain in: ${offenders.join(', ')}`);
 
 // And the helper is actually used on the swap and LP mint paths, not merely present.
-for (const f of ['swapRoute.ts', 'uniswap.ts']) {
+for (const f of ['swapRoute.ts', 'relay.ts', 'uniswap.ts']) {
   assert.ok(
     readFileSync(join(SRC, f), 'utf8').includes('approveExact('),
     `${f} does not use approveExact, so this path went back to approving by hand`,

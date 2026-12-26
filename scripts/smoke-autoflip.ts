@@ -35,11 +35,11 @@ assert.ok(/getAccountInfo\(new PublicKey\(position\)/.test(lp), "a position clos
 
 // --- the bot: checked every 2s, retried until it lands, then the range take profit ---
 const idx = readFileSync('src/index.ts', 'utf8');
-assert.ok(/setInterval\(\(\) => void inBackground\(checkFlips\), 2_000\)/.test(idx), 'armed positions are checked every 2s');
+assert.ok(/setInterval\(\(\) => void checkFlips\(\), 2_000\)/.test(idx), 'armed positions are checked every 2s');
 assert.ok(/const FLIP_TP_PCT = 90;/.test(idx), 'the take profit is 90% of the range');
 assert.ok(/metric: 'range', target: FLIP_TP_PCT/.test(idx), 'a flip sets its range take profit');
 assert.ok(/l\.metric === 'range'\) return rangeProgress/.test(idx), 'a range take profit reads the live bin');
-const run = idx.slice(idx.indexOf('async function runFlip'), idx.indexOf('setInterval(() => void inBackground(checkFlips'));
+const run = idx.slice(idx.indexOf('async function runFlip'), idx.indexOf('setInterval(() => void checkFlips'));
 const failed = run.slice(run.indexOf('catch (err)'), run.indexOf('finally'));
 assert.ok(/flipRetryAt\.set/.test(failed) && !/delete e\.autoFlip/.test(failed), 'a failed flip must be retried, never dropped');
 assert.ok(run.indexOf('solClosing.delete') < run.indexOf('limits.add'), 'the take profit is added only once the in-flight mark is cleared');

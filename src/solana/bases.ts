@@ -2,8 +2,8 @@
  * The LP bases in scope on Solana: SOL and USDC, and nothing else.
  *
  * Decimals belong to the ASSET, not to a global constant. That is the same rule the EVM
- * side learned expensively -- USDT has 18 decimals on BSC and 6 on most other chains, so
- * code that assumed one number was wrong somewhere. Here SOL is 9 and USDC
+ * side learned expensively -- USDG on Robinhood has 6 decimals while USDT on BSC has 18,
+ * and code that assumed one number was wrong on every other chain. Here SOL is 9 and USDC
  * is 6; neither is 18, and nothing on this side may fall back to 18.
  *
  * Both mints and both decimal counts were read off-chain rather than copied from memory:

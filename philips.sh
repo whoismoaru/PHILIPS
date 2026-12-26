@@ -85,7 +85,7 @@ function clone_repo() {
   info "Installing dependencies (this takes a minute or two)..."
   # Checked by hand: the menu calls this under `|| true`, which turns set -e off, so a failed
   # npm ci used to fall through to "Code ready." and a service whose tsx did not exist.
-  if ! ( cd "$APP_DIR" && npm ci --include=dev ); then  # tsx is a devDependency and the service needs it
+  if ! ( cd "$APP_DIR" && npm ci --include=dev ); then  # tsx is a devDependency and ExecStart runs it
     warn "npm install failed (see the error above). Low RAM? Add swap, then run this again."
     return 1
   fi
@@ -151,18 +151,42 @@ function warn_if_conflicting() {
   warn "with @BotFather and put its token in .env (option 3)."
 }
 
-# eth_chainId must answer 0x38 (56). An endpoint for another network answers every call
-# politely and wrongly, so the bot would start and then find nothing.
-function check_bsc_rpc() { # $1 = rpc
-  local id
-  id="$(curl -sS --max-time 20 -X POST "$1" -H 'content-type: application/json' \
-      --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' 2>/dev/null \
-      | sed -n 's/.*"result": *"\(0x[0-9a-fA-F]*\)".*/\1/p')"
-  case "$id" in
-    0x38) ok "That RPC answers as BSC." ;;
-    "")   warn "That RPC did not answer eth_chainId. Check the URL and the key in it."; return 1 ;;
-    *)    warn "That RPC is for chain $((id)), not BSC (56)."; return 1 ;;
-  esac
+# Ask the CHAIN whether these addresses belong together. Four of these used to default
+# to Ethereum mainnet's addresses under a label that said "Robinhood Chain defaults", and
+# three of the four DO carry bytecode on Robinhood -- something unrelated is deployed
+# there -- so "does the address exist" passed while every pool read returned 0x. Only a
+# real call catches it: the position manager must name the factory it was given, and the
+# wrapped native it was given.
+# eth_call selectors: factory() = 0xc45a0155, WETH9() = 0x4aa4a4fc.
+function rpc_call() { # $1 = rpc, $2 = to, $3 = data -> prints the last 40 hex chars
+  local r
+  r="$(curl -sS --max-time 20 -X POST "$1" -H 'content-type: application/json' \
+      --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"$2\",\"data\":\"$3\"},\"latest\"]}" 2>/dev/null)"
+  sed -n 's/.*"result":"0x\([0-9a-fA-F]*\)".*/\1/p' <<<"$r" | tail -c 41
+}
+
+function verify_contracts() { # $1 = rpc, $2 = factory, $3 = position manager, $4 = weth
+  local got
+  info "Checking those addresses against the chain..."
+  got="$(rpc_call "$1" "$3" "0xc45a0155")"
+  if [ -z "$got" ]; then
+    warn "The position manager at $3 did not answer factory() on this RPC."
+    warn "Either the address is not a Uniswap v3 position manager, or CHAIN_ID/RPC_URL point elsewhere."
+    return 1
+  fi
+  if [ "$(tr '[:upper:]' '[:lower:]' <<<"${2#0x}")" != "$(tr '[:upper:]' '[:lower:]' <<<"$got")" ]; then
+    warn "These contracts do not belong together on this chain:"
+    warn "  the position manager says its factory is 0x$got"
+    warn "  you gave                                 $2"
+    warn "Swaps and pool reads would fail with \"could not decode result data\"."
+    return 1
+  fi
+  got="$(rpc_call "$1" "$3" "0x4aa4a4fc")"
+  if [ -n "$got" ] && [ "$(tr '[:upper:]' '[:lower:]' <<<"${4#0x}")" != "$(tr '[:upper:]' '[:lower:]' <<<"$got")" ]; then
+    warn "WETH_ADDRESS does not match this deployment: the position manager wraps 0x$got"
+    return 1
+  fi
+  ok "The factory, position manager and wrapped native agree on this chain."
 }
 
 # -- 3. Configuration -----------------------------------------------
@@ -189,28 +213,76 @@ function setup_env() {
   check_delivery "$TOKEN" "$UID_TG" "PHILIPS: token and id confirmed. Setup continues." || return 1
 
   echo
-  echo "  --- BSC ---"
+  echo "  --- Primary chain ---"
   echo "  Use your own keyed RPC; public ones get rate limited."
-  ask "BSC_RPC_URL (Enter = the public dataseed)" ""; local BSC_RPC="$REPLY_VAL"
-  # Checked here, where it is still one question, instead of in the journal after the
-  # install reports success. A wrong network is refused: every read on it would fail.
-  if [ -n "$BSC_RPC" ]; then
-    [[ "$BSC_RPC" =~ ^https?:// ]] || { warn "BSC_RPC_URL must start with http:// or https://"; return 1; }
-    check_bsc_rpc "$BSC_RPC" || return 1
+  ask "RPC_URL" ""; local RPC="$REPLY_VAL"
+  # An empty RPC_URL is fatal, not optional: the bot exits 78 on it, and exit 78 is
+  # the one code the service never retries. Catch it here, where it is still one
+  # question, instead of in the journal after the install reports success.
+  [ -n "$RPC" ] || { warn "RPC_URL cannot be empty: the bot cannot read a chain without it."; return 1; }
+  [[ "$RPC" =~ ^https?:// ]] || { warn "RPC_URL must start with http:// or https://"; return 1; }
+  ask "CHAIN_ID" "4663"; local CID="$REPLY_VAL"
+  [[ "$CID" =~ ^[0-9]+$ ]] || { warn "CHAIN_ID is digits only (Robinhood is 4663)."; return 1; }
+
+  echo
+  echo "  The Uniswap v3 contract addresses on that chain."
+  echo "  (Press Enter to accept the Robinhood Chain defaults)"
+  ask "UNISWAP_V3_FACTORY"          "0x1f7d7550B1b028f7571E69A784071F0205FD2EfA"; local F="$REPLY_VAL"
+  ask "UNISWAP_V3_POSITION_MANAGER" "0x73991a25c818bf1f1128deaab1492d45638de0d3"; local PM="$REPLY_VAL"
+  ask "UNISWAP_V3_QUOTER"           "0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7"; local Q="$REPLY_VAL"
+  ask "UNISWAP_V3_SWAP_ROUTER"      "0xcaf681a66d020601342297493863e78c959e5cb2"; local R="$REPLY_VAL"
+  # This one used to be the only address with no default, right after four that had one.
+  # Pressing Enter -- the natural thing by then -- wrote an empty WETH_ADDRESS, and the
+  # bot then died at startup with "an ENS name used for a contract target", which names
+  # nothing the user did. Robinhood's WETH is the default, and empty is refused below.
+  ask "WETH_ADDRESS"                "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"; local W="$REPLY_VAL"
+  [ -n "$W" ] || { warn "WETH_ADDRESS cannot be empty: the chain's wrapped native is an LP base."; return 1; }
+  # A typo here does not fail loudly: ethers treats a non-address as an ENS name and the
+  # bot dies at boot with "network does not support ENS", which names nothing the user
+  # typed. Addresses are 0x + 40 hex, or empty.
+  for a in "$F" "$PM" "$Q" "$R" "$W"; do
+    [ -z "$a" ] && continue
+    [[ "$a" =~ ^0x[0-9a-fA-F]{40}$ ]] || { warn "Not a contract address: $a (expected 0x + 40 hex characters)."; return 1; }
+  done
+
+  verify_contracts "$RPC" "$F" "$PM" "$W" || return 1
+
+  echo
+  echo "  --- Extra chains (optional) ---"
+  ask "Enable BSC? (y/N)" "N"; local BSC="false" BSC_RPC=""
+  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
+    BSC="true"; ask "BSC_RPC_URL (Enter = the public dataseed)" ""; BSC_RPC="$REPLY_VAL"
+  fi
+  ask "Enable Base? (y/N)" "N"; local BASE="false" BASE_RPC=""
+  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
+    BASE="true"; ask "BASE_RPC_URL (Enter = mainnet.base.org)" ""; BASE_RPC="$REPLY_VAL"
+  fi
+  ask "Enable HyperEVM? (y/N)" "N"; local HYPE="false" HYPE_RPC=""
+  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
+    HYPE="true"; ask "HYPEREVM_RPC_URL (Enter = the public endpoint)" ""; HYPE_RPC="$REPLY_VAL"
+  fi
+  ask "Enable Ink? (y/N)" "N"; local INK="false" INK_RPC=""
+  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
+    INK="true"; ask "INK_RPC_URL (Enter = rpc-gel.inkonchain.com)" ""; INK_RPC="$REPLY_VAL"
+  fi
+  # Arc has no usable public RPC, and the chain stays out of the registry without one,
+  # so asking for the flag alone would enable nothing. The RPC is the question.
+  ask "Enable Arc? (y/N)" "N"; local ARC="false" ARC_RPC=""
+  if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
+    ask "ARC_RPC_URL (required: Arc has no dependable public endpoint)" ""; ARC_RPC="$REPLY_VAL"
+    if [ -n "$ARC_RPC" ]; then ARC="true"; else warn "No Arc RPC given, so Arc stays off."; fi
   fi
 
   echo
   echo "  --- Solana (optional) ---"
   echo "  Meteora DLMM on Solana needs a keyed Solana RPC (Helius, QuickNode, Triton)."
-  ask "Enable Solana? (y/N)" "N"; local SOL="false" SOL_RPC="" JUP="" RELAY=""
+  ask "Enable Solana? (y/N)" "N"; local SOL="false" SOL_RPC="" JUP=""
   if [[ "$REPLY_VAL" =~ ^[Yy]$ ]]; then
     ask "SOLANA_RPC_URL" ""; SOL_RPC="$REPLY_VAL"
     if [[ "$SOL_RPC" =~ ^https?:// ]]; then
       SOL="true"
       echo "  A free Jupiter key (developers.jup.ag/portal) keeps swaps off the shared rate limit."
       ask "JUP_API_KEY (Enter = none)" ""; JUP="$REPLY_VAL"
-      echo "  /bridge to and from BSC needs a Relay key (dashboard.relay.link, Apps, Create an App)."
-      ask "RELAY_API_KEY (Enter = none)" ""; RELAY="$REPLY_VAL"
     else
       warn "No valid Solana RPC given, so Solana stays off."
     fi
@@ -218,11 +290,9 @@ function setup_env() {
 
   echo
   echo "  --- Safety limits ---"
-  echo "  The most one buy or LP may spend. 'off' removes the cap. Selling has none."
-  ask "Max native per tx (BNB)" "0.05"; local MAXETH="$REPLY_VAL"
+  echo "  The most one transaction may spend. 'off' removes the cap."
+  ask "Max native per tx (ETH/BNB/HYPE)" "0.05"; local MAXETH="$REPLY_VAL"
   ask "Max stablecoin per tx (USD)"      "250";  local MAXSTABLE="$REPLY_VAL"
-  local MAXSOL=1
-  if [ "$SOL" = "true" ]; then ask "Max SOL per tx" "1"; MAXSOL="$REPLY_VAL"; fi
 
   local SECRET="" SECRET_NOTE="A WALLET_SECRET was generated for you."
   for old in "$f" "$f".bak-*; do
@@ -242,7 +312,6 @@ function setup_env() {
   # end the installer on the spot, silently.
   keep() { [ -n "$old_env" ] && grep -m1 "^$1=" "$old_env" 2>/dev/null | cut -d= -f2-; return 0; }
   [ -z "$JUP" ] && JUP="$(keep JUP_API_KEY)"
-  [ -z "$RELAY" ] && RELAY="$(keep RELAY_API_KEY)"
   # Read BEFORE the heredoc: its redirect truncates $f, which may be the file read from.
   local GMGN_K KRYSTAL_K; GMGN_K="$(keep GMGN_API_KEY)"; KRYSTAL_K="$(keep KRYSTAL_API_KEY)"
 
@@ -253,16 +322,35 @@ TELEGRAM_ALLOWED_USER_ID=$UID_TG
 
 WALLET_SECRET=$SECRET
 
+RPC_URL=$RPC
+CHAIN_ID=$CID
+UNISWAP_V3_FACTORY=$F
+UNISWAP_V3_POSITION_MANAGER=$PM
+UNISWAP_V3_QUOTER=$Q
+UNISWAP_V3_SWAP_ROUTER=$R
+WETH_ADDRESS=$W
+
+BSC_ENABLED=$BSC
 BSC_RPC_URL=$BSC_RPC
+
+BASE_ENABLED=$BASE
+BASE_RPC_URL=$BASE_RPC
+
+HYPEREVM_ENABLED=$HYPE
+HYPEREVM_RPC_URL=$HYPE_RPC
+
+INK_ENABLED=$INK
+INK_RPC_URL=$INK_RPC
+
+ARC_ENABLED=$ARC
+ARC_RPC_URL=$ARC_RPC
 
 MAX_ETH_PER_TX=$MAXETH
 MAX_STABLE_PER_TX=$MAXSTABLE
-MAX_SOL_PER_TX=$MAXSOL
 
 SOLANA_ENABLED=$SOL
 SOLANA_RPC_URL=$SOL_RPC
 JUP_API_KEY=$JUP
-RELAY_API_KEY=$RELAY
 
 # Keep this true until you have checked /status and /positions.
 DRY_RUN=true
@@ -313,11 +401,6 @@ function ensure_free_service() {
   ok "Using service '$SERVICE'."
 }
 
-# The bot itself, not the tsx launcher: on a stop that one kills a bot which is busy for a moment.
-RUN="/usr/bin/env node --import tsx src/index.ts"
-# How long a stop may take. The bot finishes a transaction that is running first, in 90 seconds at most.
-STOP_SEC=100
-
 function setup_service() {
   ensure_free_service || return 1
   info "Creating the systemd service '$SERVICE'..."
@@ -332,10 +415,10 @@ StartLimitIntervalSec=0
 Type=simple
 User=$USER
 WorkingDirectory=$APP_DIR
-ExecStart=$RUN
+ExecStart=$APP_DIR/node_modules/.bin/tsx src/index.ts
 Restart=always
 RestartSec=10
-TimeoutStopSec=$STOP_SEC
+TimeoutStopSec=15
 # 78 means a configuration error: a bad .env or an invalid token. Retrying every 10
 # seconds would only flood the log, so stop and wait for a human to fix it.
 RestartPreventExitStatus=78
@@ -386,24 +469,11 @@ function assert_ours() {
   fi
 }
 
-# Restart or stop the bot. A service made by an older installer cuts it off after 15 seconds, so that
-# is put right first; one that was edited by hand is left alone.
-function end_bot() { # $1 = restart or stop
-  local unit; unit="$(systemctl show -p FragmentPath --value "$SERVICE" 2>/dev/null)"
-  if grep -qx 'TimeoutStopSec=15' "$unit" 2>/dev/null; then
-    sudo sed -i "s|^TimeoutStopSec=15$|TimeoutStopSec=$STOP_SEC|" "$unit"
-    ( cd "$APP_DIR" && node --import tsx -e 0 ) 2>/dev/null && sudo sed -i "s|^ExecStart=.*/tsx src/index.ts$|ExecStart=$RUN|" "$unit"
-    sudo systemctl daemon-reload
-  fi
-  info "A transaction that is running is finished first, which can take 90 seconds..."
-  sudo systemctl "$1" "$SERVICE"
-}
-
 # assert_ours guards each of these with && , never ; -- with a semicolon a refusal is
 # printed and the command runs anyway, which once stopped a DIFFERENT installation's bot.
 function show_logs()   { assert_ours && sudo journalctl -u "$SERVICE" -f; }
-function restart_bot() { assert_ours && end_bot restart && verify_running "The bot restarted and is running."; }
-function stop_bot()    { assert_ours && end_bot stop && ok "The bot was stopped."; }
+function restart_bot() { assert_ours && sudo systemctl restart "$SERVICE" && verify_running "The bot restarted and is running."; }
+function stop_bot()    { assert_ours && sudo systemctl stop "$SERVICE" && ok "The bot was stopped."; }
 
 function go_live() {
   local f="$APP_DIR/.env"
@@ -415,7 +485,7 @@ function go_live() {
   [ "$REPLY_VAL" = "LIVE" ] || { ok "Cancelled, staying in DRY RUN."; return; }
   assert_ours || return 1
   sed -i 's/^DRY_RUN=.*/DRY_RUN=false/' "$f"
-  end_bot restart
+  sudo systemctl restart "$SERVICE"
   verify_running "LIVE mode is on. Start small."
 }
 

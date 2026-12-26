@@ -49,8 +49,7 @@ assert.ok(at < retry.indexOf('const after = await probe()'), 'the bail-out must 
 
 // --- The card explains instead of printing hex ---
 const messages = readFileSync('src/messages.ts', 'utf8');
-const start = messages.indexOf('export function msgError');
-const card = messages.slice(start, messages.indexOf('\n}\n', start));
+const card = messages.slice(messages.indexOf('export function msgError'), messages.indexOf('export function msgError') + 1500);
 assert.ok(/known\?\.text \?\?/.test(card), 'a decoded reason must win over the raw ethers string');
 // The raw message still reaches the log: the card promises the details are there.
 assert.ok(/console\.error\(`\[error:\$\{where\}\] \$\{raw/.test(card), 'the untruncated error must still be logged');

@@ -19,7 +19,7 @@ const { Token, Percent, CurrencyAmount } = sdkCore;
 // range width comes out NaN. Register the spacing once here — the number is verified
 // on-chain via factory.feeAmountTickSpacing(2500) = 50.
 (TICK_SPACINGS as Record<number, number>)[2500] = 50;
-import { ERC20_ABI, approveExact } from './chain.js';
+import { ERC20_ABI, approveExact, mined, type Receipts } from './chain.js';
 import { sendTxNonceSafe, isGoneErr } from './core.js';
 import { withdrawFloors, rangeEdges } from './lpmath.js';
 import { getChain, baseOf, basesFor, detectBase, type ChainCtx, type BaseAsset, type BaseKind } from './chains.js';
@@ -37,8 +37,20 @@ function spacingOf(fee: number, ctx: ChainCtx): number {
   return s;
 }
 
-const SLOT0_ABI =
-  'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)';
+/** The fee value for Uniswap SDK objects. Slipstream uses arbitrary tick spacings
+ *  absent from the SDK's TICK_SPACINGS, so force 100 (spacing 1). Token-amount maths
+ *  does NOT use tickSpacing, and our ticks (multiples of the real spacing) are still
+ *  multiples of 1, so the Position invariant (tick % spacing === 0) holds and the
+ *  amounts stay correct. */
+const sdkFee = (fee: number, ctx: ChainCtx): FeeAmount => (ctx.slipstream ? 100 : fee) as FeeAmount;
+
+/** The slot0() fragment. Velodrome Slipstream's CLPool returns 6 fields (without
+ *  Uniswap v3's `feeProtocol uint8`), so a 7-field decode fails. Both put
+ *  sqrtPriceX96 at [0] and tick at [1], so the reading code is unchanged. */
+const slot0Abi = (ctx: ChainCtx): string =>
+  ctx.slipstream
+    ? 'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, bool)'
+    : 'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)';
 
 // Per-chain token metadata cache (the same address can exist on several chains).
 const tokenMetaCache = new Map<string, { symbol: string; decimals: number }>();
@@ -69,7 +81,7 @@ type PoolState = {
   token0: string;
   token1: string;
   baseIsToken0: boolean;
-  tokenOther: TToken; // the token that is not the base
+  tokenOther: TToken; // token selain base (WETH/USDG)
   sdkBase: TToken;
   currentTick: number;
 };
@@ -92,7 +104,7 @@ export async function loadPool(
   }
 
   const poolAbi = [
-    SLOT0_ABI,
+    slot0Abi(ctx),
     'function liquidity() view returns (uint128)',
     'function token0() view returns (address)',
     'function token1() view returns (address)',
@@ -113,7 +125,7 @@ export async function loadPool(
   const sdkPool = new Pool(
     sdkToken0,
     sdkToken1,
-    fee as FeeAmount,
+    sdkFee(fee, ctx),
     sqrtPriceX96.toString(),
     liquidity.toString(),
     currentTick,
@@ -160,7 +172,7 @@ export type AddPlan = {
   tickUpper: number;
   priceLower: string;
   priceUpper: string;
-  baseAmountWei: bigint; // the principal, in the base's own decimals
+  baseAmountWei: bigint; // pokok base (WETH 18-dec / USDG 6-dec)
   otherAmountWei: bigint; // ideally ~0, since this is single-sided
   otherSymbol: string;
   currentPrice: string; // the token's current price, denominated in the base
@@ -175,11 +187,11 @@ export type AddPlan = {
 };
 
 /**
- * Plan a SINGLE-SIDED position (base only: WBNB or USDT):
+ * Plan a SINGLE-SIDED position (base only: WETH or USDG):
  *  - base = token0 means the range must sit ABOVE the current price;
  *  - base = token1 means it must sit BELOW.
  * Either way the other token is needed in ~zero quantity. The base amount uses
- * parseUnits(base.decimals), never a hard-coded 18.
+ * parseUnits(base.decimals), which is MANDATORY (USDG has 6, WETH has 18).
  */
 export async function planAddSingleSided(
   tokenAddress: string,
@@ -398,10 +410,10 @@ async function ensureBaseReady(base: BaseAsset, amountWei: bigint, ctx: ChainCtx
 
   if (bal < amountWei) {
     if (!base.wrappable) {
-      // A stablecoin: an ordinary ERC20 that must ALREADY be in the wallet.
+      // USDG and friends: ordinary ERC20s that must ALREADY be in the wallet.
       throw new Error(
         `Not enough ${base.symbol} on ${ctx.label}: need ${ethers.formatUnits(amountWei, base.decimals)}, ` +
-          `available ${ethers.formatUnits(bal, base.decimals)}. ${base.symbol} cannot be wrapped from ${ctx.nativeSymbol} — ` +
+          `available ${ethers.formatUnits(bal, base.decimals)}. ${base.symbol} cannot be wrapped from ETH — ` +
           `top up with ${base.symbol} first, or lower the amount.`,
       );
     }
@@ -475,6 +487,10 @@ export async function executeAdd(
     amount1Min: BigInt(withSlip.amount1.toString()),
     recipient: wallet.address,
     deadline: Math.floor(Date.now() / 1000) + 600,
+    // Slipstream: mint needs a sqrtPriceX96 (0 means the pool exists, do not create
+    // one). The `fee` field in these params is the tickSpacing (Slipstream's ABI calls
+    // it `fee`). Uniswap v3's ABI ignores the extra key, so it is safe to always set.
+    ...(ctx.slipstream ? { sqrtPriceX96: 0n } : {}),
   };
 
   let receipt;
@@ -530,15 +546,13 @@ export const MAX_LEGS_PER_MULTICALL = 25;
  * This closes v3's "N transactions" weakness — 69 legs become ~3 txs at a chunk size
  * of 25, not 69. Each leg's tokenId is read from the consecutive
  * Transfer(0x0 -> wallet) events in the receipt.
- *
- * When a chunk after the first fails, `failed` is why: `tokenIds` are open all the same.
  */
 export async function executeAddBatch(
   plans: AddPlan[],
   tokenAddress: string,
   fee: number,
   ctx: ChainCtx = getChain(),
-): Promise<{ tokenIds: string[]; notes: string[]; failed?: Error }> {
+): Promise<{ tokenIds: string[]; notes: string[] }> {
   const { positionManager, wallet } = ctx;
   const base = baseOf(ctx, plans[0].baseKind);
   const totalBase = plans.reduce((s, p) => s + p.baseAmountWei, 0n);
@@ -548,7 +562,8 @@ export async function executeAddBatch(
   const pmAddr = String(positionManager.target).toLowerCase();
   const tokenIds: string[] = [];
 
-  const mint = async (chunk: AddPlan[]) => {
+  for (let off = 0; off < plans.length; off += MAX_LEGS_PER_MULTICALL) {
+    const chunk = plans.slice(off, off + MAX_LEGS_PER_MULTICALL);
     const deadline = Math.floor(Date.now() / 1000) + 600;
     const calls = chunk.map((plan) => {
       const withSlip = plan.position.mintAmountsWithSlippage(SLIPPAGE);
@@ -564,6 +579,7 @@ export async function executeAddBatch(
         amount1Min: BigInt(withSlip.amount1.toString()),
         recipient: wallet.address,
         deadline,
+        ...(ctx.slipstream ? { sqrtPriceX96: 0n } : {}),
       };
       return iface.encodeFunctionData('mint', [params]);
     });
@@ -592,14 +608,6 @@ export async function executeAddBatch(
       }
     }
     notes.push(`Batch mint ${chunk.length} legs (tx ${receipt.hash})`);
-  };
-  for (let off = 0; off < plans.length; off += MAX_LEGS_PER_MULTICALL) {
-    try {
-      await mint(plans.slice(off, off + MAX_LEGS_PER_MULTICALL));
-    } catch (e) {
-      if (!tokenIds.length) throw e;
-      return { tokenIds, notes, failed: e as Error };
-    }
   }
   return { tokenIds, notes };
 }
@@ -608,18 +616,19 @@ export async function executeAddBatch(
  * BATCH remove+collect+burn a ladder through multicall: every leg is emptied and
  * burned in roughly one tx per chunk. The assets (base plus token) land in the
  * wallet; the caller does the token->base swap ONCE in aggregate, not per leg.
- *
- * When a chunk after the first fails, `failed` is why: what came back before it is still to be sold.
  */
 export async function executeRemoveBatch(
   tokenIds: string[],
-  ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[]; failed?: Error }> {
+  ctx: ChainCtx,
+  done: { receipts: Receipts; batch: string[] }, // kept up to date: when a batch throws, the caller still has the earlier receipts and the legs it was at
+): Promise<{ notes: string[] }> {
   const { positionManager, wallet } = ctx;
   const iface = positionManager.interface;
   const notes: string[] = [];
-  let closed = 0;
-  const close = async (chunk: string[]) => {
+  for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
+    const chunk = tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL);
+    done.batch = chunk;
+
     /**
      * Build the multicall with FRESHLY COMPUTED price floors.
      *
@@ -647,7 +656,7 @@ export async function executeRemoveBatch(
             if (isGoneErr(e)) return null;
             throw new Error(
               `Could not read position #${tokenId} (${(e as Error).message.slice(0, 80)}). ` +
-                `${closed ? '' : 'Nothing was closed. '}Try again when the network settles.`,
+                'Nothing was closed. Try again when the network settles.',
             );
           }
           const calls: string[] = [];
@@ -679,7 +688,7 @@ export async function executeRemoveBatch(
       // Reaching here means EVERY leg genuinely reverted with 'Invalid token ID'.
       // Read failures were rethrown above, so these really are already closed.
       notes.push('Batch close: all legs already closed on-chain.');
-      return;
+      continue;
     }
 
     // PRE-FLIGHT: simulate first, so a failure comes with its real reason before any
@@ -696,8 +705,8 @@ export async function executeRemoveBatch(
         if (!movedPrice || attempt >= MAX_REBUILD) {
           throw new Error(
             movedPrice
-              ? `Price moved faster than the withdrawal floor could be set (${built.live} legs)` +
-                `${closed ? '' : ', so nothing was sent. Your positions are untouched'}. Try again in a moment.`
+              ? `Price moved faster than the withdrawal floor could be set (${built.live} legs), so nothing was sent. ` +
+                'Your positions are untouched. Try again in a moment.'
               : `Ladder close batch would revert (${built.live} legs): ${emsg.slice(0, 140)}`,
           );
         }
@@ -708,17 +717,9 @@ export async function executeRemoveBatch(
 
     notes.push(...built.legNotes);
     const tx = await sendTxNonceSafe(wallet as ethers.Wallet, await positionManager.multicall.populateTransaction(built.calls));
-    const receipt = await tx.wait();
+    const receipt = await mined(tx);
+    done.receipts.push(receipt);
     notes.push(`Batch close ${built.live} legs (tx ${receipt?.hash ?? tx.hash})`);
-    closed += built.live;
-  };
-  for (let off = 0; off < tokenIds.length; off += MAX_LEGS_PER_MULTICALL) {
-    try {
-      await close(tokenIds.slice(off, off + MAX_LEGS_PER_MULTICALL));
-    } catch (e) {
-      if (!closed) throw e;
-      return { notes, failed: Object.assign(new Error(`${closed} of ${tokenIds.length} legs are closed, the rest are still yours and still tracked. ${(e as Error).message}`), e) };
-    }
   }
   return { notes };
 }
@@ -777,7 +778,7 @@ export async function listPositions(ctx: ChainCtx = getChain()): Promise<Positio
       const poolAddr: string = await ctx.factory.getPool(p.token0, p.token1, p.fee);
       const pool = new ethers.Contract(
         poolAddr,
-        [SLOT0_ABI],
+        [slot0Abi(ctx)],
         ctx.provider,
       );
       const slot0 = await pool.slot0();
@@ -867,13 +868,13 @@ async function expectedBurnAmounts(
   const poolAddr: string = await ctx.factory.getPool(p.token0, p.token1, fee);
   const pool = new ethers.Contract(
     poolAddr,
-    [SLOT0_ABI, 'function liquidity() view returns (uint128)'],
+    [slot0Abi(ctx), 'function liquidity() view returns (uint128)'],
     ctx.provider,
   );
   const [slot0, liq] = await Promise.all([pool.slot0(), pool.liquidity()]);
   const t0 = new Token(ctx.chainId, ethers.getAddress(p.token0), m0.decimals, m0.symbol);
   const t1 = new Token(ctx.chainId, ethers.getAddress(p.token1), m1.decimals, m1.symbol);
-  const sdkPool = new Pool(t0, t1, fee as FeeAmount, slot0[0].toString(), liq.toString(), Number(slot0[1]));
+  const sdkPool = new Pool(t0, t1, sdkFee(fee, ctx), slot0[0].toString(), liq.toString(), Number(slot0[1]));
   const pos = new Position({ pool: sdkPool, liquidity: liquidity.toString(), tickLower: Number(p.tickLower), tickUpper: Number(p.tickUpper) });
   return {
     amount0: BigInt(pos.amount0.quotient.toString()),
@@ -971,7 +972,7 @@ export async function removeLiquidityPct(
 export async function executeRemove(
   tokenId: string,
   ctx: ChainCtx = getChain(),
-): Promise<{ notes: string[] }> {
+): Promise<{ notes: string[]; receipts: Receipts }> {
   const { positionManager, wallet } = ctx;
   const p = await positionManager.positions(tokenId);
   const liquidity: bigint = BigInt(p.liquidity);
@@ -997,19 +998,20 @@ export async function executeRemove(
   calls.push(iface.encodeFunctionData('burn', [tokenId]));
 
   const tx = await positionManager.multicall(calls);
-  const receipt = await tx.wait();
+  const receipt = (await mined(tx))!;
   return {
     notes: [
       `Close position #${tokenId}${liquidity === 0n ? ' (empty → burn directly)' : ''} (tx ${receipt.hash})`,
       ...(unprotected ? [WITHDRAW_UNPROTECTED_NOTE(tokenId)] : []),
     ],
+    receipts: [receipt],
   };
 }
 
 export type PoolOption = {
   fee: number;
   poolAddress: string;
-  base: BaseKind; // 'weth' | 'usdt'
+  base: BaseKind; // 'weth' | 'usdg'
   baseSymbol: string;
   baseDecimals: number;
   baseReserve: bigint; // the base held in the pool, a proxy for liquidity depth
@@ -1045,7 +1047,15 @@ async function poolsForBase(
   return out;
 }
 
-/** Pools for EVERY base (WBNB and USDT) — used by the /add wizard. */
+/** The WETH/token pool — used on money paths (swap fallback, USD holdings valuation). */
+export async function discoverPools(
+  tokenAddress: string,
+  ctx: ChainCtx = getChain(),
+): Promise<PoolOption[]> {
+  return poolsForBase(tokenAddress, baseOf(ctx, 'weth'), ctx);
+}
+
+/** Pools for EVERY base (WETH plus USDG when available) — used by the /add wizard. */
 export async function discoverAllPools(
   tokenAddress: string,
   ctx: ChainCtx = getChain(),
@@ -1080,7 +1090,7 @@ export type PositionDetail = {
   currentPrice: string; // the token's current price in the base; the same formula as AddPlan.currentPrice, which the drop alert builds on
   priceLower: string; // the lower bound of the range, as a token price in the base
   priceUpper: string; // the upper bound of the range
-  valueBaseWei: bigint; // the position's principal value, in the base
+  valueBaseWei: bigint; // the position's principal value, in the base: WETH or USDG
   feesBaseWei: bigint; // unclaimed fees, in the base
   side: 'above' | 'in' | 'below'; // the token price against the range: above means not started, below means fully converted
   baseAmountWei: bigint; // the principal's composition: the base side
@@ -1093,7 +1103,7 @@ export type PositionDetail = {
   tickUpper: number;
 };
 
-/** A position's principal plus unclaimed fees, in its own base (WBNB/USDT detected
+/** A position's principal plus unclaimed fees, in its own base (WETH/USDG detected
  *  automatically from the pool's tokens). An older position paired with WETH gets
  *  base = WETH. */
 export async function getPositionDetail(
@@ -1114,7 +1124,7 @@ export async function getPositionDetail(
   const pool = new ethers.Contract(
     poolAddress,
     [
-      SLOT0_ABI,
+      slot0Abi(ctx),
       'function liquidity() view returns (uint128)',
     ],
     ctx.provider,
@@ -1125,7 +1135,7 @@ export async function getPositionDetail(
 
   const sdkToken0 = new Token(ctx.chainId, ethers.getAddress(p.token0), m0.decimals, m0.symbol);
   const sdkToken1 = new Token(ctx.chainId, ethers.getAddress(p.token1), m1.decimals, m1.symbol);
-  const sdkPool = new Pool(sdkToken0, sdkToken1, fee as FeeAmount, sqrtPriceX96.toString(), poolLiq.toString(), currentTick);
+  const sdkPool = new Pool(sdkToken0, sdkToken1, sdkFee(fee, ctx), sqrtPriceX96.toString(), poolLiq.toString(), currentTick);
   const position = new Position({ pool: sdkPool, liquidity: liquidity.toString(), tickLower, tickUpper });
 
   const tokenOther = baseIsToken0 ? sdkToken1 : sdkToken0;

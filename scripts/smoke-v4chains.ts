@@ -27,7 +27,7 @@ for (const cc of Object.values(CHAINS)) {
  */
 const src = readFileSync(join(process.cwd(), 'src', 'uniswapV4.ts'), 'utf8');
 const addrs = [...src.matchAll(/^\s{2}(\w+): '(0x[0-9a-fA-F]{40})',$/gm)].map((m) => m[2]);
-assert.ok(addrs.length >= 2, `only ${addrs.length} addresses parsed: has the table's shape changed?`);
+assert.ok(addrs.length >= 3, `only ${addrs.length} addresses parsed: has the table's shape changed?`);
 for (const a of addrs) {
   assert.equal(a, ethers.getAddress(a.toLowerCase()), `bad checksum: ${a}`);
 }

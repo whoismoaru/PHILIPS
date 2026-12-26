@@ -34,7 +34,9 @@ export type LimitEntry = {
 
 export type LimitTp = {
   id: string;
-  kind: 'tp';
+  // 'sl' is a stop loss: same close action as a take profit, but it fires on the
+  // downside (mcap floor, or a loss in PnL %/$). It reuses this whole shape.
+  kind: 'tp' | 'sl';
   chain: string;
   ca: string;
   symbol: string;
@@ -99,6 +101,18 @@ export function parseTp(raw: string): { metric: 'mcap' | 'pct' | 'usd'; value: n
   if (pct) return Number(pct[1]) > 0 ? { metric: 'pct', value: Number(pct[1]) } : null;
   const usd = t.match(/^\+?\$(\d+(?:\.\d+)?)$/);
   if (usd) return Number(usd[1]) > 0 ? { metric: 'usd', value: Number(usd[1]) } : null;
+  const mc = parseMcap(t);
+  return mc ? { metric: 'mcap', value: mc } : null;
+}
+
+/** A stop-loss target: "500k" market cap FLOOR, "20%" / "-20%" PnL, or "$10" / "-$10" PnL.
+ *  PnL values come back negative (the loss floor). null when it is none of them. */
+export function parseSl(raw: string): { metric: 'mcap' | 'pct' | 'usd'; value: number } | null {
+  const t = raw.trim().replace(',', '.');
+  const pct = t.match(/^-?(\d+(?:\.\d+)?)\s*%$/);
+  if (pct) return Number(pct[1]) > 0 ? { metric: 'pct', value: -Number(pct[1]) } : null;
+  const usd = t.match(/^-?\$(\d+(?:\.\d+)?)$/);
+  if (usd) return Number(usd[1]) > 0 ? { metric: 'usd', value: -Number(usd[1]) } : null;
   const mc = parseMcap(t);
   return mc ? { metric: 'mcap', value: mc } : null;
 }

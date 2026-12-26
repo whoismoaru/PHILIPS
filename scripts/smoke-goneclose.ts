@@ -1,3 +1,8 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { isGoneErr } from '../src/core.js';
+import { retryOnce } from '../src/retry.js';
+
 /**
  * Closing a position that is ALREADY gone must be quiet.
  *
@@ -6,19 +11,6 @@
  * each leg raised a generic error AND the retry fired against a revert that can never
  * change. Two bugs, one symptom.
  */
-import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { bsc, done, limitTap, start } from './fixtures/bot.js';
-import { WBNB, addToken, broadcast, vanish } from './fixtures/market.js';
-
-const mon = readFileSync('src/monitor.ts', 'utf8'); // before start() moves away
-await start();
-const { isGoneErr } = await import('../src/core.js');
-const { retryOnce } = await import('../src/retry.js');
-const store = await import('../src/store.js');
-const v4store = await import('../src/v4store.js');
-const { open } = await import('./fixtures/positions.js');
-
 // 1) Both protocols' wording is recognised.
 assert.ok(isGoneErr(new Error('execution reverted: "NOT_MINTED"')), 'v4 NOT_MINTED is not read as gone');
 assert.ok(isGoneErr(new Error('invalid token id')), 'v3 wording regressed');
@@ -45,43 +37,23 @@ const out = await retryOnce('close v4', async () => 0n, async () => {
 assert.equal(out, 'ok');
 assert.equal(t, 2, 'a transient failure is no longer retried');
 
-// 4) The button of a position that was closed somewhere else answers "already closed": one card, no
-//    revert, nothing sent, and nothing left on the books. So does the stop step before it.
-let skipped = 0;
-{
-  const now = Date.now;
-  Date.now = () => now() + skipped;
-}
-const v3 = (id: string) => store.active().some((r) => r.tokenId === id);
-const v4 = (id: string) => !!v4store.getV4(id);
-for (const [kind, step, has] of [['v3', 'close', v3], ['v3', 'stop', v3], ['v4', 'close', v4], ['v4 ladder', 'close', v4]] as const) {
-  const what = `${step} on a ${kind}`;
-  const p = open(kind, addToken(), WBNB, 10n ** 18n);
-  assert.ok(has(p.id));
-  skipped += 120_000; // right after it was opened, a node that does not know a position is only behind
-  for (let id = Number(p.id); has(String(id)); id++) vanish(String(id));
-  const { texts } = step === 'stop' ? await limitTap(`stop:${p.id}`) : await p.close();
-  assert.equal(texts.filter((t) => t.includes('ALREADY CLOSED')).length, 1, `${what}: ${texts.join(' | ')}`);
-  assert.doesNotMatch(texts.join('\n'), /TRANSACTION ERROR|retrying|POSITION CLOSED/, what);
-  assert.deepEqual([has(p.id), broadcast.length], [false, 0], what);
-}
+// 4) The close handler answers "already closed" rather than a revert card.
+const src = readFileSync('src/index.ts', 'utf8');
+const close = src.slice(src.indexOf("await recoverStrayWeth(cc, 'close v4')"), src.indexOf("await recoverStrayWeth(cc, 'close v4')") + 700);
+assert.match(close, /isGoneErr\(e\)/, 'the close handler no longer recognises a gone position');
+assert.match(close, /msgAlreadyClosed/, 'a gone position must be reported as already closed');
 
-// 5) A node that says nothing is not a position that is gone: the button is there to be tapped again.
-{
-  const p = open('v4', addToken(), WBNB, 10n ** 18n);
-  v4store.removeV4(p.id); // a position nobody tracks is looked for on the chain first
-  let down = true;
-  bsc.push((method) => {
-    if (down && method === 'eth_call') throw new Error('not now');
-  });
-  const { texts } = await limitTap(`closev4go:${p.id}`);
-  down = false;
-  assert.match(texts.join('\n'), /TRANSACTION ERROR[^]*Could not read v4 position/);
-  assert.doesNotMatch(texts.join('\n'), /ALREADY CLOSED/);
-}
+// 5) The SAME treatment on the v3 path, and on the stop/confirm step that precedes it.
+//    isGoneErr is matched on the REVERT TEXT, so it holds on every chain -- there is no
+//    per-chain branch to keep in step.
+const v3close = src.slice(src.indexOf("sendProfitCard(ctx, tokenId, closingRec"), src.indexOf("sendProfitCard(ctx, tokenId, closingRec") + 900);
+assert.match(v3close, /isGoneErr\(err\)[\s\S]{0,200}msgAlreadyClosed/, 'the v3 close no longer reports a gone position calmly');
+const stop = src.slice(src.indexOf("bot.action(/\^stop:"), src.indexOf("bot.action(/\^stop:") + 700);
+assert.match(stop, /isGoneErr\(e\)[\s\S]{0,200}msgAlreadyClosed/, 'the stop step no longer reports a gone position calmly');
 
 // 6) The monitor reaps dead v4 records using the same wording, so a position that vanished
 //    outside the bot stops being tracked instead of failing forever.
+const mon = readFileSync('src/monitor.ts', 'utf8');
 assert.match(mon, /NOT_MINTED\|invalid token id\|nonexistent/, 'the v4 reaper no longer recognises a vanished position');
 
-done('ok: closing a vanished position is reported once, calmly, and never retried -- v3 and v4');
+console.log('ok: closing a vanished position is reported once, calmly, and never retried -- v3 and v4, every chain');

@@ -124,7 +124,7 @@ export type ProfitCardOpts = {
   pnlBig: string; // '+$1.42' or '+0.0182 ETH'
   pnlPct: string; // '+7.8%'
   stats: Array<{ label: string; value: string }>; // ≤4
-  footerLeft: string; // 'BSC · 14 Sep 2026'
+  footerLeft: string; // 'Robinhood · 14 Sep 2026'
   shape?: 'spot' | 'bidask'; // a badge to the right of the pair; empty means it is not drawn
   /**
    * Overrides the PROFIT/LOSS word. A period recap says what it IS ('PnL Weekly'), which

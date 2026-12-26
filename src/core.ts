@@ -6,8 +6,7 @@ import * as walletStore from './walletStore.js';
 import * as solWallet from './solana/walletStore.js';
 import * as store from './store.js';
 import * as msg from './messages.js';
-import { during } from './running.js';
-import { CHAINS, getChain } from './chains.js';
+import { CHAINS, getChain, type ChainCtx } from './chains.js';
 
 /**
  * The shared floor every command module stands on: the bot instance, the HTML parse
@@ -17,13 +16,7 @@ import { CHAINS, getChain } from './chains.js';
  * never the other way, which is what keeps the split of index.ts free of import cycles.
  */
 
-/** The updates behind a tap wait until it is done, but no longer than this. */
-const TAP_MS = 90_000;
-/** A limit order waits for each step of its own. One that hangs must not hold up the other orders for good. */
-const STEP_MS = 5 * 60_000;
-
-// Without Telegraf's own timeout, which called a tap a failure at 90 seconds while it was still working.
-export const bot = new Telegraf(config.telegram.botToken, { handlerTimeout: Infinity });
+export const bot = new Telegraf(config.telegram.botToken);
 // --- Guard: only the owner may use the bot ---
 // FIRST, here in core.ts: ES imports run before index.ts's body, so every command and button
 // registered in commands/*.ts used to sit AHEAD of this guard -- a stranger could open
@@ -46,25 +39,11 @@ bot.use((ctx, next) => {
   // not guessed.
   const t0 = Date.now();
   const what = (ctx.message as any)?.text?.split(' ')[0] ?? (ctx.callbackQuery as any)?.data ?? ctx.updateType;
-  const work = during(next, (ctx.callbackQuery?.message ?? ctx.message)?.message_id).finally(() => {
+  return Promise.resolve(next()).finally(() => {
     const ms = Date.now() - t0;
     if (ms > 1500) console.log(`[slow] ${String(what).slice(0, 40)} took ${ms}ms`);
   });
-  return whileItLasts(ctx, work);
 });
-
-/** Wait for a tap. One that takes too long goes on by itself, beside the ones after it. */
-async function whileItLasts(ctx: any, work: Promise<void>): Promise<void> {
-  const step = 'replay' in ctx.update;
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<true>((r) => (timer = setTimeout(r, step ? STEP_MS : TAP_MS, true)));
-  if (!(await Promise.race([work, late]).finally(() => clearTimeout(timer)))) return;
-  const note = step ? undefined : await ctx.reply(msg.msgStillWorking(), html).catch(() => undefined);
-  void work
-    .catch((e) => (bot as any).handleError(e, ctx))
-    .finally(() => note && ctx.telegram.deleteMessage(ctx.chat.id, note.message_id).catch(() => {}));
-  if (step) throw Object.assign(new Error(`still not done after ${STEP_MS / 60_000} minutes`), { unsettled: true });
-}
 
 /**
  * The ownership mark at the foot of EVERY message.
@@ -137,8 +116,7 @@ const originalCommand = bot.command.bind(bot);
 export const html = { parse_mode: 'HTML' as const };
 
 /**
- * The per-transaction limit: the most one buy or one LP may spend. Selling and closing have none,
- * an exit must always stay possible. Turning it off has to be DELIBERATE, never a side effect.
+ * The per-transaction limit. Turning it off has to be DELIBERATE, never a side effect.
  *
  * An empty `.env` falls back to a sensible default. Empty used to mean unlimited, and
  * silently so: one mistyped line opened the whole wallet with nothing holding it back. To
@@ -146,33 +124,20 @@ export const html = { parse_mode: 'HTML' as const };
  */
 const DEFAULT_MAX_ETH = 0.1;
 const DEFAULT_MAX_STABLE = 250;
-const DEFAULT_MAX_SOL = 1;
 
-/** `undefined` is a .env without the line. Only the SOL one can be missing: it came later, and a bot set up before it goes on without. */
-export const parseCap = (raw: string | undefined, fallback: number): number => {
-  const v = raw?.trim().toLowerCase() ?? 'off';
+const parseCap = (raw: string, fallback: number): number => {
+  const v = raw.trim().toLowerCase();
   if (v === 'off' || v === 'none' || v === '0') return Infinity;
   const n = Number(v);
   return n > 0 ? n : fallback;
 };
 
-/** One limit: how much, of what, and the line in .env that sets it. */
-export type Cap = { max: number; unit: string; env: string };
-export const CAPS: Record<'native' | 'stable' | 'sol', Cap> = {
-  native: { max: parseCap(config.safety.maxEthPerTx, DEFAULT_MAX_ETH), unit: 'BNB', env: 'MAX_ETH_PER_TX' },
-  stable: { max: parseCap(config.safety.maxStablePerTx, DEFAULT_MAX_STABLE), unit: 'USDT', env: 'MAX_STABLE_PER_TX' },
-  sol: { max: parseCap(config.safety.maxSolPerTx, DEFAULT_MAX_SOL), unit: 'SOL', env: 'MAX_SOL_PER_TX' },
-};
+export const maxEth = parseCap(config.safety.maxEthPerTx, DEFAULT_MAX_ETH);
+export const maxStable = parseCap(config.safety.maxStablePerTx, DEFAULT_MAX_STABLE);
 
-export const capLabel = ({ max, unit }: Cap): string => `${max === Infinity ? 'unlimited' : max} ${unit}`;
-
-/**
- * Why a buy or an LP of this size is refused, or null when it is within the limit. It names the
- * knob: "lower the amount" alone leaves the owner guessing where a number they never chose came
- * from. It is set in .env, not in /settings, which only displays it.
- */
-export const overCap = (cap: Cap, amount: number): string | null =>
-  amount > cap.max ? `Above the ${capLabel(cap)}/tx limit. Lower the amount, or raise ${cap.env} in .env ('off' removes it) and restart.` : null;
+/** The limit, labelled in the right asset for the chain (ETH on Robinhood, BNB on BSC). */
+export const capLabelFor = (cap: number, sym: string) => (cap === Infinity ? 'unlimited' : `${cap} ${sym}`);
+export const maxEthLabel = capLabelFor(maxEth, 'ETH');
 
 /** The position was burned, or never existed on chain: its NFT is gone. */
 /**
@@ -190,6 +155,21 @@ export const isGoneErr = (e: unknown) =>
   );
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Wait until the RPC answering reads has the block holding `hash` (a FallbackProvider can
+ * route a read to a member a block behind). Replaces fixed 1.5s "settle" sleeps: usually
+ * one round trip, capped at 2s so a slow RPC never costs more than the old sleep did.
+ */
+export async function settled(cc: ChainCtx, hash: string | undefined): Promise<void> {
+  if (!hash) return void (await sleep(1500));
+  const until = Date.now() + 2000;
+  while (Date.now() < until) {
+    const rc = await cc.provider.getTransactionReceipt(hash).catch(() => null);
+    if (rc && (await cc.provider.getBlockNumber().catch(() => 0)) >= rc.blockNumber) return;
+    await sleep(250);
+  }
+}
 
 /**
  * Send a transaction, recovering from a NONCE collision. Back-to-back writes (a Permit2

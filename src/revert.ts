@@ -5,7 +5,7 @@
  * v4 periphery are not, so their reverts arrive as "unknown custom error" with the reason
  * sitting in hex that nobody reads -- and the hex is then truncated to fit the card.
  *
- * On 23 Sep 2026 every v4 add failed with
+ * On 23 Sep 2026 every v4 add on Robinhood failed with
  * data="0xd81b2f2e00000000…6ab30c50". That is AllowanceExpired(1790118992): the Permit2
  * approval had run out at 06:16 WIB. The card said "unknown custom error" and the number
  * that explained everything was right there in the payload.
@@ -31,20 +31,10 @@ const SELECTORS: Record<string, (arg: bigint | null) => RevertInfo> = {
 };
 
 /**
- * What ethers says of a transaction that was mined and failed there. The simulation before it had
- * passed, and the chain keeps no reason, so the hash is all there is to show.
- */
-const MINED = /transaction execution reverted \(.*?"hash": "(0x[0-9a-f]{64})".*?version=[\w.-]+\)/s;
-
-/**
- * Read a revert out of an error message and explain it. Null when it is absent or not one we know.
+ * Read a revert payload out of an error message and explain it. Null when the payload is
+ * absent or not one we know.
  */
 export function explainRevert(message: string): RevertInfo | null {
-  const mined = MINED.exec(message);
-  if (mined) {
-    const why = `The transaction failed on-chain: it changed nothing and only cost gas (tx ${mined[1]}).`;
-    return { text: message.replace(mined[0], why), deterministic: false };
-  }
   const m = /data="(0x[0-9a-fA-F]{8,})"/.exec(message);
   if (!m) return null;
   const data = m[1].toLowerCase();

@@ -27,14 +27,22 @@ const symbolsOf = (cc: ReturnType<typeof getChain>) => ({
   native: cc.nativeSymbol,
 });
 
+/**
+ * Every chain holding stuck wrapped native above the dust threshold.
+ *
+ * This command used to look only at `getChain()`, the active chain. WBNB stuck on BSC while
+ * you were pointed at Robinhood read as "nothing to unwrap" when there plainly was. The
+ * monitor's automatic sweep already crossed every chain; it was the manual path that had
+ * been left behind.
+ */
 /** The chains actually checked, named by the "nothing stuck" card. */
 const scannedChains = (): string[] =>
-  Object.values(CHAINS).map((cc) => cc.label);
+  Object.values(CHAINS).filter((cc) => cc.hasWethBase).map((cc) => cc.label);
 
-/** Every chain holding stuck wrapped native above the dust threshold. */
 async function stuckEverywhere(): Promise<Array<{ cc: ChainCtx; bal: bigint }>> {
   const found = await Promise.all(
     Object.values(CHAINS).map(async (cc) => {
+      if (!cc.hasWethBase) return null;
       const bal: bigint = await cc.weth.balanceOf(cc.wallet.address).catch(() => 0n);
       return bal >= WETH_DUST ? { cc, bal } : null;
     }),
@@ -102,7 +110,7 @@ bot.action('unwrap:go', async (ctx) => {
       return void (await ctx.editMessageText(msg.msgUnwrapDone(msg.fmtEth(total), null, wrapped, native), html));
     }
     const done: string[] = [];
-    const failed: Error[] = [];
+    const failed: string[] = [];
     let lastHash: string | null = null;
     let total = 0n;
     for (const { cc, bal } of stuck) {
@@ -117,16 +125,18 @@ bot.action('unwrap:go', async (ctx) => {
         console.log(`[unwrap] ${ethers.formatEther(bal)} ${s.wrapped} → ${s.native} (${cc.key}) tx ${lastHash}`);
       } catch (e) {
         // One chain failing must not cancel the rest: the money is separate.
-        failed.push(Object.assign(new Error(`${cc.label}: ${(e as Error).message}`), e));
+        failed.push(`${cc.label}: ${(e as Error).message.slice(0, 80)}`);
         console.log(`[unwrap] ${cc.key} failed: ${(e as Error).message.slice(0, 120)}`);
       }
     }
     if (done.length) {
       await ctx.editMessageText(msg.msgUnwrapDone(msg.fmtEth(total), lastHash, wrapped, native), html);
     }
-    for (const e of failed) await ctx.reply(msg.msgError('unwrap', e), html);
+    if (failed.length) {
+      await ctx.reply(msg.msgError('unwrap', failed.join('\n')), html);
+    }
   } catch (e) {
-    await ctx.reply(msg.msgError('unwrap', e), html);
+    await ctx.reply(msg.msgError('unwrap', (e as Error).message), html);
   } finally {
     for (const x of stuck) unwrapping.delete(x.cc.key);
     store.endMoneyOp();

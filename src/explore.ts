@@ -1,15 +1,16 @@
 /**
- * EXPLORE -- pool discovery: the top pools by APR, and every pool for one token.
+ * EXPLORE -- top pools by APR, in step with Uniswap itself.
  *
- * On BSC the default venue is PancakeSwap, so v3 pools come from the chain itself plus
- * DexScreener's volumes. Uniswap's own gateway is asked only for its v4 pools there. Only
- * pools the bot can LP single-sided are kept: one side has to be one of our bases. APR is one
- * day of fees, annualised, over TVL:
+ * The data comes from Uniswap's own gateway (interface.gateway.uniswap.org), the same one
+ * behind app.uniswap.org/explore. It takes topV3Pools and topV4Pools, then keeps only the
+ * pools the bot can LP single-sided: one side has to be one of our bases. APR is not a
+ * field the API returns, so it is computed with Explore's own formula -- one day of fees,
+ * annualised, over TVL:
  *
  *   APR = volume1D x (feeTier / 1e6) x 365 / TVL
  *
- * Purely read-only: it touches no wallet, and failing is safe (it throws and the caller
- * shows an error card).
+ * Purely read-only: it touches no wallet and no chain, and failing is safe (it throws and
+ * the caller shows an error card).
  */
 import { getChain, venueCtx, venuesFor, type BaseKind, type ChainCtx } from './chains.js';
 import { gmgnPrice } from './gmgn.js';
@@ -19,6 +20,23 @@ import { ethers } from 'ethers';
 
 const GATEWAY = 'https://interface.gateway.uniswap.org/v1/graphql';
 
+// Our chain key -> the Chain enum name in Uniswap's API.
+// These are the chains whose pool lists come from Uniswap's gateway. BSC is absent on
+// purpose: positions there are opened on PancakeSwap, and the gateway carries no Pancake
+// pools at all. Any chain outside this map uses the DexScreener path below.
+const UNISWAP_CHAIN: Record<string, string> = {
+  robinhood: 'ROBINHOOD',
+  ethereum: 'ETHEREUM',
+  base: 'BASE',
+  // The gateway accepts ARC as a Chain enum (the query returns data:[] rather than an
+  // error), it simply has no Arc pools indexed yet. Listed here so the moment it does,
+  // discovery works with no code change -- and until then poolsForToken falls through to
+  // the on-chain path on its own, which is the same behaviour as an empty result.
+  arc: 'ARC',
+};
+
+// Fetch plenty, then filter and sort here: the API sorts by TVL, and we want APR.
+const FETCH_N = 100;
 // A TVL floor, so a dust pool (a few cents, one swap) cannot fake an APR in the thousands of percent.
 const MIN_TVL_USD = 1_000;
 
@@ -36,13 +54,124 @@ export type ExplorePool = {
   mcapUsd?: number; // the token side's market cap; undefined means it could not be read
 };
 
+type ApiPool = {
+  protocolVersion?: string;
+  feeTier?: number;
+  totalLiquidity?: { value?: number } | null;
+  cumulativeVolume?: { value?: number } | null;
+  token0?: { symbol?: string; address?: string | null } | null;
+  token1?: { symbol?: string; address?: string | null } | null;
+};
+
+const POOL_FIELDS = `
+    protocolVersion
+    feeTier
+    totalLiquidity { value }
+    cumulativeVolume(duration: DAY) { value }
+    token0 { symbol address }
+    token1 { symbol address }`;
+
+const QUERY = `query TopPools($chain: Chain!, $n: Int!) {
+  topV3Pools(chain: $chain, first: $n) {${POOL_FIELDS}
+  }
+  topV4Pools(chain: $chain, first: $n) {${POOL_FIELDS}
+  }
+}`;
+
+/** true when this token is one of the bases the bot can LP single-sided. */
+function isBase(sym: string | undefined | null, addr: string | undefined | null, ctx: ChainCtx): boolean {
+  const s = (sym ?? '').toUpperCase();
+  const a = (addr ?? '').toLowerCase();
+  if (ctx.hasWethBase && (s === 'ETH' || s === 'WETH')) return true;
+  if (ctx.hasWethBase && a && a === ctx.wethAddress.toLowerCase()) return true;
+  // EVERY base this chain carries. Testing WETH and USDG alone made a USDT pair on BSC and
+  // a USDC pair on Base read as "not single-sideable", so they never reached the list.
+  return ctx.bases.some((b) => (a && a === b.address.toLowerCase()) || (s && s === b.symbol.toUpperCase()));
+}
+
+/** The top pools by APR that can be LP'd single-sided (ETH/WETH/USDG), in sync with Uniswap. */
+export async function fetchTopPools(
+  ctx: ChainCtx = getChain(),
+  limit = 5,
+): Promise<ExplorePool[]> {
+  const chain = UNISWAP_CHAIN[ctx.key];
+  if (!chain) return fetchTopPoolsDex(ctx, limit);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20_000);
+  let json: any;
+  try {
+    const res = await fetch(GATEWAY, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://app.uniswap.org' },
+      body: JSON.stringify({ query: QUERY, variables: { chain, n: FETCH_N } }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`gateway ${res.status}`);
+    json = await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+  // GraphQL answers partially: on Robinhood every v4 pool returns "external API
+  // error" for cumulativeVolume while the pool itself arrives intact. Throwing on a
+  // non-empty errors[] discarded 37 good pools on every /add and fell through to the
+  // on-chain fallback -- seconds wasted before it even started. Only a response with
+  // no usable payload is a real failure; a missing optional field already reads as 0.
+  if (json?.errors?.length && !json?.data?.topV3Pools?.length && !json?.data?.topV4Pools?.length)
+    throw new Error(json.errors[0]?.message ?? 'gateway error');
+
+  const raw: ApiPool[] = [
+    ...(json?.data?.topV3Pools ?? []),
+    // v4 only on chains the bot fully supports. Elsewhere a v4 position could be neither
+    // monitored nor closed, so it must not be offered as an opportunity.
+    ...(v4Supported(ctx) ? (json?.data?.topV4Pools ?? []) : []),
+  ];
+  const out: ExplorePool[] = [];
+  for (const p of raw) {
+    const t0 = p.token0,
+      t1 = p.token1;
+    if (!t0 || !t1) continue;
+    // It has to work single-sided: at least one side must be one of our bases.
+    const base0 = isBase(t0.symbol, t0.address, ctx);
+    const base1 = isBase(t1.symbol, t1.address, ctx);
+    if (!base0 && !base1) continue;
+
+    const tvl = p.totalLiquidity?.value ?? 0;
+    const vol = p.cumulativeVolume?.value ?? 0;
+    const feeTier = p.feeTier ?? 0;
+    if (tvl < MIN_TVL_USD || vol <= 0 || feeTier <= 0) continue;
+
+    // aprOf, not a third copy: this path filters at MIN_TVL_USD above, so the shared
+    // floor changes nothing here -- but the formula now lives in exactly one place.
+    const apr = aprOf(vol, feeTier, tvl) ?? 0;
+
+    // Base ditaruh belakang → baca "TOKEN/BASE".
+    const s0 = t0.symbol ?? '?',
+      s1 = t1.symbol ?? '?';
+    const pair = base0 && !base1 ? `${s1}/${s0}` : `${s0}/${s1}`;
+    const otherAddr = base0 && !base1 ? t1.address : base1 && !base0 ? t0.address : undefined;
+
+    out.push({
+      ver: (p.protocolVersion ?? 'V4').toLowerCase(),
+      pair,
+      feeTier,
+      tvlUsd: tvl,
+      vol1dUsd: vol,
+      apr,
+      otherAddr: otherAddr ?? undefined,
+    });
+  }
+  out.sort((a, b) => b.apr - a.apr);
+  return out.slice(0, limit).map((p) => ({ ...p, chain: ctx.key, chainLabel: ctx.label }));
+}
+
 // --- per-token discovery, for /add ---------------------------------
 
 /** Candidate pools for one token, used by the /add wizard. Mirrors app.uniswap.org. */
 export type TokenPool = {
   protocol: 'v3' | 'v4';
-  base: BaseKind; // the bot's base side: BNB/WBNB or USDT
-  baseSymbol: string; // exactly as the source reports it
+  base: BaseKind; // the bot's base side: WETH/ETH, USDG or USDT
+  baseSymbol: string; // 'ETH' | 'WETH' | 'USDG', exactly as Uniswap reports it
   otherSymbol: string; // simbol token target
   fee: number;
   tvlUsd: number;
@@ -55,7 +184,7 @@ export type TokenPool = {
   baseIsCurrency0?: boolean; // v4 saja
 };
 
-// Query the v4 pools for one token through tokenFilter: exactly Explore's own source.
+// Query the pools for one token, v3 and v4, through tokenFilter: exactly Explore's own source.
 const TOKEN_POOL_FIELDS = `
     protocolVersion
     feeTier
@@ -69,6 +198,15 @@ const V4_ONLY_QUERY = `query V4PoolsForToken($chain: Chain!, $n: Int!, $t: Strin
     hook { address }
   }
 }`;
+const TOKEN_QUERY = `query PoolsForToken($chain: Chain!, $n: Int!, $t: String!) {
+  topV3Pools(chain: $chain, first: $n, tokenFilter: $t) {${TOKEN_POOL_FIELDS}
+  }
+  topV4Pools(chain: $chain, first: $n, tokenFilter: $t) {${TOKEN_POOL_FIELDS}
+    tickSpacing
+    hook { address }
+  }
+}`;
+
 /**
  * Chains where Uniswap is NOT the default venue, yet its v4 pools still exist and are
  * worth offering. The value is the gateway's own Chain enum.
@@ -130,7 +268,7 @@ async function gatewayV4Pools(ctx: ChainCtx, token: string): Promise<TokenPool[]
 }
 
 /** A pool token's base side, matched against THIS chain's base list
- *  (BNB/WBNB, USDT). null means it is not a base asset. */
+ *  (WETH/WBNB, USDG, USDT). null means it is not a base asset. */
 export const baseKindOf = (
   sym: string | null | undefined,
   addr: string | null | undefined,
@@ -138,45 +276,137 @@ export const baseKindOf = (
 ): BaseKind | null => {
   const s = (sym ?? '').toUpperCase();
   const a = (addr ?? '').toLowerCase();
-  // ADDRESS decides. A symbol is a string anyone can choose, and a token that merely calls
-  // itself USDT must not read as a BASE. An impersonator is treated as the ordinary token it
-  // is, and the pool is offered or refused on its own merits.
+  // ADDRESS decides. A symbol is a string anyone can choose: 'UpSideDownCat' on Arc calls
+  // itself USDC with 18 decimals against the real USDC's 6, and matching on the symbol made
+  // it read as a BASE -- so its pool looked like base/base and was silently dropped from
+  // /add. Right answer, wrong reason. Now an impersonator is treated as the ordinary token
+  // it is, and the pool is offered or refused on its own merits.
   if (a) {
     for (const b of ctx.bases) if (a === b.address.toLowerCase()) return b.kind;
-    // The native coin arrives as currency 0x0 in v4, with no address of its own to match.
-    return a === ethers.ZeroAddress ? 'weth' : null;
+    // Native ETH arrives as currency 0x0 in v4, with no address of its own to match.
+    return a === '0x0000000000000000000000000000000000000000' && ctx.hasWethBase ? 'weth' : null;
   }
   // No address at all (an indexer that returned only a symbol): fall back to the name, which
   // is the best available and no worse than before.
   for (const b of ctx.bases) if (s && s === b.symbol.toUpperCase()) return b.kind;
-  if (s === ctx.nativeSymbol) return 'weth';
+  if (s === 'ETH' && ctx.hasWethBase) return 'weth';
   return null;
 };
 
 /**
  * Every pool (v3 and v4) holding `token` that can be LP'd single-sided -- one side has to
- * be a base.
- *
- * v3 comes from the chain's own factories plus DexScreener. That path cannot see Uniswap v4
- * pools (DexScreener only labels some of them): measured 15 Sep 2026, CAKE had two v4 pools on
- * BSC holding $29k and $6k that were invisible to it. So the gateway is asked for v4 ONLY, and
- * merged in. v3 is deliberately left out of that query: a Uniswap v3 pool and a PancakeSwap
- * pool can share base and fee, and gateway rows carry no venue to tell them apart.
+ * be a base -- sorted by TVL descending. A direct mirror of app.uniswap.org.
  *
  * v4 pools WITH HOOKS are skipped: a hook can change the fee or the behaviour, which is
- * not something to hand an automatic LP.
+ * not something to hand an automatic LP. Throws when the gateway fails, so the caller can
+ * fall back to on-chain v3 discovery.
  */
 export async function poolsForToken(ctx: ChainCtx, token: string): Promise<TokenPool[]> {
-  const [dex, v4] = await Promise.all([
-    poolsForTokenDex(ctx, token),
-    gatewayV4Pools(ctx, token).catch(() => []),
-  ]);
-  // When the gateway names no v4 pool, DexScreener's own v4 rows are the backstop.
-  const v4dex = v4.length || !v4Supported(ctx) ? [] : await dexV4Pools(ctx, token).catch(() => []);
-  return [...dex, ...v4, ...v4dex];
+  const chain = UNISWAP_CHAIN[ctx.key];
+  if (!chain) {
+    // A chain whose default venue is NOT Uniswap (BSC, where it is PancakeSwap) is
+    // discovered through DexScreener plus the chain itself. That path cannot see Uniswap
+    // v4 pools: DexScreener only labels some of them, and the on-chain v4 scan takes its
+    // candidates from DexScreener too. Measured 15 Sep 2026 -- CAKE has two v4 pools on
+    // BSC holding $29k and $6k that were invisible to every source the bot had.
+    //
+    // So the gateway is asked for v4 ONLY, and merged in. v3 is deliberately left out of
+    // this query: on BSC a Uniswap v3 pool and a PancakeSwap pool can share base and fee,
+    // and the merge in /add keys v3 on (venue, base, fee) -- gateway rows carry no venue,
+    // so they would collide with Pancake's and one of the two would vanish.
+    const [dex, v4] = await Promise.all([
+      poolsForTokenDex(ctx, token),
+      UNISWAP_V4_ONLY_CHAIN[ctx.key] ? gatewayV4Pools(ctx, token).catch(() => []) : Promise.resolve([]),
+    ]);
+    // gatewayV4Pools leans on the same index that was blind to every Arc v4 pool, and
+    // poolsForTokenDex is v3-only (it enumerates through factory.getPool, which v4 has
+    // no equivalent of). Without this backstop a chain with v4 contracts can still show
+    // a token's dust v3 pool while its real liquidity sits in v4, unseen.
+    const v4dex = v4.length || !v4Supported(ctx) ? [] : await dexV4Pools(ctx, token).catch(() => []);
+    return [...dex, ...v4, ...v4dex];
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20_000);
+  let json: any;
+  try {
+    const res = await fetch(GATEWAY, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'https://app.uniswap.org' },
+      body: JSON.stringify({ query: TOKEN_QUERY, variables: { chain, n: 40, t: token } }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`gateway ${res.status}`);
+    json = await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+  // GraphQL answers partially: on Robinhood every v4 pool returns "external API
+  // error" for cumulativeVolume while the pool itself arrives intact. Throwing on a
+  // non-empty errors[] discarded 37 good pools on every /add and fell through to the
+  // on-chain fallback -- seconds wasted before it even started. Only a response with
+  // no usable payload is a real failure; a missing optional field already reads as 0.
+  if (json?.errors?.length && !json?.data?.topV3Pools?.length && !json?.data?.topV4Pools?.length)
+    throw new Error(json.errors[0]?.message ?? 'gateway error');
+
+  const out: TokenPool[] = [];
+  const push = (p: ApiPool & { tickSpacing?: number; hook?: { address?: string } | null }, protocol: 'v3' | 'v4') => {
+    const t0 = p.token0,
+      t1 = p.token1;
+    if (!t0 || !t1) return;
+    const b0 = baseKindOf(t0.symbol, t0.address, ctx);
+    const b1 = baseKindOf(t1.symbol, t1.address, ctx);
+    // EXACTLY one base side is required for single-sided entry; skip base/base and non-base pairs.
+    if ((b0 && b1) || (!b0 && !b1)) return;
+    const fee = p.feeTier ?? 0;
+    const tvl = p.totalLiquidity?.value ?? 0;
+    if (fee <= 0) return;
+    if (protocol === 'v4' && p.hook) return; // ber-hook → skip (aman)
+    // v4 only where the bot fully supports it. Elsewhere the gateway still returns v4
+    // pools, but a position opened in one could never be monitored or closed -- so do not
+    // offer it at all.
+    if (protocol === 'v4' && !v4Supported(ctx)) return;
+
+    const baseIsCurrency0 = !!b0;
+    const base = (b0 ?? b1)!;
+    // The fallback symbol comes from the CHAIN's own base list, so a missing symbol on a
+    // USDT or USDC pair does not silently read as 'USDG' or 'ETH'.
+    const fallbackSym = ctx.bases.find((b) => b.kind === base)?.symbol ?? 'BASE';
+    const baseSymbol = (baseIsCurrency0 ? t0.symbol : t1.symbol) ?? fallbackSym;
+    const otherSymbol = (baseIsCurrency0 ? t1.symbol : t0.symbol) ?? '?';
+    // APR is 24h fees annualised. Through aprOf, not a second copy of the formula: the
+    // copy here kept its own `tvl > 0` test and went on printing nine-digit APRs after
+    // the shared one was given a floor.
+    const vol = p.cumulativeVolume?.value ?? 0;
+    const aprPct = aprOf(vol, fee, tvl);
+    const tp: TokenPool = { protocol, base, baseSymbol, otherSymbol, fee, tvlUsd: tvl, vol24hUsd: vol, aprPct };
+    if (protocol === 'v4') {
+      tp.poolKey = {
+        currency0: t0.address ?? ethers.ZeroAddress, // ETH native = null → 0x0
+        currency1: t1.address ?? ethers.ZeroAddress,
+        fee,
+        tickSpacing: p.tickSpacing ?? 0,
+        hooks: ethers.ZeroAddress,
+      };
+      tp.baseIsCurrency0 = baseIsCurrency0;
+      if (!tp.poolKey.tickSpacing) return; // without a tickSpacing it cannot be opened
+    }
+    out.push(tp);
+  };
+  for (const p of json?.data?.topV3Pools ?? []) push(p, 'v3');
+  for (const p of json?.data?.topV4Pools ?? []) push(p, 'v4');
+  // The gateway can know a chain's v3 pools and none of its v4 ones (Arc, 17 Sep 2026:
+  // one dust v3 pool returned while a $52k v4 pool with $974k daily volume was missing).
+  // Testing for an empty result would miss exactly that case, so test for no V4.
+  if (!out.some((p) => p.protocol === 'v4')) {
+    const v4 = await dexV4Pools(ctx, token).catch(() => []);
+    out.push(...v4);
+  }
+  out.sort((a, b) => b.tvlUsd - a.tvlUsd);
+  return out;
 }
 
-// ─── DexScreener and the chain itself ─────────────────────────────────
+// ─── the alternative source: DexScreener, for chains with no Uniswap gateway ──
 //
 // DexScreener gives liquidity and 24h volume per PAIR, but no fee tier. The fee is read
 // from the pool on chain, which doubles as proof that the pool really belongs to this
@@ -212,9 +442,10 @@ type DexPair = {
 /**
  * TVL and 24h volume for ONE v4 pool, from DexScreener.
  *
- * The Uniswap gateway indexes v4 only partially, which is why the detail card read "TVL: —"
- * and "Volume: —" on a position that was earning fees. DexScreener does carry them, and its
- * pairAddress for a v4 pair IS the pool id, so the match is exact rather than by
+ * The Uniswap gateway indexes v4 on Robinhood only partially: topV4Pools comes back empty
+ * for tokens that plainly have live v4 pools, which is why the detail card read "TVL: —"
+ * and "Volume: —" on a position that was earning fees. DexScreener does carry them, and
+ * its pairAddress for a v4 pair IS the pool id, so the match is exact rather than by
  * fee/symbol guesswork. null when the pool is not there either.
  */
 export async function poolStatsV4Dex(
@@ -250,16 +481,12 @@ export async function poolStatsV4Dex(
  * decides the price -- a token's own dust pool must not be allowed to name its value. Used
  * by /swap to tell a real holding from the airdrop spam that lands in every wallet.
  */
-export async function tokenUsdPrices(
-  ctx: Pick<ChainCtx, 'dexKey'>,
-  addresses: string[],
-  { minLiqUsd = 0, timeoutMs = 15_000 } = {},
-): Promise<Map<string, number>> {
+export async function tokenUsdPrices(ctx: ChainCtx, addresses: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   const uniq = [...new Set(addresses.map((a) => a.toLowerCase()))];
   for (let i = 0; i < uniq.length; i += 30) {
     const batch = uniq.slice(i, i + 30);
-    const j = await fetch(`${DEXSCREENER_TOKENS}/${batch.join(',')}`, { signal: AbortSignal.timeout(timeoutMs) })
+    const j = await fetch(`${DEXSCREENER_TOKENS}/${batch.join(',')}`, { signal: AbortSignal.timeout(15_000) })
       .then((r) => (r.ok ? r.json() : null))
       .catch(() => null);
     const deepest = new Map<string, number>();
@@ -268,7 +495,7 @@ export async function tokenUsdPrices(
       const ca = String(p?.baseToken?.address ?? '').toLowerCase();
       const px = Number(p?.priceUsd ?? 0);
       const liq = Number(p?.liquidity?.usd ?? 0);
-      if (!ca || !(px > 0) || liq < minLiqUsd) continue;
+      if (!ca || !(px > 0)) continue;
       if (liq >= (deepest.get(ca) ?? -1)) {
         deepest.set(ca, liq);
         out.set(ca, px);
@@ -314,7 +541,7 @@ async function dexPairs(ctx: ChainCtx, tokenAddress: string): Promise<DexPair[]>
 }
 
 /**
- * v4 pools discovered through DexScreener, for the ones the Uniswap gateway does not index.
+ * v4 pools discovered through DexScreener, for chains the Uniswap gateway does not index.
  *
  * DexScreener lists a v4 pool by its POOL ID, which is keccak(abi.encode(PoolKey)) -- an
  * identifier, not an address, and not invertible. But the key has only two unknowns once
@@ -324,6 +551,9 @@ async function dexPairs(ctx: ChainCtx, tokenAddress: string): Promise<DexPair[]>
  *
  * It only works for pools with NO hook: a hook address is 160 bits and cannot be guessed.
  * That costs nothing here, because hooked pools are skipped anyway.
+ *
+ * Found on Arc, 17 Sep 2026: a token whose liquidity sat in v4 showed ONE dust v3 pool in
+ * /add while a $52k v4 pool with $974k daily volume was invisible to every source.
  */
 const V4_FEE_TIERS = [100, 500, 2500, 3000, 4000, 5000, 10000, 20000, 30000, 50000, 100000];
 /** The spacings Uniswap's own deployments pair with those fees, plus the fee/50 rule. */
@@ -418,7 +648,7 @@ export const aprOf = (vol24h: number, fee: number, tvl: number): number | null =
   tvl >= MIN_TVL_FOR_APR && vol24h > 0 ? ((vol24h * (fee / 1e6) * 365) / tvl) * 100 : null;
 
 /**
- * The v3 pools for one token.
+ * Pools for one token on a chain with no Uniswap gateway.
  *
  * The PRIMARY source is the on-chain factory (getPool per base, per fee tier), not
  * DexScreener: it demonstrably returns valid v3 pairs with `liquidity: undefined` (the
@@ -486,8 +716,8 @@ async function poolsForTokenDex(ctx: ChainCtx, token: string): Promise<TokenPool
   return out;
 }
 
-/** The chain's top pools by APR via DexScreener: the deepest pair for each base asset. */
-export async function fetchTopPools(ctx: ChainCtx = getChain(), limit = 5): Promise<ExplorePool[]> {
+/** A chain's top pools by APR via DexScreener: the deepest pair for each base asset. */
+async function fetchTopPoolsDex(ctx: ChainCtx, limit: number): Promise<ExplorePool[]> {
   const lists = await Promise.all(ctx.bases.map((b) => dexPairs(ctx, b.address).catch(() => [])));
   const seen = new Set<string>();
   const cand = lists
@@ -512,7 +742,7 @@ export async function fetchTopPools(ctx: ChainCtx = getChain(), limit = 5): Prom
       const bothBase = !!b0 && !!b1;
       const otherAddr = bothBase ? undefined : b0 ? v.token1 : v.token0;
       const symOf = (a: string) => p.symByAddr[a.toLowerCase()] ?? '?';
-      // The base goes LAST so it reads "TOKEN/BASE".
+      // The base goes LAST so it reads "TOKEN/BASE", just as the gateway path does.
       const pair = bothBase
         ? `${symOf(v.token0)}/${symOf(v.token1)}`
         : b0

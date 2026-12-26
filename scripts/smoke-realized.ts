@@ -7,8 +7,7 @@ import { CHAINS } from '../src/chains.js';
  * HyperEVM trade was recorded as 'ETH' and merged into the ETH book of other chains
  * -- two different assets summed into one figure.
  */
-// Trades closed on chains the bot has since dropped stay in the history, in their own unit.
-assert.equal(journal.unitOf('hyperevm', 'weth'), 'HYPE');
+assert.equal(journal.unitOf('hyperevm', 'weth'), CHAINS.hyperevm!.nativeSymbol);
 assert.equal(journal.unitOf('bsc', 'weth'), 'BNB');
 assert.equal(journal.unitOf('robinhood', 'weth'), 'ETH');
 assert.equal(journal.unitOf('base', 'weth'), 'ETH');

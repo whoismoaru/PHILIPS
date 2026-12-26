@@ -1,12 +1,12 @@
-import './commands/retiredButtons.js'; // first: its handlers must run before every other button
-import { FlowMap, bindButtons, endWhenFlowOpens, oncePerTap } from './flows.js'; // second: it checks the buttons all the others handle
 import { Markup, Input } from 'telegraf';
 import {
   bot,
   html,
-  CAPS,
-  overCap,
+  capLabelFor,
+  maxEth,
+  maxStable,
   sleep,
+  settled,
   isGoneErr,
   isStaleFlow,
   parseAmt,
@@ -21,16 +21,14 @@ import {
   startCard,
 } from './core.js';
 import { renderProfitCard } from './card.js';
-import { chainOf } from './retiredChains.js';
+import { onchainV4Pools } from './onchainPools.js';
 import { isSolAddress } from './solana/addr.js';
 import { solTokenView } from './solana/pools.js';
-import { solPositions, mintDecimals, type SolPosition, type SolRead } from './solana/positions.js';
-import { mintRisk } from './solana/mintSafety.js';
+import { solPositions, mintDecimals, type SolPosition } from './solana/positions.js';
 import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
-import { mayLand } from './solana/land.js';
-import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
+import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT } from './tradeLimit.js';
 import { USDC as SOL_USDC } from './solana/bases.js';
 import * as solStore from './solana/store.js';
 import * as limits from './limits.js';
@@ -48,7 +46,7 @@ import * as solWallet from './solana/walletStore.js';
 import { message } from 'telegraf/filters';
 import { ethers } from 'ethers';
 import { config, EXIT_CONFIG } from './config.js';
-import { ERC20_ABI } from './chain.js';
+import { ERC20_ABI, EXPLORER_HEADERS, answered, tokenMoved, type Receipts } from './chain.js';
 import { retryOnce } from './retry.js';
 import * as walletStore from './walletStore.js';
 import {
@@ -73,15 +71,13 @@ import {
   loadPool,
 } from './uniswap.js';
 import { tickAtRatio } from './lpmath.js';
-import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closeV4, stuckTokenOf, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, openPositionV4, planLadderV4, openLadderV4, v4BaseSymbol, v4BaseDecimals, currentTickV4, resolvePoolKeyV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
+import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closePositionV4, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, v4ListDegraded, openPositionV4, planLadderV4, openLadderV4, closeLadderV4, V4_UNPROTECTED_NOTE, v4BaseSymbol, v4BaseDecimals, currentTickV4, getPoolKeyV4, resolvePoolKeyV4, poolHealthV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
-import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd } from './screening.js';
-import { NATIVE } from './relay.js';
-import { cashOut, onceSold, sellLeftover, type CashOut } from './cashOut.js';
+import { screenToken, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
+import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount, NATIVE, SLIP_MAX_PCT } from './relay.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
-import { cutOff, finish, inBackground, stopping, told } from './running.js';
 import * as journal from './journal.js';
 import * as msg from './messages.js';
 import { gmgnTokenStats } from './gmgn.js';
@@ -104,6 +100,7 @@ import './commands/unwrap.js';
 import './commands/gas.js';
 import './commands/send.js';
 import { handlePctReply } from './commands/wallet.js';
+import { handleBridgeAmount } from './commands/bridge.js';
 import { handleSolBridgeAmount } from './commands/bridgeSol.js';
 import { handleSendAddress, handleSendAmount, sendWantsAddress } from './commands/send.js';
 import {
@@ -117,7 +114,6 @@ import {
   detectBase,
   isStableBase,
   baseSymbolOf,
-  DEFAULT_CHAIN,
   type ChainCtx,
   type BaseKind,
   type BaseAsset,
@@ -126,9 +122,7 @@ import {
   pairLabel,
   EXPLORER_TX,
 } from './chains.js';
-import { held, type SwapResult } from './spendOnce.js';
-import { previewSwapOut, swapBest, swapImpactPct } from './swapRoute.js';
-import { MIN_POOL_TVL_USD, v4PoolProblem } from './poolCheck.js';
+import { swapExactInBest, previewSwapOut } from './swapRoute.js';
 
 // The position has been burned or no longer exists on chain (the NFT is gone).
 
@@ -148,6 +142,8 @@ import { MIN_POOL_TVL_USD, v4PoolProblem } from './poolCheck.js';
  * '1e-9' and over-precise decimals through, and parseUnits then throws OUTSIDE the try
  * (a raw ERROR card). Excess decimals are TRUNCATED, never rounded up.
  */
+// How many times a cash-out swap may repeat until the token balance is really zero.
+const MAX_CLOSE_SWEEP = 4;
 /** Max token holdings shown in /portfolio (after filtering to balance > 0). */
 const SELL_HOLDINGS_CAP = 12; // the most tokens the /sell list will show
 /**
@@ -167,6 +163,85 @@ const HOLDINGS_CAND_MAX = 20;
 
 /** The last tx hash written into a step's notes ("... (tx 0xabc…)"). */
 const lastTx = (notes: string[]): string | undefined => notes.join(' ').match(/0x[0-9a-fA-F]{64}/g)?.pop();
+
+/**
+ * Sell the tokens a close returned, trying again while a swap fails and some are left. Never the
+ * owner's own tokens of the same coin: neither those held before (`keepFloor`) nor any that
+ * arrive while this runs (`returned` is all it may sell).
+ */
+async function sweepTokenToBase(
+  otherAddr: string,
+  otherC: ethers.Contract,
+  base: BaseAsset,
+  cc: ChainCtx,
+  notes: string[],
+  keepFloor: bigint | null, // the token balance ALREADY held before the close, a spot bag, which must never be sold; null when unreadable
+  returned: bigint, // what the withdrawal paid out, read from its own receipt
+): Promise<{ baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint }> {
+  const floor = keepFloor ?? 0n;
+  let baseOut = 0n;
+  const txHashes: string[] = [];
+  let prev = -1n;
+  // Counted down as swaps succeed, not re-read: right after one, a node a block behind still
+  // shows the tokens it sold.
+  let left = returned;
+  for (let attempt = 1; left > 0n && attempt <= MAX_CLOSE_SWEEP; attempt++) {
+    const total: bigint = await answered(() => otherC.balanceOf(cc.wallet.address));
+    // Sell ONLY what this position produced, on top of any bag already held.
+    const above = total > floor ? total - floor : 0n;
+    const bal = above < left ? above : left;
+    if (bal === 0n) break;
+    if (bal === prev) {
+      notes.push(`${bal} token units left and not decreasing. Swap stopped (needs a manual sweep).`);
+      break;
+    }
+    prev = bal;
+    const earlierTx = txHashes.length;
+    try {
+      if (isStableBase(base.kind)) {
+        // A stablecoin base (USDG/USDT): swap token -> base (the generic function takes base.address).
+        const r = await swapTokenToUsdgRobust(otherAddr, bal, base.address, cc);
+        baseOut += r.outWei;
+        txHashes.push(...r.txHashes);
+        notes.push(`Swap ${attempt}: token → ${base.symbol} via ${r.route}`);
+      } else {
+        const r = await swapTokenToEthRobust(otherAddr, bal, cc);
+        baseOut += r.outEthWei;
+        txHashes.push(...r.txHashes);
+        notes.push(`Swap ${attempt}: token → ETH via ${r.route}`);
+      }
+      left -= await soldAmount(otherAddr, bal, txHashes.slice(earlierTx), cc);
+    } catch (e) {
+      notes.push(`Swap attempt ${attempt} failed: ${(e as Error).message.slice(0, 140)}`);
+      // ORPHAN GUARD: a swap error is sometimes FALSE — the tx (on a nonce clash, say)
+      // was quietly sent and lands a few blocks later (the LIGER #774283 case: the
+      // token sold but the bot believed it had failed, so PnL came out wrong). Do not
+      // give up immediately: wait and check whether the token actually LEFT the
+      // wallet. If the balance fell the swap really did run, so continue the loop and
+      // let the remainder and proceeds be read; if not, it genuinely failed, so stop.
+      let landed = false;
+      for (let probe = 0; probe < 4; probe++) {
+        await sleep(4000);
+        const nowBal: bigint = await answered(() => otherC.balanceOf(cc.wallet.address));
+        if (total - nowBal >= (bal * 9n) / 10n) {
+          landed = true;
+          left -= bal;
+          notes.push(`↳ but the token left the wallet: the swap actually landed (orphaned tx). Recounting.`);
+          break;
+        }
+      }
+      if (landed) continue; // the token moved, so measure again on the next pass
+      break;
+    }
+    await settled(cc, txHashes[txHashes.length - 1]); // the RPC must see the swap before the balance re-check, and before the next close
+  }
+  // The balance has the last word only on tokens a pass has seen: with every read from before the
+  // withdrawal (`prev` untouched), or none at all, what is left stays left.
+  const end: bigint | null = left > 0n && prev >= 0n ? await answered(() => otherC.balanceOf(cc.wallet.address)).catch(() => null) : null;
+  const shown = end === null ? left : end > floor ? end - floor : 0n;
+  const leftoverWei = shown < left ? shown : left;
+  return { baseOut, txHashes, leftover: leftoverWei > 0n, leftoverWei };
+}
 
 /**
  * Gas pre-flight for an N-leg ladder: make sure the native balance covers gas (plus
@@ -189,9 +264,9 @@ async function ensureGasForLegs(cc: ChainCtx, legs: number, nativeValueWei: bigi
 }
 
 /** Estimated network cost plus what is needed to open an LP, base-aware.
- *  BNB: both the deposit (the wrap) and gas come from the native balance. USDT: the deposit
- *  comes from the USDT balance (which must be held, as it cannot be wrapped) and gas from
- *  the native balance separately. */
+ *  WETH: both the deposit (the wrap) and gas come from native ETH. USDG: the deposit
+ *  comes from the USDG balance (which must be held, as it cannot be wrapped) and gas
+ *  from native ETH separately. */
 async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAsset, depositAmount: string) {
   const depositWei = ethers.parseUnits(depositAmount, base.decimals);
   const [feeData, nativeBal] = await Promise.all([
@@ -208,9 +283,9 @@ async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAss
     const shortWei = totalWei > nativeBal ? totalWei - nativeBal : 0n;
     return {
       gasEth: msg.fmtEth(gasWei),
-      needLabel: `${msg.fmtEth(totalWei)} ${cc.nativeSymbol}`,
-      balanceLabel: `${msg.fmtEth(nativeBal)} ${cc.nativeSymbol}`,
-      shortLabel: shortWei > 0n ? `${msg.fmtEth(shortWei)} ${cc.nativeSymbol}` : null,
+      needLabel: `${msg.fmtEth(totalWei)} ETH`,
+      balanceLabel: `${msg.fmtEth(nativeBal)} ETH`,
+      shortLabel: shortWei > 0n ? `${msg.fmtEth(shortWei)} ETH` : null,
     };
   }
   const erc = new ethers.Contract(base.address, ERC20_ABI, cc.provider);
@@ -219,11 +294,11 @@ async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAss
   const shortGas = gasWei > nativeBal ? gasWei - nativeBal : 0n;
   const shorts: string[] = [];
   if (shortBase > 0n) shorts.push(`${ethers.formatUnits(shortBase, base.decimals)} ${base.symbol}`);
-  if (shortGas > 0n) shorts.push(`${msg.fmtEth(shortGas)} ${cc.nativeSymbol} (gas)`);
+  if (shortGas > 0n) shorts.push(`${msg.fmtEth(shortGas)} ETH (gas)`);
   return {
     gasEth: msg.fmtEth(gasWei),
     needLabel: `${depositAmount} ${base.symbol} + gas`,
-    balanceLabel: `${ethers.formatUnits(bal, base.decimals)} ${base.symbol} · ${msg.fmtEth(nativeBal)} ${cc.nativeSymbol}`,
+    balanceLabel: `${ethers.formatUnits(bal, base.decimals)} ${base.symbol} · ${msg.fmtEth(nativeBal)} ETH`,
     shortLabel: shorts.length ? shorts.join(' + ') : null,
   };
 }
@@ -236,7 +311,7 @@ type AddFlow = {
   screenFailed?: boolean; // a screening ERROR, not a DANGER verdict: the token is simply unverified
   pools: explore.TokenPool[]; // a mirror of app.uniswap.org (v3 and v4), ordered by TVL
   selected?: explore.TokenPool; // the pool the user picked
-  base?: BaseKind; // pasangan pool terpilih (weth | usdt)
+  base?: BaseKind; // pasangan pool terpilih (weth | usdg)
   fee?: number;
   tokenDec?: number; // desimal token (sisi token)
   /** Always 'base' since 16 Sep 2026. Kept so the amount step can tell a configured flow
@@ -254,7 +329,7 @@ type AddFlow = {
   limitTick?: number;
   startedAt: number; // epoch ms, for session expiry, so a stale number is never consumed
 };
-const flows = new FlowMap<AddFlow>(/^(?:pick|rng|shape|leg|amt|addamt):|^(?:addok|pool:refresh|back:(?:pool|range|shape|legs|amount))$/, 'Expired. Paste the CA again.');
+const flows = new Map<number, AddFlow>();
 
 /**
  * Drop EVERY half-finished flow belonging to a user. The text handler picks its
@@ -269,23 +344,15 @@ const flows = new FlowMap<AddFlow>(/^(?:pick|rng|shape|leg|amt|addamt):|^(?:addo
  */
 type Hub = { ca: string; chainKey: string; text: string; kb: any; sym: string; dec: number; screenText: string; bahaya: boolean; reasons: string[]; failed: boolean; pools?: explore.TokenPool[] };
 const hubs = new Map<number, Hub>();
-bindButtons(/^(?:hp|qba|qbp):|^hub:back$/, 'Expired. Paste the CA again.', (uid) => hubs.get(uid));
 
-/**
- * The answer of every buy and LP button for a token the screening judged dangerous. A card and
- * not a toast: a limit order reads the last card back to say why it did not open.
- */
-const refuseRisky = (ctx: any, reasons: string[] = []): Promise<unknown> => ctx.reply(msg.msgHighRiskBlocked(reasons), html);
-
-/** The pool list a token's card and its screening share: GeckoTerminal's, or Krystal's when that does not answer. Null when neither did. */
-const poolsOr = async (gecko: Promise<explore.TokenPool[] | null>, krystalToo: () => Promise<explore.TokenPool[]>): Promise<explore.TokenPool[] | null> => {
-  const g = await gecko.catch(() => null);
-  if (g) return g;
-  const k = await krystalToo().catch(() => []);
-  return k.length ? k : null;
-};
-
-registerFlowReset((uid) => void hubs.delete(uid));
+// Every piece of per-user state is registered with the central cleaner. The text
+// handler picks its destination by static priority, so a stale flow can swallow an
+// amount typed for a new one (a leftover /buy catching the /add_lp wizard's amount).
+registerFlowReset((uid) => {
+  flows.delete(uid);
+  tswapFlows.delete(uid);
+  hubs.delete(uid);
+});
 // Wizard and swap sessions expire: if a user walks away and types some other number
 // much later, it must not be eaten by a stale flow. 15 minutes.
 
@@ -333,7 +400,7 @@ const NEEDS_WALLET = /^\/(add_lp|stop|claim_fees|buy|sell|swap|unwrap|bridge|sen
 // typing /buy, or an old start card left in the chat becomes a way around the guard
 // after the wallet is disconnected.
 const NEEDS_WALLET_CB =
-  /^(addok|tswapok|qba:|qbp:|close:|closev4go:|heldsell:|claim:|rmok:|unwrap:go|br:go|sndgo|cmd:(stop|claim_fees|buy|sell|swap|unwrap|bridge|send|withdraw)$)/;
+  /^(addok|tswapok|qba:|qbp:|close:|closev4go:|claim:|rmok:|unwrap:go|br:go|sndgo|cmd:(stop|claim_fees|buy|sell|swap|unwrap|bridge|send|withdraw)$)/;
 bot.use((ctx: any, next: any) => {
   const t = ctx.message?.text ?? '';
   const cb = ctx.callbackQuery?.data ?? '';
@@ -382,7 +449,7 @@ async function syncOnChainPositions(cc: ChainCtx = getChain()): Promise<{ import
   }
   // (2) Tracked positions on this chain that no longer exist on chain become 'gone'.
   for (const rec of store.active()) {
-    if (chainOf(rec) !== cc.key) continue;
+    if ((rec.chain ?? cc.key) !== cc.key) continue;
     if (!onchainIds.has(rec.tokenId)) {
       finalizeClose(rec.tokenId, { reason: 'gone' });
       gone++;
@@ -510,19 +577,16 @@ bot.action('history', async (ctx) => {
  */
 bot.action('closeall_confirm', async (ctx: any) => {
   await ctx.answerCbQuery();
-  // Closing one leg of a ladder closes all of it, so only the first leg of each is listed.
-  const ladders = new Set<string>();
-  const first = (groupId?: string): boolean => !groupId || (!ladders.has(groupId) && !!ladders.add(groupId));
-  const v3 = store.active().filter((r) => first(r.groupId));
-  const v4: string[] = [];
+  const v3 = store.active();
+  const v4: Array<{ id: string; chain: ChainCtx }> = [];
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
-    for (const p of await listPositionsV4(c).catch(() => [])) if (first(v4store.getV4(p.tokenId)?.groupId)) v4.push(p.tokenId);
+    for (const p of await listPositionsV4(c).catch(() => [])) v4.push({ id: p.tokenId, chain: c });
   }
   // Solana DLMM too: "Close All" that leaves a chain open is not close all.
-  const { rows: sol, unread } = await solanaRows();
-  collapseLadderRows(sol); // the same for its ladders
+  const sol = await solanaRows().catch(() => [] as PosRow[]);
+  collapseLadderRows(sol); // a ladder closes as one: every leg in a single run
   const total = v3.length + v4.length + sol.length;
-  if (total === 0) return ctx.reply(msg.msgNoActiveToStop(unread), html);
+  if (total === 0) return ctx.reply(msg.msgNoActiveToStop(), html);
 
   const prog = await ctx.reply(msg.msgProgress(`closing ${total} position${total === 1 ? '' : 's'}…`), html);
   const edit = (t: string) => ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, t, html).catch(() => {});
@@ -539,18 +603,18 @@ bot.action('closeall_confirm', async (ctx: any) => {
   };
   for (const rec of v3) {
     try {
-      if (await execCloseV3(shim(rec.tokenId))) done++;
-      else failed.push(`#${rec.tokenId}: see its card above`);
+      await execCloseV3(shim(rec.tokenId));
+      done++;
     } catch (e) {
       failed.push(`#${rec.tokenId}: ${(e as Error).message.slice(0, 60)}`);
     }
   }
-  for (const id of v4) {
+  for (const p of v4) {
     try {
-      if (await execCloseV4(shim(id))) done++;
-      else failed.push(`#${id}: see its card above`);
+      await execCloseV4(shim(p.id));
+      done++;
     } catch (e) {
-      failed.push(`#${id}: ${(e as Error).message.slice(0, 60)}`);
+      failed.push(`#${p.id}: ${(e as Error).message.slice(0, 60)}`);
     }
   }
   // Each Solana close sends its own closed card and PnL image, like its button does.
@@ -559,7 +623,7 @@ bot.action('closeall_confirm', async (ctx: any) => {
     if (ok) done++;
     else failed.push(`#${r.id}: see its card above`);
   }
-  await edit(msg.msgCloseAllDone(done, total, failed, unread));
+  await edit(msg.msgCloseAllDone(done, total, failed));
 });
 bot.action('help', async (ctx) => {
   await ctx.answerCbQuery();
@@ -592,7 +656,9 @@ async function renderStatus(ctx: any, edit: boolean) {
         const rcc = ctxOf(rec);
         const d = await getPositionDetail(rec.tokenId, rcc);
         const v = Number(ethers.formatUnits(d.valueBaseWei + d.feesBaseWei, d.baseDecimals));
-        // The native price comes from THAT POSITION'S chain: BNB priced by WBNB.
+        // The native price comes from THAT POSITION'S chain: BNB priced by WBNB, HYPE by
+        // WHYPE. Multiplying everything by the main chain's ETH price once inflated
+        // HyperEVM LP value 30-fold.
         return baseToUsd(d.baseKind, v, rcc);
       } catch {
         return undefined;
@@ -609,18 +675,24 @@ async function renderStatus(ctx: any, edit: boolean) {
           .map((h) => ({ symbol: h.symbol, amount: h.amountNum, usd: h.usd }));
       }),
     );
-    const solAddr = solOn() ? solWallet.address() : null;
+    const solAddr = solWallet.address();
     // Solana LP too: its value and count used to be left out, so the card read "0
     // positions" with a DLMM position open.
-    const solLpP = solAddr ? solPositions(solAddr).catch(() => null) : null;
-    const solP = solAddr ? solHoldings(solAddr).catch(() => null) : null;
+    const solLpP = solAddr && config.solana.enabled && !chainToggle.isOff('solana') ? solPositions(solAddr).catch(() => []) : Promise.resolve([]);
+    const solP = solAddr && config.solana.enabled && !chainToggle.isOff('solana') ? solHoldings(solAddr).catch(() => null) : Promise.resolve(null);
     const [chains] = await Promise.all([
       // Native balances on EVERY chain (in parallel; a failed chain gives amount '?' and null usd).
       Promise.all(
         Object.values(CHAINS).map(async (c) => {
+          // A stablecoin base is read ON ITS OWN CHAIN: USDG belongs to Robinhood, USDT
+          // to BSC. A standalone "USDG" row used to hide which chain it was on.
           const stables: Array<{ symbol: string; amount: string; usd: number | null }> = [];
           for (const b of basesFor(c)) {
             if (!isStableBase(b.kind)) continue;
+            // On a chain with no wrapped native, the native asset IS this stablecoin -- Arc
+            // pays gas in USDC and exposes the same balance through an ERC-20. Listing both
+            // would print the holding twice and DOUBLE the chain's value on the card.
+            if (!c.hasWethBase) continue;
             try {
               const erc = new ethers.Contract(b.address, ERC20_ABI, c.provider);
               const raw: bigint = await erc.balanceOf(c.wallet.address);
@@ -635,14 +707,17 @@ async function renderStatus(ctx: any, edit: boolean) {
             const amt = Number(ethers.formatEther(b));
             // The native price comes from THAT chain's own wrapped native: BNB priced
             // with WBNB, not with ETH. Unreadable gives null ("$?") and is not summed.
-            const px = await getEthUsd(c.wethAddress, c).catch(() => null);
+            // A stablecoin-gas chain needs no price lookup: its native asset is the dollar.
+            const px = c.hasWethBase ? await getEthUsd(c.wethAddress, c).catch(() => null) : 1;
             const usd = px !== null ? amt * px : amt === 0 ? 0 : null;
+            // …and it reads to 2 decimals like money, not to 4 like a coin balance.
             // Plain, NOT localised: the card filters chains with Number(amount), and
-            // "8,29" parses as NaN -- the row would vanish.
-            const amount = amt.toFixed(4);
-            return { label: c.label, amount, symbol: c.nativeSymbol, usd, stables };
+            // "8,29" parses as NaN -- the row would vanish. Two decimals for a dollar-gas
+            // chain, four for a coin.
+            const amount = c.hasWethBase ? amt.toFixed(4) : amt.toFixed(2);
+            return { label: c.label, amount, symbol: c.nativeSymbol, usd, stables, stableNative: !c.hasWethBase };
           } catch {
-            return { label: c.label, amount: '?', symbol: c.nativeSymbol, usd: null, stables };
+            return { label: c.label, amount: '?', symbol: c.nativeSymbol, usd: null, stables, stableNative: !c.hasWethBase };
           }
         }),
       ),
@@ -665,13 +740,13 @@ async function renderStatus(ctx: any, edit: boolean) {
         const px = pxOf.get(pcc.key) ?? null;
         return p.base === 'USDG' ? v : px !== null ? v * px : null;
       });
-      const solLp = (await solLpP)?.list ?? [];
+      const solLp = await solLpP;
       const solPx = solLp.length ? await solUsd().catch(() => null) : null;
       const solVals = solLp.map((p) => {
         const v = p.valueBase + p.feeBase;
         return p.base?.symbol === 'USDC' ? v : solPx !== null ? v * solPx : null;
       });
-      lpCount = vals.length + v4.length + solLp.length + ((await solLpP)?.missing.length ?? 0);
+      lpCount = vals.length + v4.length + solLp.length;
       const all = [...vals, ...v4Vals, ...solVals];
       lpFailed = all.filter((v) => v === undefined).length;
       const known = all.filter((v): v is number => typeof v === 'number');
@@ -694,7 +769,6 @@ async function renderStatus(ctx: any, edit: boolean) {
       positions: lpCount,
       chains: chains.map((c, i) => ({ ...c, tokens: tokenLists[i] })),
       sol: solList,
-      solUnread: !!solAddr && (!solList || (await solLpP)?.missing.length !== 0),
       totalUsd,
       lpUsd,
       lpFailed,
@@ -731,14 +805,14 @@ bot.action('refresh:status', async (ctx) => {
   }
 });
 
-/** A base value (float) to USD. BNB: x its price (may be null). USDT: 1:1 with the dollar. */
+/** A base value (float) to USD. WETH: x ethUsd (may be null). USDG: 1:1 with the dollar. */
 async function baseToUsd(baseKind: BaseKind, amountFloat: number, cc: ChainCtx): Promise<number | null> {
-  if (isStableBase(baseKind)) return amountFloat; // USDT ≈ $1
+  if (isStableBase(baseKind)) return amountFloat; // USDG/USDT ≈ $1
   const eu = await getEthUsd(cc.wethAddress, cc);
   return eu !== null ? amountFloat * eu : null;
 }
 
-/** A position's PnL text, base-aware: BNB converts through its price, USDT is 1:1. */
+/** A position's PnL text, base-aware: WETH converts through ethUsd, USDG is 1:1. */
 async function positionPnlText(
   rec: store.PosRecord | undefined,
   d: PositionDetail,
@@ -1006,6 +1080,7 @@ async function buildPositionCard(
     baseSymbol: d.baseSymbol,
     side: rec.side === 'token' ? undefined : rec.side, // an older token-side record still reads
     converted: !d.inRange && d.side === 'below',
+    feeIsTickSpacing: cc.slipstream,
     ladder,
   });
   const extra = {
@@ -1019,6 +1094,7 @@ async function buildPositionCard(
       // and withdraw. `stop:` (which asks first) stays registered for older cards.
       [Markup.button.callback('⛔ Close Position', `close:${rec.tokenId}`)],
       [Markup.button.callback('🎯 Take Profit', `tp:v3:${rec.tokenId}`)],
+      [Markup.button.callback('🛡️ Stop Loss', `sl:v3:${rec.tokenId}`)],
       [Markup.button.callback('⬅️ Positions', 'positions')],
     ]),
   };
@@ -1073,12 +1149,13 @@ async function renderPositionDetail(ctx: any, rec: store.PosRecord, edit: boolea
 
 /**
  * Close a position: write its history to the JOURNAL (a separate file), then remove it
- * from the live store. That keeps /positions clean (live only) while the history lives in
- * /history. Tokens that could not be sold are on a list of their own (cashOut.ts).
+ * from the live store. The exception: when leftover tokens failed to swap (`keep`), the
+ * record is held as STOPPED so the monitor's sweep can recover them. That keeps
+ * /positions clean (live only) while the history lives in /history.
  */
 function finalizeClose(
   tokenId: string,
-  opts: { resultEthWei?: bigint; reason: journal.JournalEntry['reason']; groupId?: string },
+  opts: { resultEthWei?: bigint; reason: journal.JournalEntry['reason']; keep?: boolean; leftoverWei?: bigint; groupId?: string },
 ) {
   // A position being closed through the manual path: only that path ('cashed') may
   // journal it, because it holds the result figure. A render or sync that happens to
@@ -1099,7 +1176,18 @@ function finalizeClose(
   // Journal exactly once, on the transition out of ACTIVE, to avoid a duplicate when
   // the close button is tapped again on an already-closed position.
   if (rec && rec.status === 'ACTIVE') journal.recordClose(rec, opts);
-  store.remove(tokenId);
+  // `heldWei` on a position that is simply gone: the bot was closing it and lost track, so its
+  // tokens are still unsold.
+  if (opts.keep || (opts.reason === 'gone' && (rec?.heldWei !== undefined || rec?.leftoverWei))) {
+    store.update(tokenId, {
+      status: 'STOPPED',
+      stoppedAt: Date.now(),
+      ...(opts.resultEthWei !== undefined ? { resultEthWei: opts.resultEthWei.toString() } : {}),
+      ...(opts.leftoverWei !== undefined ? { leftoverWei: opts.leftoverWei.toString() } : {}),
+    });
+  } else {
+    store.remove(tokenId);
+  }
 }
 
 /**
@@ -1132,6 +1220,12 @@ async function adoptStrayV4(
 }
 
 /** The detail card for one v4 position (value + range% + PnL when bot-managed), plus buttons. */
+/**
+ * The BaseKind for a v4 position on this chain. `'USDG'` inside the v4 module means
+ * "this chain's stablecoin base", not the USDG token literally — on BSC it is USDT.
+ * Mapping it rigidly to 'usdg' gets the decimals and symbol wrong the moment v4 is
+ * enabled on another chain.
+ */
 /** The v4 base asset's address on this chain, used to quote the token side. */
 function baseAddrOf(cc: ChainCtx, base: 'ETH' | 'USDG' | null): string | null {
   if (base === 'ETH') return cc.wethAddress;
@@ -1139,9 +1233,9 @@ function baseAddrOf(cc: ChainCtx, base: 'ETH' | 'USDG' | null): string | null {
   return cc.bases.find((b) => isStableBase(b.kind))?.address ?? null;
 }
 
-/** The BaseKind for a v4 position. 'USDG' in the v4 module means "the chain's stablecoin". */
-function v4Kind(base: 'ETH' | 'USDG' | null): BaseKind {
-  return base === 'USDG' ? 'usdt' : 'weth';
+function v4Kind(cc: ChainCtx, base: 'ETH' | 'USDG' | null): store.PosRecord['baseKind'] {
+  if (base !== 'USDG') return 'weth';
+  return (cc.bases.find((b) => isStableBase(b.kind))?.kind ?? 'usdg') as store.PosRecord['baseKind'];
 }
 
 async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain()): Promise<{ text: string; extra: Record<string, unknown> }> {
@@ -1157,13 +1251,13 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
     const f = Number(ethers.formatUnits(p.feesBaseWei, fd));
     const ent = tracked0 ? Number(ethers.formatUnits(BigInt(tracked0.entryBaseWei), fd)) : 0;
     const pct = ent > 0 ? ` (+${((f / ent) * 100).toFixed(1)}% of capital)` : '';
-    feesLabel = `${f.toFixed(p.base === 'USDG' ? 2 : 5)} ${v4BaseSymbol(cc, p.base)}${pct}`;
+    feesLabel = `${f.toFixed(fd >= 18 ? 5 : 2)} ${p.base ?? ''}${pct}`;
   }
   if (p.valueBaseWei !== null && p.base === 'ETH') {
     const eth = Number(ethers.formatEther(p.valueBaseWei + (p.feesBaseWei ?? 0n)));
-    valueLabel = ethUsdV4 !== null ? `${msg.usdPlain(eth * ethUsdV4)}  (${eth.toFixed(5)} ${cc.nativeSymbol})` : `${eth.toFixed(5)} ${cc.nativeSymbol}`;
+    valueLabel = ethUsdV4 !== null ? `${msg.usdPlain(eth * ethUsdV4)}  (${eth.toFixed(5)} ETH)` : `${eth.toFixed(5)} ETH`;
   } else if (p.valueBaseWei !== null && p.base === 'USDG') {
-    valueLabel = `${Number(ethers.formatUnits(p.valueBaseWei + (p.feesBaseWei ?? 0n), dec)).toFixed(2)} ${v4BaseSymbol(cc, p.base)}`;
+    valueLabel = `${Number(ethers.formatUnits(p.valueBaseWei + (p.feesBaseWei ?? 0n), 6)).toFixed(2)} USDG`;
   }
   const tracked = tracked0;
   // Range % is PINNED to the ENTRY tick when one is stored, so the number stays still
@@ -1209,7 +1303,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
       pnlText =
         p.base === 'ETH' && ethUsdV4 !== null
           ? `${msg.usdSigned(pnlF * ethUsdV4)} (${msg.fmtPct(pct)})`
-          : `${pnlF >= 0 ? '+' : ''}${pnlF.toFixed(p.base === 'USDG' ? 2 : 5)} ${v4BaseSymbol(cc, p.base)} (${msg.fmtPct(pct)})`;
+          : `${pnlF >= 0 ? '+' : ''}${pnlF.toFixed(dec >= 18 ? 5 : 2)} ${p.base} (${msg.fmtPct(pct)})`;
     }
   }
   // Dying-pool guard: compare the token price according to THIS pool's slot0 with the
@@ -1226,9 +1320,12 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
   let mcMarket: number | null = null;
   {
     const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
+    // The chain's stable, whichever it is: USDG on Robinhood, USDT on BSC. Reading
+    // cc.usdgAddress alone made a BSC v4 position look as though it had no base side, so
+    // the token was mis-picked and its market cap came back null.
     const stB = stableOf(cc);
-    const isStable = (a: string) => !!stB && a.toLowerCase() === stB.addr.toLowerCase();
-    const tokenAddr = [p.poolKey.currency0, p.poolKey.currency1].find((a) => !isEth(a) && !isStable(a));
+    const isUsdg = (a: string) => !!stB && a.toLowerCase() === stB.addr.toLowerCase();
+    const tokenAddr = [p.poolKey.currency0, p.poolKey.currency1].find((a) => !isEth(a) && !isUsdg(a));
     const mcNow = tokenAddr ? await explore.tokenMarketCap(cc, tokenAddr).catch(() => null) : null;
     mcMarket = mcNow;
     // RECOVER a missing entry market cap, exactly rather than by guessing.
@@ -1269,7 +1366,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
     }
   }
   // Dying-pool guard: compare the pool's mcap (the one the card uses) with the market's.
-  // Replaces the old check, which only ran for native pairs — stablecoin pairs used to pass with
+  // Replaces the old check, which only ran for ETH pairs — USDG pairs used to pass with
   // no inspection at all.
   if (mcPool !== null && mcMarket !== null && mcPool > 0 && mcMarket > 0) {
     const ratio = mcPool / mcMarket;
@@ -1392,7 +1489,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
         same(x.poolKey.hooks, p.poolKey.hooks),
     );
     if (!hit) {
-      // The Uniswap index carries v4 only partially, so a live pool can be
+      // The Uniswap index carries v4 on Robinhood only partially, so a live pool can be
       // missing from it entirely. DexScreener keys its v4 pairs by pool id, which is an
       // exact match -- without this the card read "TVL: —" on a pool holding real money.
       const dex = await explore.poolStatsV4Dex(cc, tokenAddr, poolIdV4(p.poolKey)).catch(() => null);
@@ -1475,6 +1572,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
       // Straight to the executor, as on the v3 card. `closev4:` still asks, for older cards.
       [Markup.button.callback('⛔ Close Position', `closev4go:${p.tokenId}`)],
       [Markup.button.callback('🎯 Take Profit', `tp:v4:${p.tokenId}`)],
+      [Markup.button.callback('🛡️ Stop Loss', `sl:v4:${p.tokenId}`)],
       [Markup.button.callback('⬅️ Positions', 'positions_refresh')],
     ]),
   };
@@ -1501,13 +1599,15 @@ function aprLabel(pct: number | null | undefined): string {
 }
 
 /**
- * A deposit, written the way the owner reads it: '$1.00 USDT' on a stable base, '0.0500
- * BNB' on a volatile one. The dollar sign is only honest where the unit really is a
- * dollar -- putting it in front of a BNB figure would state a price nobody quoted.
+ * A deposit, written the way the owner reads it: '$1.00 USDG' on a stable base, '0.0500
+ * WETH' on a volatile one. The dollar sign is only honest where the unit really is a
+ * dollar -- putting it in front of an ETH figure would state a price nobody quoted.
  */
 function investedLabel(amount: number, symbol: string, stable: boolean): string {
   // Precision follows what the number MEANS, not how many decimals its token happens to
-  // carry: USDT has 18 on BSC, and "$398.7457" says nothing "$398.75" does not. Dollars get 2 places; a volatile base keeps 4.
+  // carry. Keying on the token made the same dollar figure read "$197.30" on Robinhood
+  // (USDG, 6 dec) and "$398.7457" on BSC (USDT, 18 dec) -- the same card, two formats,
+  // for no reason the owner can see. Dollars get 2 places; a volatile base keeps 4.
   const n = amount.toFixed(stable ? 2 : 4);
   return stable ? `$${n} ${symbol}` : `${n} ${symbol}`;
 }
@@ -1545,7 +1645,7 @@ type PosRow = {
   inRange: boolean;
   protocol?: string | null; // 'V3' | 'V4', printed in the row header
   chain?: string | null;    // the chain label, since a list can span chains
-  wethEq: number; // the WETH equivalent for the invested total (USDT converts through the BNB price)
+  wethEq: number; // the WETH equivalent for the invested total (USDG converts through ethUsd)
   strategy?: string | null;
   baseSymbol?: string | null; // the asset deposited; the side label follows it rather than a hard-coded 'ETH'
   rangeLabel?: string | null;
@@ -1583,9 +1683,9 @@ function collapseLadderRows(rows: PosRow[]): void {
     const pct = legs.reduce((s, r) => s + (r.pnlPct ?? 0) * wOf(r), 0) / wsum;
     // The badge is its OWN field, never glued into the pair string. Appended to `pair` it
     // went through posPair(), which splits on '/' and rebuilds TOKEN/BASE: whether the
-    // badge survived depended on which side the token sorted to. Token second, it
-    // came out inside the name as "天才  ◣×3/USDT"; token first, it was dropped silently
-    // and the ladder looked like a single position.
+    // badge survived depended on which side the token sorted to. On BSC (token second) it
+    // came out inside the name as "天才  ◣×3/USDT"; on Robinhood (token first) it was
+    // dropped silently and the ladder looked like a single position.
     base.legCount = legs.length;
     base.investNum = sumInvest;
     base.investLabel = investedLabel(sumInvest, base.investUnit ?? '', !!base.investStable).trim();
@@ -1632,17 +1732,6 @@ function collapseLadderRows(rows: PosRow[]): void {
 /** Row id (the position's first 8 characters) -> the position and its pool, for the buttons. */
 const solRowRef = new Map<string, { position: string; pool: string; mint: string }>();
 
-/** Whether Solana is in use: set up in .env and not switched off in /settings. */
-const solOn = (): boolean => config.solana.enabled && !chainToggle.isOff('solana');
-
-/** The connected wallet's open Solana positions, ready for their buttons. Throws when they cannot be read. */
-async function solOpen(): Promise<SolRead> {
-  const read = await solPositions(solWallet.address() ?? '');
-  for (const p of read.list) solRowRef.set(p.position.slice(0, 8), { position: p.position, pool: p.pool, mint: p.tokenMint });
-  for (const e of read.missing) solRowRef.set(e.position.slice(0, 8), { position: e.position, pool: e.pool, mint: e.mint });
-  return read;
-}
-
 /** Recover and store the entry of a position the bot has none for; undefined when unrecoverable. */
 async function backfillSol(p: SolPosition, symbol?: string): Promise<solStore.SolEntry | undefined> {
   if (!p.base) return undefined;
@@ -1662,22 +1751,15 @@ async function backfillSol(p: SolPosition, symbol?: string): Promise<solStore.So
   return solStore.getEntry(p.position);
 }
 
-/** `unread` says that positions can be missing from the rows, which is not the same as closed. */
-async function solanaRows(): Promise<{ rows: PosRow[]; unread: boolean }> {
+async function solanaRows(): Promise<PosRow[]> {
+  const enabled = config.solana.enabled && !chainToggle.isOff('solana');
+  const rpcUrl = solRpcUrl();
   // The connected keystore wins over the .env address, so /positions follows the wallet
   // that is actually being traded with rather than the one first configured.
   const wallet = solWallet.address();
-  if (!solOn() || !solRpcUrl() || !wallet || !isSolAddress(wallet)) return { rows: [], unread: false };
-  try {
-    const { list, missing } = await solOpen();
-    return { rows: await rowsOf(list), unread: missing.length > 0 };
-  } catch (e) {
-    console.error('[sol] the positions could not be read:', (e as Error).message.slice(-160));
-    return { rows: [], unread: true };
-  }
-}
-
-async function rowsOf(list: SolPosition[]): Promise<PosRow[]> {
+  if (!enabled || !rpcUrl || !wallet || !isSolAddress(wallet)) return [];
+  const list = await solPositions(wallet).catch(() => []);
+  solStore.keepOnly(list.map((p) => p.position));
   // One lookup per distinct token, not per position: symbol, market cap, and the SOL
   // price the dollar figures come from.
   const symbols = new Map<string, string>();
@@ -1713,6 +1795,7 @@ async function rowsOf(list: SolPosition[]): Promise<PosRow[]> {
   const missing = list.filter((p) => !solStore.getEntry(p.position) && p.base).slice(0, 3);
   await Promise.all(missing.map((p) => backfillSol(p, symbols.get(p.tokenMint))));
   const num = (v: number, dp = 4) => Number(v.toFixed(dp)).toLocaleString('en-US', { maximumFractionDigits: dp });
+  for (const p of list) solRowRef.set(p.position.slice(0, 8), { position: p.position, pool: p.pool, mint: p.tokenMint });
   // A ladder's range is the span of all its legs, so the merged row shows the whole ladder.
   const span = new Map<string, { lo: number; hi: number }>();
   for (const p of list) {
@@ -1821,7 +1904,9 @@ async function cmdPositions(ctx: any, edit = false) {
   // v4 from EVERY chain that supports it, not just the active one.
   //
   // The v3 side has been cross-chain from the start (`store.active()` + `ctxOf(rec)`), but
-  // v4 only ever read `cc` — the default chain.
+  // v4 only ever read `cc` — the default chain. So three BSC v4 positions, recorded
+  // perfectly well in v4store, never appeared in /positions while the active chain was
+  // Robinhood: not lost, just never asked about.
   const v4 = (
     await Promise.all(
       Object.values(CHAINS)
@@ -1832,11 +1917,10 @@ async function cmdPositions(ctx: any, edit = false) {
   // Meteora DLMM, read from an ADDRESS only. Off entirely unless the owner set all three
   // env vars, and fail-safe: an RPC that refuses getProgramAccounts must not take the EVM
   // list down with it.
-  const { rows: solRows, unread: solUnread } = await solanaRows();
+  const solRows = await solanaRows();
   if (active.length === 0 && v4.length === 0 && solRows.length === 0) {
-    const t = msg.msgNoPositions(solUnread);
-    const extra = solUnread ? { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('🔄 Refresh', 'positions_refresh')]]) } : html;
-    return edit ? ctx.editMessageText(t, extra).catch(() => {}) : ctx.reply(t, extra);
+    const t = msg.msgNoPositions();
+    return edit ? ctx.editMessageText(t, html).catch(() => {}) : ctx.reply(t, html);
   }
   const ethUsd = await getEthUsd(cc.wethAddress, cc).catch(() => null);
 
@@ -1944,7 +2028,8 @@ async function cmdPositions(ctx: any, edit = false) {
 
   const rows: PosRow[] = v3rows.filter((r): r is PosRow => r !== null).concat(solRows);
 
-  // Each chain's native price, read once.
+  // Each chain's native price, read once. Using the active chain's price for all of them
+  // once inflated HyperEVM LP value 30-fold (see the same note in /pnl).
   const usdPerChain = new Map<string, number | null>();
   for (const { cc: pcc } of v4)
     if (!usdPerChain.has(pcc.key))
@@ -1971,7 +2056,7 @@ async function cmdPositions(ctx: any, edit = false) {
         } else {
           const pnlF = curF - entF;
           pnlPct = (pnlF / entF) * 100;
-          pnlUsd = p.base === 'ETH' ? (ethUsd !== null ? pnlF * ethUsd : null) : pnlF; // USDT ≈ $1
+          pnlUsd = p.base === 'ETH' ? (ethUsd !== null ? pnlF * ethUsd : null) : pnlF; // USDG ≈ $1
         }
       }
     }
@@ -2028,7 +2113,7 @@ async function cmdPositions(ctx: any, edit = false) {
 
   collapseLadderRows(rows);
   const totalWethEq = rows.reduce((s, r) => s + r.wethEq, 0);
-  // Adding SOL to BNB under one label produces a fictional number. The total is
+  // Adding ETH to BNB and labelling it "WETH" produces a fictional number. The total is
   // only shown when EVERY position shares the same native denomination; when they are
   // mixed the total row is hidden (per-position figures stay correct).
   const units = new Set(rows.map((r) => r.natSym).filter(Boolean));
@@ -2041,15 +2126,15 @@ async function cmdPositions(ctx: any, edit = false) {
     totalInvestLabel: totalUnit ? `≈ ${totalWethEq.toFixed(4)} ${totalUnit}` : null,
     totalPnlUsd,
     outOfRange: rows.filter((r) => !r.inRange).length,
+    listDegraded: v4Supported(cc) && v4ListDegraded(),
     totalFeesLabel: (() => {
       // Fees can only be totalled when every position uses the same base. Today that is a
-      // single base, but keep the guard anyway: skip when there is no data.
+      // single base (WETH), but keep the guard anyway: skip when there is no data.
       if (!totalUnit) return null;
       const vals = rows.map((r) => r.feesBase).filter((v): v is number => typeof v === 'number');
       return vals.length ? `≈ ${vals.reduce((a, b) => a + b, 0).toFixed(5)} ${totalUnit}` : null;
     })(),
     rows,
-    solUnread,
   });
 
   // At most 6 buttons (a 7th position onward is still listed and reachable via /stop).
@@ -2115,7 +2200,9 @@ bot.action(/^pos_detail_(\d+)$/, async (ctx) => {
     }
   }
   try {
-    // EVERY v4-capable chain.
+    // EVERY v4-capable chain, not just the default one. This looked only at getChain(),
+    // so tapping Details on a BSC v4 position while pointed at Robinhood answered
+    // "position not found" for a position sitting right there in the list above.
     let found: { cc: ReturnType<typeof getChain>; p: V4Position } | undefined;
     for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
       const hit = (await listPositionsV4(c).catch(() => [])).find((x) => x.tokenId === id);
@@ -2198,7 +2285,7 @@ bot.action(/^back:card:(\d+)$/, async (ctx) => {
 
 // ---------- Phase 3: writes (the step-by-step /add wizard) ----------
 
-/** Pool picker keyboard: pair (WBNB/USDT) · fee · depth. The callback carries the base. */
+/** Pool picker keyboard: pair (WETH/USDG) · fee · depth. The callback carries the base. */
 const POOL_PICK_MAX = 3; // the top 3 by depth score (see poolSize); the rest are not offered
 
 // A pool's tickSpacing: direct on v4; mapped from the standard fee tier on v3.
@@ -2215,6 +2302,9 @@ function fillTightnessPct(p: explore.TokenPool): number {
 // A top pool can have coarse spacing (slower single-sided fill), which is why the
 // 'fills<=x%' figure is printed on its card: the trade-off is visible before you tap.
 //
+// Depth threshold: a pool below this is not worth putting capital into, whatever its
+// volume. Volume is NOT a substitute for depth — it is easy to fake.
+export const MIN_POOL_TVL_USD = 1_000;
 // Volume's weight in the ranking. TVL and volume are different units (a stock against a
 // flow) and 24h volume routinely runs 10-30x TVL, so adding them raw makes the ranking
 // effectively volume-only: it happened in production, where a $429k-TVL pool (with
@@ -2252,9 +2342,9 @@ const tightLabel = (p: explore.TokenPool): string => {
 const hookFee = (p: explore.TokenPool): boolean =>
   p.protocol === 'v4' && p.fee === 0 && !!p.poolKey?.hooks && p.poolKey.hooks !== ethers.ZeroAddress;
 
-/** The pool a card is about, named as on the token card: "$GPU/$BNB (v4, fee 1%)". */
-const poolName = (p: explore.TokenPool): string =>
-  `$${p.otherSymbol}/$${p.baseSymbol} (${p.protocol}, ${hookFee(p) ? 'dynamic fee' : `fee ${Number((p.fee / 10_000).toFixed(2))}%`})`;
+/** Volume that proves a pool HAS traded, so a zero fee-growth reading means the
+ *  fee went somewhere other than the LPs rather than that nothing happened yet. */
+const NO_FEE_VOL_USD = 5_000;
 
 const poolSummaries = (pools: explore.TokenPool[]) =>
   pools.slice(0, POOL_PICK_MAX).map((p) => ({
@@ -2298,8 +2388,8 @@ async function discoverAllPoolsFallback(token: string, cc: ChainCtx): Promise<ex
   ]);
   const mapped: explore.TokenPool[] = raw.map((p) => {
     const amt = Number(ethers.formatUnits(p.baseReserve, p.baseDecimals));
-    // isStableBase: a stable reserve IS its dollar value, while a native
-    // one has to be priced. Testing for one stablecoin by name once valued BSC's USDT reserves at the BNB
+    // isStableBase, NOT `=== 'usdg'`: a stable reserve IS its dollar value, while a native
+    // one has to be priced. Testing for USDG by name valued BSC's USDT reserves at the BNB
     // price -- a $1,000 pool reading as $600,000 in the discovery fallback's ranking.
     const tvlUsd = isStableBase(p.base) ? amt : eu !== null ? amt * eu : amt;
     return { protocol: 'v3', base: p.base, baseSymbol: p.baseSymbol, otherSymbol, fee: p.fee, tvlUsd };
@@ -2327,27 +2417,30 @@ async function renderRangeStep(ctx: any, flow: AddFlow, edit: boolean) {
   const rows = [RANGE_OPTIONS.map((o) => Markup.button.callback(`-${o.pct}%`, `rng:${o.pct}`))];
   rows.push([Markup.button.callback('⬅️ Back', 'back:pool'), Markup.button.callback('❌ Cancel', 'cancel')]);
   rows.push([Markup.button.callback('⬅️ Back to Menu', 'positions_back')]);
-  const text = msg.msgRangeStep(poolName(flow.selected!));
+  const text = msg.msgRangeStep();
   const extra = { ...html, ...Markup.inlineKeyboard(rows) };
   await (edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra));
 }
 
 /** Step 3/4 — pick the ETH amount. */
-/** The base asset chosen in the wizard (weth/usdt). */
+/** The base asset chosen in the wizard (weth/usdg/usdt). */
 const wizardBase = (flow: AddFlow): BaseAsset => baseOf(getChain(flow.chain), flow.base ?? 'weth');
 /** The wizard's ctx is the CHOSEN pool's chain and venue (Uniswap v3 on BSC has its own factory). */
 const wizardCtx = (flow: AddFlow): ChainCtx => venueCtx(getChain(flow.chain), flow.selected?.venue);
-
-/** The per-tx limit for what is paid with this base. */
-const capOf = (base: BaseAsset) => (isStableBase(base.kind) ? CAPS.stable : CAPS.native);
 
 /** Base-aware amount context: presets (from per-asset /size), symbol, limits, examples. */
 function amountCtx(flow: AddFlow) {
   const base = wizardBase(flow);
   const stable = isStableBase(base.kind);
-  // Each denomination has its own limit: BNB uses MAX_ETH_PER_TX, USDT uses
+  // Each denomination has its own limit: ETH/BNB use MAX_ETH_PER_TX, USDT/USDG use
   // MAX_STABLE_PER_TX (a dollar figure, and not interchangeable).
-  return { symbol: base.symbol, cap: capOf(base), example: stable ? '50' : '0.02' };
+  const cap = stable ? maxStable : maxEth;
+  return {
+    symbol: base.symbol,
+    cap,
+    capLabel: capLabelFor(cap, base.symbol),
+    example: stable ? '50' : '0.02',
+  };
 }
 
 async function renderAmountStep(ctx: any, flow: AddFlow, edit: boolean) {
@@ -2374,8 +2467,7 @@ async function renderAmountStep(ctx: any, flow: AddFlow, edit: boolean) {
   const dec = wizardBase(flow).decimals;
   const raw = await rawBalanceFor(flow).catch(() => null);
   const balLabel = raw === null ? '?' : `${msg.cleanUnits(raw, dec)} ${a.symbol}`;
-  const about = [poolName(flow.selected!), `-${flow.rangePct}%`, ...((flow.legs ?? 1) > 1 ? [`${flow.legs} legs`] : [])].join(' | ');
-  const text = msg.msgAmountStep(about, a.symbol, balLabel, a.example);
+  const text = msg.msgAmountStep(a.symbol, a.capLabel, balLabel, a.example);
   const extra = { ...html, ...Markup.inlineKeyboard(rows) };
   await (edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra));
 }
@@ -2400,16 +2492,26 @@ async function rawBalanceFor(flow: AddFlow): Promise<bigint> {
 async function usableFor(flow: AddFlow): Promise<bigint> {
   const raw = await rawBalanceFor(flow);
   const cc = wizardCtx(flow);
-  // Gas comes out of the deposit only when the deposit is the native coin itself.
-  if (!wizardBase(flow).wrappable) return raw;
-  const buf = await gasBuffer(cc);
+  // Gas comes out of the base itself in two cases: a wrappable native, and a chain whose
+  // GAS TOKEN IS the stablecoin. On Arc the deposit asset and the fee asset are the same
+  // USDC, so depositing the whole balance leaves nothing to pay the mint with -- the batch
+  // reverted with STF (16 Sep 2026) before the ceiling even had a say.
+  const base = wizardBase(flow);
+  const paysOwnGas = base.wrappable || !cc.hasWethBase;
+  if (!paysOwnGas) return raw;
+  // gasBuffer speaks in the NATIVE unit, which is 18 decimals. The balance here is the
+  // BASE's, and on Arc that is 6-decimal USDC: subtracting one from the other made the
+  // whole balance vanish and the amount step refused a 400 USDC deposit as "above the 0
+  // USDC limit" (16 Sep 2026).
+  const buf18 = await gasBuffer(cc);
+  const buf = base.decimals >= 18 ? buf18 : buf18 / 10n ** BigInt(18 - base.decimals);
   return raw > buf ? raw - buf : 0n;
 }
 
 bot.action(/^amt:([\d.]+)$/, async (ctx: any) => {
-  const flow = getFlow(ctx);
-  if (!flow?.awaitingAmount) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery();
+  const flow = getFlow(ctx);
+  if (!flow?.awaitingAmount) return;
   if (isStaleFlow(flow.startedAt)) {
     flows.delete(ctx.from.id);
     return ctx.reply(msg.msgSessionExpired(), html);
@@ -2429,21 +2531,23 @@ bot.action(/^amt:([\d.]+)$/, async (ctx: any) => {
 
   let wei = pctOf(usable, pct);
 
-  // A share of the balance above the per-tx limit is brought down to it.
-  const { max } = amountCtx(flow).cap;
-  const capWei = max === Infinity ? null : ethers.parseUnits(String(max), dec);
+  // The per-tx limit still applies to the buttons, exactly as it does to a typed amount.
+  const a = amountCtx(flow);
+  const capWei = a.cap === Infinity ? null : ethers.parseUnits(String(a.cap), dec);
   if (capWei !== null && wei > capWei) wei = capWei;
   if (wei <= 0n) return ctx.reply(msg.msgError('amount', 'That percentage rounds to zero.'), html);
 
-  await planThenOpen(ctx, flow, ethers.formatUnits(wei, dec));
+  flow.awaitingAmount = false;
+  flow.ethAmount = ethers.formatUnits(wei, dec);
+  await planThenOpen(ctx, flow);
 });
 
 
 /** A fixed Add LP amount, in the chain's native coin (/settings -> Add LP). */
 bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
-  const flow = getFlow(ctx);
-  if (!flow?.awaitingAmount) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery();
+  const flow = getFlow(ctx);
+  if (!flow?.awaitingAmount) return;
   if (isStaleFlow(flow.startedAt)) {
     flows.delete(ctx.from.id);
     return ctx.reply(msg.msgSessionExpired(), html);
@@ -2459,7 +2563,9 @@ bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
   if (wei > usable) {
     return ctx.reply(msg.msgError('amount', `Only ${msg.cleanUnits(usable, base.decimals)} ${base.symbol} is available after the gas reserve.`), html);
   }
-  await planThenOpen(ctx, flow, ethers.formatUnits(wei, base.decimals));
+  flow.awaitingAmount = false;
+  flow.ethAmount = ethers.formatUnits(wei, base.decimals);
+  await planThenOpen(ctx, flow);
 });
 
 /**
@@ -2469,16 +2575,7 @@ bot.action(/^addamt:([\d.]+)$/, async (ctx: any) => {
  * but as the card the progress then overwrites, not as a screen waiting for a second tap.
  * Every guard the Confirm button used to sit in front of still runs inside execAdd.
  */
-async function planThenOpen(ctx: any, flow: AddFlow, amount: string) {
-  // One amount per flow: the second half of a double tap, still reading the balance when the
-  // first got here, stops now.
-  if (!flow.awaitingAmount) return;
-  // Every amount for an LP on BSC comes through here, tapped, typed or for a limit entry. One
-  // that is refused leaves the step open for a lower one.
-  const over = overCap(amountCtx(flow).cap, Number(amount));
-  if (over) return ctx.reply(msg.msgError('add', over), html);
-  flow.awaitingAmount = false;
-  flow.ethAmount = amount;
+async function planThenOpen(ctx: any, flow: AddFlow) {
   // No confirmation card: the amount IS the confirmation. One progress bubble is sent,
   // and every card execAdd writes from here on lands in it.
   const prog = await ctx.reply(msg.msgProgress('preparing the position…'), html);
@@ -2488,22 +2585,15 @@ async function planThenOpen(ctx: any, flow: AddFlow, amount: string) {
     ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
   point.editMessageReplyMarkup = async (markup?: any) =>
     ctx.telegram.editMessageReplyMarkup(ctx.chat.id, prog.message_id, undefined, markup).catch(() => {});
-  let failed: Error | undefined;
   try {
     // Silent: the plan is still computed and stored on the flow -- execAdd needs the
     // range, the legs and the v4 leg list -- it is simply not shown as a card to tap.
     await renderPlanStep(point, flow, false, true);
   } catch (err) {
-    failed = err as Error;
-  }
-  // Cancel or Back was tapped, or another token opened, while the plan was being made.
-  if (getFlow(ctx) !== flow || flow.ethAmount !== amount) return void (await point.editMessageText(msg.msgCancelled(), html));
-  if (failed) {
-    flow.awaitingAmount = true; // nothing was sent, so the amount step is open again
-    return void (await point.editMessageText(msg.msgError('plan', failed.message), html));
+    return void (await point.editMessageText(msg.msgError('plan', (err as Error).message), html));
   }
   if (config.safety.dryRun) return void (await point.editMessageText(msg.msgDryRunAddDone(), html));
-  return execAdd(point, flow);
+  return execAdd(point);
 }
 
 /** Step 4/4 — compute and show the plan, then confirm. */
@@ -2589,7 +2679,7 @@ function rangePctToSpacings(pct: number, tickSpacing: number): number {
   return Math.max(1, Math.ceil(widthTicks / tickSpacing));
 }
 
-/** A v4 base amount in wei, at the base's own decimals (never a hard-coded 18). */
+/** A v4 base amount in wei, at the base's own decimals (ETH 18, USDG 6). */
 const v4AmountWei = (flow: AddFlow): bigint =>
   ethers.parseUnits(flow.ethAmount!, wizardBase(flow).decimals);
 
@@ -2671,15 +2761,18 @@ async function continueAddlp(
     prog,
     msg.msgProgress(pre ? 'finding pools…' : `auditing token & finding pools on ${cc.label}…`),
   );
-  // GeckoTerminal: the most complete index (23 Sep 2026: every $GPU v4 pool, where
-  // Krystal's list named 4 of ~17). Its v4 pools carry a poolKey verified by keccak.
-  const gecko = geckoPools(cc, token);
-  const kry = krystal.krystalPools(cc, token);
-  const [screened, found, krystalFound, geckoFound] = await Promise.allSettled([
-    pre ? Promise.resolve(null) : screenToken(token, cc, poolsOr(gecko, () => kry)),
+  const [screened, found, krystalFound, onchainFound, geckoFound] = await Promise.allSettled([
+    pre ? Promise.resolve(null) : screenToken(token, cc),
     explore.poolsForToken(cc, token),
-    kry,
-    gecko,
+    krystal.krystalPools(cc, token),
+    // Third source, read from the chain itself. Both indexers can be blind at the
+    // same time — $RSTR was live with $86k of liquidity while each returned zero —
+    // and from the outside that gap is indistinguishable from a token having no
+    // pools at all.
+    onchainV4Pools(cc, token),
+    // GeckoTerminal: the most complete index (23 Sep 2026: every $GPU v4 pool, where
+    // Krystal's list named 4 of ~17). Its v4 pools carry a poolKey verified by keccak.
+    geckoPools(cc, token),
   ]);
 
   let screenBahaya = pre?.bahaya ?? false;
@@ -2688,7 +2781,7 @@ async function continueAddlp(
   if (!pre) {
     if (screened.status === 'fulfilled' && screened.value) {
       screenBahaya = screened.value.verdict === 'BAHAYA';
-      bahayaReasons = dangersOf(screened.value);
+      bahayaReasons = screened.value.flags.filter((f) => f.level === 'BAHAYA').map((f) => f.msg);
       await ctx.reply(formatScreen(screened.value, { ca: token, chainLabel: cc.label }), html); // the screening card is its own message
     } else {
       screenFailed = true; // verification failed, so the warning travels on to the plan preview
@@ -2725,6 +2818,9 @@ async function continueAddlp(
   const kPools = [...gkPools, ...krPools.filter((p) => !gkSeen.has(gkIdKey(p)))];
   if (krystalFound.status === 'rejected')
     console.log('[krystal] failed:', String(krystalFound.reason).slice(0, 120));
+  const oPools = onchainFound.status === 'fulfilled' ? onchainFound.value : [];
+  if (onchainFound.status === 'rejected')
+    console.log('[onchain] failed:', String(onchainFound.reason).slice(0, 120));
   const poolIdOf = (p: explore.TokenPool): string | null =>
     p.poolKey
       ? ethers.keccak256(
@@ -2744,7 +2840,7 @@ async function continueAddlp(
   // Gateway: v3 is still filtered to standard fee tiers, while a v4 poolKey is validated
   // and resolved on-chain (currency order and native-ETH handling are often wrong). Pools
   // already present from Krystal (by poolId) are dropped here to avoid duplicates. There
-  // is NO fee cap any more: genuine memecoin pools can carry high fees (5%+), and
+  // is NO fee cap any more: genuine Robinhood pools tend to carry high fees (5%+), and
   // what separates a real pool from a trap is TVL and liquidity, not the fee.
   const gwFixed = (
     await Promise.all(
@@ -2764,21 +2860,54 @@ async function continueAddlp(
     )
   ).filter((p): p is explore.TokenPool => p !== null);
 
-  // Krystal first (correct TVL and a verified poolKey), then the gateway.
-  let pools = [...kPools, ...gwFixed];
-  // A v4 pool is offered only when it could be opened: the sources list dead, off-market and
-  // hooked ones too, with whatever TVL they made of them.
-  pools = (
-    await Promise.all(
-      pools.map(async (p) => {
-        const problem = p.protocol === 'v4' ? await v4PoolProblem(cc, p) : null;
-        if (problem) console.log(`[pools] ${p.baseSymbol}/${p.otherSymbol} fee=${p.fee} left out: ${problem}`);
-        return problem ? null : p;
-      }),
-    )
-  ).filter((p): p is explore.TokenPool => p !== null);
-  // SINGLE-SIDE guarantee: only pools whose base this chain genuinely supports (BNB/USDT
-  // on BSC). The base arrives from three different sources, so this
+  // On-chain last: it only contributes pools the two indexers never named. Its
+  // poolKey is already re-hashed against the poolId it came from, so it needs no
+  // further resolution — the same guarantee Krystal's path carries.
+  const adaIds = new Set([...kIds, ...(gwFixed.map(poolIdOf).filter(Boolean) as string[])]);
+  const oFixed = oPools.filter((p) => {
+    const id = poolIdOf(p);
+    return id !== null && !adaIds.has(id);
+  });
+
+  // Krystal first (correct TVL and a verified poolKey), then the gateway, then chain.
+  let pools = [...kPools, ...gwFixed, ...oFixed];
+  // Drop DYING v4 ETH pools: the gateway's TVL is often zero or wrong for v4, and a pool
+  // with ~$0 liquidity has a price stuck far from the market, so a deposit vanishes
+  // straight into a fake price (exactly the PEPE case in a $25 pool). Filter on on-chain
+  // active liquidity plus the price gap against the market (DexScreener).
+  {
+    const tokMkt = await getTokenEthPrice(token, cc).catch(() => null);
+    pools = (
+      await Promise.all(
+        pools.map(async (p) => {
+          if (p.protocol !== 'v4' || !p.poolKey) return p;
+          const h = await poolHealthV4(cc, p.poolKey).catch(() => null);
+          // Zero ACTIVE liquidity means a dead pool (the gateway's TVL often lies: BULL
+          // at fee 30000 read "TVL $173" with activeLiq 0). Minting there gives
+          // 'liquidity 0' or traps the funds. Drop it whatever the base (ETH and USDG alike).
+          if (!h || h.liquidity === 0n) return null;
+          // A pool that has never accrued fee growth DESPITE real volume pays its
+          // LPs nothing: the hook takes the swap fee and routes it away. Providing
+          // liquidity there carries the full impermanent-loss risk for zero income,
+          // which is strictly worse than not opening at all — so it is dropped, not
+          // merely flagged. The volume test matters: a brand-new pool also reads
+          // zero, and that means "has not traded yet", not "will never pay".
+          if (!h.paysLps && (p.vol24hUsd ?? 0) >= NO_FEE_VOL_USD) {
+            console.log(`[pools] ${p.baseSymbol}/${p.otherSymbol} fee=${p.fee} dropped: LPs earn no fee here (vol $${Math.round(p.vol24hUsd ?? 0).toLocaleString()}, feeGrowth 0)`);
+            return null;
+          }
+          // For ETH pairs there is a market reference, so also drop anything off by >25%.
+          if (p.base === 'weth' && tokMkt && h.impliedTokenEthPrice) {
+            const r = h.impliedTokenEthPrice / tokMkt;
+            if (r > 1.25 || r < 0.8) return null;
+          }
+          return p;
+        }),
+      )
+    ).filter((p): p is explore.TokenPool => p !== null);
+  }
+  // SINGLE-SIDE guarantee: only pools whose base this chain genuinely supports (ETH/USDG
+  // on Robinhood, BNB/USDT on BSC). The base arrives from three different sources, so this
   // is the last guard ensuring every pool offered can actually be opened one-sided.
   const okBase = new Set(cc.bases.map((b) => b.kind));
   pools = pools.filter((p) => okBase.has(p.base));
@@ -2800,7 +2929,7 @@ async function continueAddlp(
   // The TOP 3 by TVL+volume (rankPoolsForFill) is enough, across every source on this chain.
   pools = rankPoolsForFill(pools).slice(0, POOL_PICK_MAX);
   console.log(
-    `[add] ${token} ${cc.key}: krystal=${kPools.length} gateway=${gwPools.length} → top${pools.length}` +
+    `[add] ${token} ${cc.key}: krystal=${kPools.length} gateway=${gwPools.length} onchain=${oFixed.length} → top${pools.length}` +
       ` | ${pools.map((p) => `${p.baseSymbol}/${p.otherSymbol} ${p.protocol} fee${p.fee} $${Math.round(p.tvlUsd)}+v${Math.round(p.vol24hUsd ?? 0)}`).join(' , ')}`,
   );
 
@@ -2876,13 +3005,17 @@ bot.action(/^hp:(\d)$/, async (ctx) => {
   const h = hubs.get(ctx.from!.id);
   const sel = h?.pools?.[Number(ctx.match[1])];
   if (!h || !sel) return ctx.answerCbQuery('Expired. Paste the CA again.');
-  if (h.bahaya) {
-    await ctx.answerCbQuery();
-    return refuseRisky(ctx, h.reasons);
-  }
   const cc = getChain(h.chainKey);
-  const problem = sel.protocol === 'v4' ? await v4PoolProblem(cc, sel) : null;
-  if (problem) return ctx.answerCbQuery(problem, { show_alert: true });
+  if (sel.protocol === 'v4') {
+    if (!sel.poolKey) return ctx.answerCbQuery('This pool could not be verified, so it cannot be opened.', { show_alert: true });
+    const baseCur = sel.baseIsCurrency0 ? sel.poolKey.currency0 : sel.poolKey.currency1;
+    if (sel.base === 'weth' && baseCur !== ethers.ZeroAddress) {
+      await ctx.answerCbQuery();
+      return ctx.reply(msg.msgV4BaseUnsupported(), html);
+    }
+    const health = await poolHealthV4(cc, sel.poolKey).catch(() => null);
+    if (!health || health.liquidity === 0n) return ctx.answerCbQuery('This pool has no active liquidity right now.', { show_alert: true });
+  }
   await ctx.answerCbQuery();
   const flow: AddFlow = {
     token: ethers.getAddress(h.ca),
@@ -2906,10 +3039,16 @@ bot.action(/^pick:(\d+)$/, async (ctx) => {
   if (!flow) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
   const sel = flow.pools[Number(ctx.match[1])];
   if (!sel) return ctx.answerCbQuery('Invalid choice. Start again with /add_lp.');
-  // The list may be minutes old, or the CA card's, which nothing has checked.
-  const problem = sel.protocol === 'v4' ? await v4PoolProblem(getChain(flow.chain), sel) : null;
-  if (problem) return ctx.answerCbQuery(problem, { show_alert: true });
-  if (getFlow(ctx) !== flow) return ctx.answerCbQuery('Cancelled.'); // cancelled, or another token opened, meanwhile
+  // v4: supports a native-ETH base and USDG. Wrapped WETH (not native) is skipped — the
+  // wallet holds native ETH rather than WETH, so it could not fund it.
+  if (sel.protocol === 'v4') {
+    const pk = sel.poolKey!;
+    const baseCur = sel.baseIsCurrency0 ? pk.currency0 : pk.currency1;
+    if (sel.base === 'weth' && baseCur !== ethers.ZeroAddress) {
+      await ctx.answerCbQuery();
+      return ctx.reply(msg.msgV4BaseUnsupported(), html);
+    }
+  }
   flow.selected = sel;
   flow.base = sel.base;
   flow.fee = sel.fee;
@@ -2949,7 +3088,7 @@ bot.action(/^rng:(\d+)$/, async (ctx) => {
 
 /** Choose the leg count for a Bid-Ask ladder (auto-capped to the pool's spacing when planned). */
 async function renderLegStep(ctx: any, flow: AddFlow, edit: boolean) {
-  const text = msg.msgLegStep(poolName(flow.selected!), flow.selected!.otherSymbol, flow.rangePct ?? 0);
+  const text = msg.msgLegStep(flow.selected?.otherSymbol ?? 'token', flow.rangePct ?? 0);
   // The leg choices come from settings (/settings -> Ladder legs), not a hardcoded list.
   const opts = pctPresets.get('legs').map((n) =>
     Markup.button.callback(n >= 15 ? `${n} legs · 💸 paid RPC` : `${n} legs`, `leg:${n}`),
@@ -3013,14 +3152,6 @@ bot.action('pool:refresh', async (ctx: any) => {
   );
 });
 
-/** Back, past the amount step: no amount is being waited for, and one already given no longer counts. */
-function takeBackAmount(flow: AddFlow): void {
-  flow.awaitingAmount = false;
-  flow.ethAmount = undefined;
-  flow.plan = undefined;
-  flow.ladderPlans = undefined;
-}
-
 bot.action('back:pool', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
@@ -3028,7 +3159,7 @@ bot.action('back:pool', async (ctx) => {
   flow.base = undefined;
   flow.fee = undefined;
   flow.rangePct = undefined;
-  takeBackAmount(flow);
+  flow.plan = undefined;
   await ctx.answerCbQuery();
   await renderPoolStep(ctx, flow, true);
 });
@@ -3037,7 +3168,7 @@ bot.action('back:range', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow || flow.fee === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
   flow.rangePct = undefined;
-  takeBackAmount(flow);
+  flow.plan = undefined;
   await ctx.answerCbQuery();
   await renderRangeStep(ctx, flow, true);
 });
@@ -3045,8 +3176,7 @@ bot.action('back:range', async (ctx) => {
 // Buttons on cards sent before the shape step was removed still land somewhere sensible.
 bot.action('back:shape', async (ctx: any) => {
   const flow = flows.get(ctx.from!.id);
-  if (!flow?.selected) return ctx.answerCbQuery('Expired. Start again by pasting the CA.');
-  takeBackAmount(flow);
+  if (!flow) return ctx.answerCbQuery('Expired. Start again by pasting the CA.');
   await ctx.answerCbQuery();
   return renderRangeStep(ctx, flow, true);
 });
@@ -3054,7 +3184,8 @@ bot.action('back:shape', async (ctx: any) => {
 bot.action('back:legs', async (ctx) => {
   const flow = getFlow(ctx);
   if (!flow || flow.rangePct === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-  takeBackAmount(flow);
+  flow.plan = undefined;
+  flow.ladderPlans = undefined;
   await ctx.answerCbQuery();
   await renderLegStep(ctx, flow, true);
 });
@@ -3078,25 +3209,14 @@ bot.action('back:amount', async (ctx) => {
  * straight after the deposit amount is set -- one implementation, so the confirmed path
  * and the direct one cannot drift apart.
  */
-async function execAdd(ctx: any, flow = getFlow(ctx)) {
-  // The last gate before the money, whichever way the flow got here.
-  if (flow?.screenBahaya) {
-    flows.delete(ctx.from!.id);
-    return refuseRisky(ctx);
-  }
-  if (flow?.selected?.protocol === 'v4') {
-    const problem = await v4PoolProblem(getChain(flow.chain), flow.selected);
-    if (problem) {
-      flow.awaitingAmount = true; // nothing was sent, so the amount step is open again
-      return ctx.editMessageText(msg.msgError('add v4', problem), html);
-    }
-  }
+async function execAdd(ctx: any) {
+  const flow = getFlow(ctx);
   // --- v4 LADDER path (batched modifyLiquidities: N legs in 1 atomic tx) ---
   if (flow?.selected?.protocol === 'v4' && flow.shape === 'bidask' && (flow.legs ?? 1) > 1) {
     if (!flow.ethAmount || flow.rangePct === undefined || !flow.v4LadderLegs?.length)
       return ctx.answerCbQuery('Expired. Start again with /add_lp.');
     const { selected, ethAmount, chain } = flow;
-    if (!flows.spend(ctx.from!.id, flow)) return;
+    flows.delete(ctx.from!.id);
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3109,7 +3229,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
       const legs = await planLadderV4(cc, pk, selected.baseIsCurrency0!, ethers.parseUnits(ethAmount, base.decimals), flow.rangePct, flow.legs!, 'bidask', flow.limitTick);
       await ensureGasForLegs(cc, legs.length, base.wrappable ? legs.reduce((s, l) => s + l.baseAmountWei, 0n) : 0n);
       await ctx.editMessageText(msg.msgProgress(`opening ${legs.length}-leg v4 ladder (1 atomic tx)…`), html);
-      // isStableBase: on BSC the stable base is USDT, so the old test
+      // isStableBase, NOT `=== 'usdg'`: on BSC the stable base is USDT, so the old test
       // stamped a stablecoin position with the NATIVE price. The card then valued 300
       // USDT of capital at 300 x $775 and reported -99.9% on an untouched position.
       const entryEthUsd = isStableBase(selected.base) ? 1 : ((await getEthUsd(cc.wethAddress, cc).catch(() => null)) ?? undefined);
@@ -3134,8 +3254,10 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
         const stray = await adoptStrayV4(cc, idBefore, legs.length);
         if (stray.length === 0) throw e;
         ids = stray;
-        const why = new Error(`${stray.length} leg(s) are open all the same, and now tracked by the bot. ${(e as Error).message}`);
-        await ctx.reply(msg.msgError('add v4 ladder', Object.assign(why, { landed: true })), html);
+        await ctx.reply(
+          msg.msgError('add v4 ladder', `${(e as Error).message.slice(0, 160)}\n\n${stray.length} leg(s) had already been minted, and are now tracked by the bot.`),
+          html,
+        );
       }
       // Succeeded but short: recover the remainder through the same path.
       if (ids.length < legs.length) {
@@ -3178,7 +3300,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
     } catch (err) {
       console.error('[open v4 ladder] failed:', (err as Error).message.slice(0, 200));
       await recoverStrayWeth(getChain(chain), 'add v4 ladder').catch(() => {});
-      await ctx.reply(msg.msgError('add v4 ladder', err), html);
+      await ctx.reply(msg.msgError('add v4 ladder', (err as Error).message), html);
     } finally {
       store.endMoneyOp();
     }
@@ -3188,7 +3310,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
   if (flow?.selected?.protocol === 'v4') {
     if (!flow.ethAmount || flow.rangePct === undefined) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
     const { selected, ethAmount, chain, rangePct } = flow;
-    if (!flows.spend(ctx.from!.id, flow)) return; // idempotency: a double-tap must not open twice
+    flows.delete(ctx.from!.id); // idempotency: a double-tap must not open twice
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3196,7 +3318,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
       await ctx.editMessageText(msg.msgOpeningLp(), html);
       const cc = getChain(chain);
       const pk = selected.poolKey!;
-      const base = baseOf(cc, selected.base); // 'weth' means the native coin here
+      const base = baseOf(cc, selected.base); // 'weth'→ETH-native / 'usdg'→USDG
       const amountWei = ethers.parseUnits(ethAmount, base.decimals);
       const widthSpacings = rangePctToSpacings(rangePct, pk.tickSpacing);
       // The probe is the v4 position NFT count (see retryOnce): a landed mint means no retry.
@@ -3250,7 +3372,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
   if (flow?.shape === 'bidask' && (flow.legs ?? 1) > 1 && flow.strategy === 'base') {
     if (flow.fee === undefined || !flow.ethAmount || flow.rangePct === undefined)
       return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-    if (!flows.spend(ctx.from!.id, flow)) return;
+    flows.delete(ctx.from!.id);
     await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunAddDone(), html));
     store.beginMoneyOp();
@@ -3271,7 +3393,7 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
       await ensureGasForLegs(ccAdd, usable.length, base.wrappable ? usable.reduce((s, lp) => s + lp.baseAmountWei, 0n) : 0n);
       await ctx.editMessageText(msg.msgProgress(`opening ${usable.length}-leg ladder (batched)…`), html);
       // BATCH multicall: every leg in ~1 atomic tx per chunk (closing the N-tx weakness).
-      const { tokenIds, notes: batchNotes, failed } = await executeAddBatch(usable, flow.token, flow.fee, ccAdd);
+      const { tokenIds, notes: batchNotes } = await executeAddBatch(usable, flow.token, flow.fee, ccAdd);
       const batchTx = batchNotes.map((n) => n.match(/\(tx (0x[0-9a-fA-F]+)\)/)?.[1]).find(Boolean) ?? null;
       for (let i = 0; i < tokenIds.length; i++) {
         const lp = usable[i];
@@ -3300,7 +3422,6 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
         });
         opened.push(tokenIds[i]);
       }
-      if (failed) throw failed;
       await sendOpened(ctx, ccAdd, {
         pair: `$${msg.posPair(`${legPlans[0].baseSymbol} / ${legPlans[0].otherSymbol}`, legPlans[0].baseSymbol)}`,
         tokenId: opened[0],
@@ -3312,8 +3433,8 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
     } catch (err) {
       console.error('[open ladder] failed:', (err as Error).message.slice(0, 200));
       await recoverStrayWeth(getChain(flow.chain), 'add ladder').catch(() => {});
-      const note = opened.length ? `${opened.length} leg(s) are open and saved, the others are not. ` : '';
-      await ctx.reply(msg.msgError('add ladder', Object.assign(new Error(note + (err as Error).message), err)), html);
+      const note = opened.length ? ` (${opened.length} leg(s) already opened and saved)` : '';
+      await ctx.reply(msg.msgError('add ladder', (err as Error).message + note), html);
     } finally {
       store.endMoneyOp();
     }
@@ -3321,10 +3442,10 @@ async function execAdd(ctx: any, flow = getFlow(ctx)) {
   }
   if (!flow?.plan || flow.fee === undefined || !flow.ethAmount || flow.rangePct === undefined)
     return ctx.answerCbQuery('Expired. Start again with /add_lp.');
-  // Idempotency: the flow is used up BEFORE execution (synchronously, before the first
+  // Idempotency: the flow is deleted BEFORE execution (synchronously, before the first
   // await), so double-tapping Confirm cannot open two positions (and spend twice the ETH).
   // If the open fails the flow is already gone and the user simply runs /add again — safe.
-  if (!flows.spend(ctx.from!.id, flow)) return;
+  flows.delete(ctx.from!.id);
   await ctx.answerCbQuery('Processing…');
   if (config.safety.dryRun) {
     await ctx.editMessageText(msg.msgDryRunAddDone(), html);
@@ -3489,11 +3610,11 @@ async function cmdCloseAll(ctx: any) {
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x)))
     for (const p of await listPositionsV4(c).catch(() => [] as V4Position[])) v4.push({ p, cc: c });
   const v3 = store.active();
-  const { rows: sol, unread } = await solanaRows();
+  const sol = await solanaRows().catch(() => [] as PosRow[]);
   collapseLadderRows(sol); // one card per ladder: its Close closes every leg
-  if (v3.length + v4.length + sol.length === 0) return ctx.reply(msg.msgNoActiveToStop(unread), html);
-  if (v3.length) await replyActiveCards(ctx, msg.msgCloseAllPick(v3.length, v4.length + sol.length, unread));
-  else await ctx.reply(msg.msgCloseAllPick(0, v4.length + sol.length, unread), html);
+  if (v3.length + v4.length + sol.length === 0) return ctx.reply(msg.msgNoActiveToStop(), html);
+  if (v3.length) await replyActiveCards(ctx, msg.msgCloseAllPick(v3.length, v4.length + sol.length));
+  else await ctx.reply(msg.msgCloseAllPick(0, v4.length + sol.length), html);
   // Built in parallel, sent in order.
   for (const q of mapLimitStream(v4, POS_CARD_CONCURRENCY, async (x) => buildV4Card(x.p, await getEthUsd(x.cc.wethAddress, x.cc).catch(() => null), x.cc))) {
     const c = await q;
@@ -3521,7 +3642,6 @@ type TSwapFlow = {
   chainOptions?: string[];       // /buy: the candidate chains, when a token exists on more than one supported chain
   screenText?: string;           // /buy: the Detail+Safety card, cached so Back does not rescan
   screenBahaya?: boolean;        // /buy: verdict screening = BAHAYA
-  screenReasons?: string[];      // /buy: why, for the card that refuses it
   previewBack?: string;          // the Back button's action on the Preview and Confirm cards
   sellList?: SellHolding[];      // /sell: the tokens held, indexed by button
   sellMultiChain?: boolean;      // /sell: the holdings span more than one chain, so each row names its chain
@@ -3535,16 +3655,12 @@ type TSwapFlow = {
   route?: string;
   quotedAt?: number;      // when the Preview card's numbers were computed, for the confirmation TTL
   quotedOutWei?: bigint;  // the amount the user SAW, which becomes the minOut floor at execution
-  quick?: boolean;        // tapped on the token card, which stays up: no buy card, so not an open flow
   startedAt: number;
 };
-const tswapFlows = new FlowMap<TSwapFlow>(
-  /^(?:buychain|buybase|buypct|buyamt|sellpick|sellpct|sellamt):|^(?:buy:go|buyback:\w+|sellback:\w+|tswapok)$/,
-  'Expired. Paste the CA again, or open /swap.',
-);
+const tswapFlows = new Map<number, TSwapFlow>();
 const tswapInFlight = new Set<number>();
 
-/** Chains that support token swaps (they have a router and quoter). */
+/** Chains that support token swaps (they have a router and quoter) — currently Robinhood only. */
 const swapTokenChains = (): ChainCtx[] =>
   Object.values(CHAINS);
 
@@ -3624,12 +3740,10 @@ async function buySafetyStep(ctx: any, flow: TSwapFlow, prog: { message_id: numb
   if (flow.screenText === undefined) {
     prog = await editProgress(ctx, prog, msg.msgProgress(`auditing token on ${cc.label}…`));
     try {
-      const gecko = geckoPools(cc, flow.token!, { keys: false });
-      const s = await screenToken(flow.token!, cc, poolsOr(gecko, () => krystal.krystalPools(cc, flow.token!)));
+      const s = await screenToken(flow.token!, cc);
       flow.token = ethers.getAddress(flow.token!);
       flow.tokenSym = s.symbol && s.symbol !== '???' ? s.symbol : flow.tokenSym;
       flow.screenBahaya = s.verdict === 'BAHAYA';
-      flow.screenReasons = dangersOf(s);
       flow.screenText = formatScreen(s, { ca: flow.token!, chainLabel: cc.label });
     } catch {
       flow.screenBahaya = false;
@@ -3640,16 +3754,17 @@ async function buySafetyStep(ctx: any, flow: TSwapFlow, prog: { message_id: numb
   const extra = {
     ...html,
     ...Markup.inlineKeyboard([
-      ...(flow.screenBahaya ? [] : [[Markup.button.callback('🟢 Continue', 'buy:go')]]),
+      [Markup.button.callback('🟢 Continue', 'buy:go')],
       [Markup.button.callback('⬅️ Back', back), Markup.button.callback('❌ Cancel', 'cancel')],
     ]),
   };
-  const text = `${flow.screenText}\n\n${flow.screenBahaya ? msg.msgHighRiskBlocked(flow.screenReasons ?? []) : msg.msgBuySafetyHint(flow.tokenSym ?? '?')}`;
+  const text = `${flow.screenText}\n\n${msg.msgBuySafetyHint(flow.tokenSym ?? '?')}`;
   if (prog) return editProgress(ctx, prog, text, extra);
   return edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
 }
 
-// Step 3: pick the paying asset (BNB/USDT).
+// Step 3: pick the paying asset (ETH/USDG). On a stable chain it auto-selects USDT and
+// goes straight to size.
 function buyBaseStep(ctx: any, flow: TSwapFlow, edit: boolean) {
   const cc = CHAINS[flow.chainKey]!;
   // Buying USDT with USDT is not a choice, so drop it from the paying-asset list.
@@ -3730,7 +3845,7 @@ async function buySizeStep(ctx: any, flow: TSwapFlow, edit: boolean) {
 /** Live LP positions (v3 + v4) for a CA on a given chain. */
 async function lpForToken(ca: string, cc: ChainCtx): Promise<{ v3: store.PosRecord[]; v4: string[] }> {
   const low = ca.toLowerCase();
-  const v3 = store.active().filter((r) => chainOf(r) === cc.key && r.ca?.toLowerCase() === low);
+  const v3 = store.active().filter((r) => (r.chain ?? 'robinhood') === cc.key && r.ca?.toLowerCase() === low);
   // v4store keeps currency0/currency1, NOT the ca, so match against both.
   const v4 = v4store
     .allV4()
@@ -3769,30 +3884,29 @@ async function renderTokenHub(
     return editProgress(ctx, prog, msg.msgError('token', 'Could not read token decimals: aborted (amounts could be off by 10^12).'));
   }
 
-  // Keys for the three shown pools only: their tick spacing is the Bin figure.
-  const gecko = geckoPools(cc, ca, { maxKeys: 3 }).catch(() => null);
-  const poolList = poolsOr(gecko, () => krystal.krystalPools(cc, ca));
   const [screened, balRes] = await Promise.allSettled([
-    screenToken(ca, cc, poolList),
+    screenToken(ca, cc),
     new ethers.Contract(ca, ERC20_ABI, cc.provider).balanceOf(cc.wallet.address) as Promise<bigint>,
   ]);
   const sc = screened.status === 'fulfilled' ? screened.value : null;
-  const reasons = sc ? dangersOf(sc) : [];
-  const blocked = reasons.length > 0;
   if (sc?.symbol && sc.symbol !== '???') sym = sc.symbol;
   const bal = balRes.status === 'fulfilled' ? balRes.value : 0n;
   const balNum = Number(ethers.formatUnits(bal, dec));
   const { v3, v4 } = await lpForToken(ca, cc);
 
   // The same TOKEN STATISTICS card as a Solana CA, so every chain reads alike. The audit
-  // stays off it, except for what decides whether to buy at all (the alert below).
+  // verdict, which Solana has no equivalent of, rides along as one row rather than a card.
   // One platform per job, chosen by measurement (23 Sep 2026): stats from GMGN (every row
   // in one call), pools from GeckoTerminal (the only index that named all of $GPU's v4
   // pools). Each falls back when it cannot answer -- GeckoTerminal for stats, Krystal for
   // pools -- so a rate limit costs a source, never the card. Pools under $500 are dust.
-  const [gs, gPools, found] = await Promise.all([gmgnTokenStats(ca, cc.key).catch(() => null), gecko, poolList]);
+  const [gs, gPools] = await Promise.all([
+    gmgnTokenStats(ca, cc.key).catch(() => null),
+    // Keys for the three shown pools only: their tick spacing is the Bin figure.
+    geckoPools(cc, ca, { maxKeys: 3 }).catch(() => null),
+  ]);
   const st = gs ?? (await geckoTokenStats(cc, ca).catch(() => null));
-  const pools = (found ?? [])
+  const pools = (gPools ?? (await krystal.krystalPools(cc, ca).catch(() => [] as explore.TokenPool[])))
     .filter((p) => p.tvlUsd >= 500)
     .sort((a, b) => b.tvlUsd - a.tvlUsd);
   const shown = pools.slice(0, 3);
@@ -3811,7 +3925,7 @@ async function renderTokenHub(
   ];
   const text = msg.msgSolToken({
     symbol: sym,
-    // GMGN writes a venue suffix into some names ("GameStop • Tokenized Stock"), which
+    // GMGN writes a venue suffix into some names ("GameStop • Robinhood Token"), which
     // doubled up against the chain label that follows. Only the name before it is kept.
     name: (st?.name ?? sc?.name ?? sym).split(' • ')[0].trim(),
     ca,
@@ -3837,9 +3951,6 @@ async function renderTokenHub(
     chainReadSkipped: false,
     // Top 3 by TVL, no "more pools" note: the owner's design (23 Sep 2026).
     morePools: 0,
-    alert: blocked
-      ? { danger: true, lines: reasons }
-      : { danger: false, lines: sc ? sc.flags.filter((f) => f.onCard).map((f) => f.msg) : ['The safety check could not run, so its risks are unknown'] },
   });
 
   // EXIT buttons appear only when there is something to exit: Close LP when a position
@@ -3855,12 +3966,11 @@ async function renderTokenHub(
   if (swappable && bal > 0n) rowTok.push(Markup.button.callback('📉 Sell Token', `ca:sell:${ca}`));
   // Quick buy, paid in the chain's native coin: four fixed amounts and four shares of the
   // spendable balance. Short callbacks; the hub in memory says which token and chain.
-  // A blocked token keeps only the ways out: no quick buy and no pool button.
-  const quickUnit = cc.nativeSymbol;
-  const quick = swappable && !blocked
+  const quickUnit = cc.hasWethBase ? cc.nativeSymbol : (basesFor(cc)[0]?.symbol ?? cc.nativeSymbol);
+  const quick = swappable
     ? [
-        buyAmountPresets(scopeOfBase(false)).map((a) => Markup.button.callback(`🛒 ${a} ${quickUnit}`, `qba:${a}`)),
-        pctPresets.get(pctPresets.scoped('buy', scopeOfBase(false))).slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qbp:${p}`)),
+        buyAmountPresets(scopeOfBase(!cc.hasWethBase)).map((a) => Markup.button.callback(`🛒 ${a} ${quickUnit}`, `qba:${a}`)),
+        pctPresets.get(pctPresets.scoped('buy', scopeOfBase(!cc.hasWethBase))).slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qbp:${p}`)),
       ]
     : [];
 
@@ -3870,7 +3980,7 @@ async function renderTokenHub(
   ]);
   const kb = Markup.inlineKeyboard([
     ...quick,
-    ...(blocked ? [] : poolRows),
+    ...poolRows,
     ...(rowLp.length ? [rowLp] : []),
     ...(rowTok.length ? [rowTok] : []),
     // This card is static: its prices are frozen at the second you pasted the CA. For a
@@ -3888,9 +3998,9 @@ async function renderTokenHub(
     dec,
     // The full audit, kept for the Audit button and for the flows that quote it.
     screenText: sc ? formatScreen(sc, { ca, chainLabel: cc.label }) : msg.msgScreeningFailed(),
-    bahaya: blocked,
+    bahaya: sc?.verdict === 'BAHAYA',
     pools: shown,
-    reasons,
+    reasons: (sc?.flags ?? []).filter((f) => f.level === 'BAHAYA').map((f) => f.msg),
     failed: !sc,
   });
   return editProgress(ctx, prog, text, { ...html, ...kb });
@@ -3940,7 +4050,6 @@ bot.action(/^ca:(add|buy|close|sell):(0x[0-9a-fA-F]{40})$/, async (ctx) => {
   }
 
   if (what === 'buy') {
-    if (h.bahaya) return refuseRisky(ctx, h.reasons);
     // The SAFETY card is skipped (the verdict is already on the hub), going straight to base and amount.
     tswapFlows.set(ctx.from!.id, {
       chainKey: h.chainKey,
@@ -4030,13 +4139,11 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
   if (!edit) resetFlows(ctx.from.id);
   const prog = edit ? prevMsg : await ctx.reply(msg.msgProgress('reading Solana…'), html);
   let view: Awaited<ReturnType<typeof solTokenView>>;
-  let risk: Awaited<ReturnType<typeof mintRisk>>;
   try {
-    [view, risk] = await Promise.all([solTokenView(mint), mintRisk(mint)]);
+    view = await solTokenView(mint);
   } catch (e) {
     return editProgress(ctx, prog, msg.msgError('token', (e as Error).message));
   }
-  const blocked = !!risk?.danger.length;
   const f = view.facts;
   // No facts means DexScreener knows no Solana pair at all, so not even the symbol is
   // known. That is a different answer from "no DLMM pool", which the card handles itself.
@@ -4077,9 +4184,6 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
     offBaseCount: view.offBaseCount,
     chainReadSkipped: view.chainReadSkipped,
     morePools: Math.max(0, view.pools.length - shown.length),
-    alert: blocked
-      ? { danger: true, lines: risk!.danger }
-      : { danger: false, lines: risk?.caution ?? ['Its mint account could not be read, so whether its creator can freeze or take it is unknown. Buying waits until it can be'] },
   });
   // One button per shown pool, opening it on Meteora. They are URL buttons, not actions:
   // opening an LP on Solana is not built yet, and a button that promised it would be a lie.
@@ -4104,20 +4208,17 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
   // Quick buy straight from the card: four fixed SOL amounts, four shares of the spendable
   // balance. 'qsa:' + lamports + mint stays under Telegram's 64-byte callback limit.
   solCardSym.set(mint, sym);
-  // A blocked token gets no buy and no pool button. Its ways out are on /swap and /positions.
-  if (!blocked) {
-    kb.push(buyAmountPresets('sol').map((a) => Markup.button.callback(`🛒 ${a} SOL`, `qsa:${Math.round(a * 1e9)}:${mint}`)));
-    kb.push(pctPresets.get('buy.sol').slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qsp:${p}:${mint}`)));
-    // One pool per row, above Refresh, named like the pool list: "$GROK/$SOL (bin 100, fee 2%)".
-    shown.forEach((p, i) =>
-      kb.push([
-        Markup.button.callback(
-          `$${sym}/$${p.baseSymbol} (bin ${p.binStep ?? '?'}, fee ${p.baseFeePct == null ? '?' : `${Number(p.baseFeePct.toFixed(2))}%`})`,
-          `sollp:${i}`,
-        ),
-      ]),
-    );
-  }
+  kb.push(buyAmountPresets('sol').map((a) => Markup.button.callback(`🛒 ${a} SOL`, `qsa:${Math.round(a * 1e9)}:${mint}`)));
+  kb.push(pctPresets.get('buy.sol').slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qsp:${p}:${mint}`)));
+  // One pool per row, above Refresh, named like the pool list: "$GROK/$SOL (bin 100, fee 2%)".
+  shown.forEach((p, i) =>
+    kb.push([
+      Markup.button.callback(
+        `$${sym}/$${p.baseSymbol} (bin ${p.binStep ?? '?'}, fee ${p.baseFeePct == null ? '?' : `${Number(p.baseFeePct.toFixed(2))}%`})`,
+        `sollp:${i}`,
+      ),
+    ]),
+  );
   kb.push([
     // 'solref:' + a 44-character base58 mint is 51 bytes, inside Telegram's 64-byte limit.
     Markup.button.callback('🔄 Refresh', `solref:${mint}`),
@@ -4138,29 +4239,19 @@ async function startSolToken(ctx: any, mint: string, edit = false, prevMsg?: any
  *
  * Jupiter rather than LI.FI: see src/solana/jupiter.ts.
  */
-type SolBuyFlow = {
-  mint: string; symbol: string; decimals: number | null; startedAt: number; lamports?: bigint; quote?: jupiter.Quote;
-  /** Tapped on the token card, which stays up: there is no buy card, so nothing is open and no amount is awaited. */
-  quick?: boolean;
-};
-const solBuyFlows = new FlowMap<SolBuyFlow>(/^(?:solamt|solbuya):|^solgo$/, 'Expired. Paste the CA again.');
+type SolBuyFlow = { mint: string; symbol: string; decimals: number | null; startedAt: number; lamports?: bigint; quote?: jupiter.Quote };
+const solBuyFlows = new Map<number, SolBuyFlow>();
+registerFlowReset((uid) => solBuyFlows.delete(uid));
 
 /** Left behind for fees and the token account's rent, so a 100% buy still lands.
  *  0.01 covers a Jupiter swap's fee many times over; the token account rent is 0.00204. */
 const SOL_RESERVE_LAMPORTS = 10_000_000n;
+/** 3%, which is what a DLMM-era token actually needs. Not yet adjustable from /settings. */
+const SOL_SLIPPAGE_BPS = 300;
+/** Sell retries (close, sweep) widen step by step, never past 10% -- same ceiling as SLIP_MAX_PCT on EVM. */
+const SOL_SLIP_LADDER = [300, 500, 800, 1000];
 
 const fmtSol = (lamports: bigint): string => (Number(lamports) / jupiter.LAMPORTS).toFixed(4);
-
-/**
- * Why this token may not be bought or LPed into, as the card that says so; null when it may.
- * Asked again at every tap, not only when the token card was drawn: that card can be hours old,
- * or its own read may have failed.
- */
-async function solRefusal(mint: string): Promise<string | null> {
-  const r = await mintRisk(mint);
-  if (!r) return msg.msgError('token', 'Its mint account could not be read (RPC busy), so whether its creator can freeze or take the tokens is unknown. Nothing was sent.');
-  return r.danger.length ? msg.msgHighRiskBlocked(r.danger) : null;
-}
 
 /**
  * Opening a Meteora DLMM position from a pool button.
@@ -4172,11 +4263,13 @@ async function solRefusal(mint: string): Promise<string | null> {
 type SolPoolPick = { pool: string; pair: string; baseSymbol: string; binStep: number | null; baseFeePct: number | null; mint: string };
 /** What the last CA card offered, per user: the buttons carry an index, not an address. */
 const solPoolPicks = new Map<number, { at: number; pools: SolPoolPick[] }>();
-bindButtons(/^sollp:/, 'Expired. Paste the CA again.', (uid) => solPoolPicks.get(uid));
 /** limitBin: a limit entry's target bin; the range hangs from it (solana/lp.ts binEdges). */
 type SolLpFlow = { pick: SolPoolPick; startedAt: number; rangePct?: number; bins?: number; legs?: number; even?: boolean; limitBin?: number };
-const solLpFlows = new FlowMap<SolLpFlow>(/^(?:sollpr|sollpl|sollpa|sollpp):|^sollpback$/, 'Expired. Paste the CA again.');
-registerFlowReset((uid) => void solPoolPicks.delete(uid));
+const solLpFlows = new Map<number, SolLpFlow>();
+registerFlowReset((uid) => {
+  solLpFlows.delete(uid);
+  solPoolPicks.delete(uid);
+});
 
 /**
  * Held back on an LP: fees AND rent.
@@ -4231,8 +4324,6 @@ bot.action(/^sollp:(\d+)$/, async (ctx) => {
     );
   }
   await ctx.answerCbQuery();
-  const refusal = await solRefusal(pick.mint);
-  if (refusal) return ctx.reply(refusal, html);
   solLpFlows.set(ctx.from!.id, { pick, startedAt: Date.now() });
   return solLpRangeCard(ctx, pick, false);
 });
@@ -4317,16 +4408,9 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
   if (!kp) return ctx.reply(msg.msgError('add', 'No Solana key connected.'), html);
   const show = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
-  const refusal = await solRefusal(f.pick.mint);
-  if (refusal) {
-    solLpFlows.spend(ctx.from.id, f);
-    return show(refusal);
-  }
   const spendable = await solSpendable(kp.publicKey, SOL_LP_RESERVE_LAMPORTS).catch(() => null);
   if (spendable === null) return show(msg.msgError('add', 'The SOL balance could not be read (RPC busy). Try again in a moment.'));
   if (lamports <= 0n) return show(msg.msgError('add', 'That amount rounds to zero.'));
-  const over = overCap(CAPS.sol, Number(lamports) / jupiter.LAMPORTS);
-  if (over) return show(msg.msgError('add', over));
   if (lamports > spendable) {
     // The reserve is named here rather than on the card, so the number appears exactly
     // where it stops something happening.
@@ -4344,16 +4428,18 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
   // is refused too -- unknown is not "free".
   const cost = await quoteOpenCost(f.pick.pool, f.rangePct ?? 10, pctPresets.shape(), undefined, f.limitBin).catch(() => null);
   if (!cost || cost.total <= 0 || cost.refundable / cost.total < SOL_LP_MIN_REFUND) {
-    solLpFlows.spend(ctx.from.id, f);
+    solLpFlows.delete(ctx.from.id);
     return show(msg.msgSolLpNonRefund({ pair: f.pick.pair, cost }), {
       ...html,
       ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'positions_back')]]),
     });
   }
-  // Used up BEFORE the send: a second tap must not open a second position, and a Cancel tapped
-  // while the cost was read still counts.
-  if (!solLpFlows.spend(ctx.from.id, f)) return;
-  if (config.safety.dryRun) return show(msg.msgDryRunAddDone());
+  if (config.safety.dryRun) {
+    solLpFlows.delete(ctx.from.id);
+    return show(msg.msgDryRunAddDone());
+  }
+  // Cleared BEFORE the send: a second tap must not open a second position.
+  solLpFlows.delete(ctx.from.id);
   const prog = edit ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id } : undefined;
   const say = (text: string, extra: Record<string, unknown> = html) =>
     prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
@@ -4403,7 +4489,7 @@ async function solLpOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boolean
     );
   } catch (e) {
     console.error(`[sol-lp] ${f.pick.pool} ${fmtSol(lamports)} SOL failed:`, (e as Error).message);
-    return say(msg.msgError('add', e));
+    return say(msg.msgError('add', (e as Error).message));
   }
 }
 
@@ -4424,7 +4510,7 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     ? costs.reduce<OpenCostT>((a, c) => ({ refundable: a.refundable + c!.refundable, nonRefundable: a.nonRefundable + c!.nonRefundable, total: a.total + c!.total }), { refundable: 0, nonRefundable: 0, total: 0 })
     : null;
   if (!cost || cost.total <= 0 || cost.refundable / cost.total < SOL_LP_MIN_REFUND) {
-    solLpFlows.spend(ctx.from.id, f);
+    solLpFlows.delete(ctx.from.id);
     return show(msg.msgSolLpNonRefund({ pair: f.pick.pair, cost }), {
       ...html,
       ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'positions_back')]]),
@@ -4437,8 +4523,11 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     return show(msg.msgError('add', `${legs.length} legs need about ${fmtSol(rent)} SOL of rent on top of the deposit (it comes back on close). Lower the amount or the legs.`));
   }
   if (legs.some((l) => l.amount <= 0n)) return show(msg.msgError('add', 'The amount is too small to split across that many legs.'));
-  if (!solLpFlows.spend(ctx.from.id, f)) return;
-  if (config.safety.dryRun) return show(msg.msgDryRunAddDone());
+  if (config.safety.dryRun) {
+    solLpFlows.delete(ctx.from.id);
+    return show(msg.msgDryRunAddDone());
+  }
+  solLpFlows.delete(ctx.from.id);
   const prog = edit ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id } : undefined;
   const say = (text: string, extra: Record<string, unknown> = html) =>
     prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
@@ -4451,7 +4540,7 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
     const dep = await solToBase(f, lamports, kp);
     if (dep !== lamports) for (const l of legs) l.amount = (l.amount * dep) / lamports;
   } catch (e) {
-    return say(msg.msgError('add', e));
+    return say(msg.msgError('add', (e as Error).message));
   }
   for (let k = 0; k < legs.length; k++) {
     await say(msg.msgProgress(`opening leg ${k + 1}/${legs.length} of ${fmtSol(lamports)} SOL into ${f.pick.pair}…`));
@@ -4477,8 +4566,9 @@ async function solLadderOpen(ctx: any, f: SolLpFlow, lamports: bigint, edit: boo
       });
     } catch (e) {
       console.error(`[sol-lp] ladder leg ${k + 1}/${legs.length} failed:`, (e as Error).message);
-      const why = new Error(`Leg ${k + 1} of ${legs.length} failed: ${(e as Error).message}. ${k} leg${k === 1 ? ' is' : 's are'} open and listed in /positions.`);
-      return say(msg.msgError('add', Object.assign(why, e)));
+      return say(
+        msg.msgError('add', `Leg ${k + 1} of ${legs.length} failed: ${(e as Error).message}. ${k} leg${k === 1 ? ' is' : 's are'} open and listed in /positions.`),
+      );
     }
   }
   const gas = await solTxFee(sigs[sigs.length - 1]);
@@ -4584,13 +4674,6 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   const show = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
   if (lamports <= 0n) return show(msg.msgError('buy', 'That amount rounds to zero.'));
-  const over = overCap(CAPS.sol, Number(lamports) / jupiter.LAMPORTS);
-  if (over) return show(msg.msgError('buy', over));
-  const refusal = await solRefusal(f.mint);
-  if (refusal) {
-    solBuyFlows.spend(ctx.from!.id, f);
-    return show(refusal);
-  }
   let q: jupiter.Quote;
   try {
     q = await jupiter.quote(jupiter.WSOL, f.mint, lamports, SOL_SLIPPAGE_BPS);
@@ -4612,15 +4695,14 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
   // enforced on-chain by Jupiter, the reserve was held back before this point, and the
   // amount was checked against the spendable balance.
   if (!config.safety.dryRun) {
-    // Used up BEFORE the send: a second tap or a second typed amount must not buy twice, and a
-    // Cancel tapped while the quote was read still counts.
-    if (!f.quick && !solBuyFlows.spend(ctx.from!.id, f)) return;
     await show(msg.msgProgress(`buying ${fmtSol(lamports)} SOL of $${f.symbol}…`));
     const prog = edit
       ? { message_id: (ctx.callbackQuery!.message as { message_id: number }).message_id }
       : undefined;
     const say = (text: string, extra: Record<string, unknown> = html) =>
       prog ? editProgress(ctx, prog, text, extra) : ctx.reply(text, extra);
+    // Cleared BEFORE the send: a second tap or a second typed amount must not buy twice.
+    solBuyFlows.delete(ctx.from!.id);
     try {
       const sig = await jupiter.executeSwap(q, kp);
       const px = await solUsd().catch(() => null);
@@ -4645,16 +4727,11 @@ async function solBuyQuoteCard(ctx: any, f: SolBuyFlow, lamports: bigint, edit: 
       // this line existed that sentence was simply untrue: journald held nothing at all
       // for a failed Solana money path.
       console.error(`[sol-buy] ${f.mint} ${fmtSol(lamports)} SOL failed:`, (e as Error).message);
-      return say(msg.msgError('buy', e));
+      return say(msg.msgError('buy', (e as Error).message));
     }
   }
 
-  // DRY_RUN keeps the card and its button, so the numbers can be read without a send. A quick
-  // buy has a card from here on, so from here on it is the open flow.
-  if (f.quick) {
-    f.quick = false;
-    solBuyFlows.set(ctx.from!.id, f);
-  }
+  // DRY_RUN keeps the card and its button, so the numbers can be read without a send.
   return show(
     msg.msgSolBuyConfirm({
       symbol: f.symbol,
@@ -4764,13 +4841,14 @@ async function solQuickBuy(ctx: any, mint: string, lamportsOf: (spendable: bigin
   const lamports = lamportsOf(spendable);
   if (lamports > spendable)
     return ctx.reply(msg.msgError('buy', `Only ${fmtSol(spendable)} SOL is spendable (${fmtSol(SOL_RESERVE_LAMPORTS)} is kept for fees).`), html);
-  const f: SolBuyFlow = { mint, symbol: solCardSym.get(mint) ?? '?', decimals: await mintDecimals(mint), startedAt: Date.now(), quick: true };
+  const f: SolBuyFlow = { mint, symbol: solCardSym.get(mint) ?? '?', decimals: await mintDecimals(mint), startedAt: Date.now() };
+  solBuyFlows.set(ctx.from!.id, f);
   // A new message, so the token card stays up for the next tap.
   return solBuyQuoteCard(ctx, f, lamports, false, kp);
 }
 
-bot.action(/^qsa:(\d+):(\w+)$/, (ctx) => oncePerTap(ctx, () => solQuickBuy(ctx, ctx.match[2], () => BigInt(ctx.match[1]))));
-bot.action(/^qsp:([\d.]+):(\w+)$/, (ctx) => oncePerTap(ctx, () => solQuickBuy(ctx, ctx.match[2], (sp) => pctOf(sp, Number(ctx.match[1])))));
+bot.action(/^qsa:(\d+):(\w+)$/, (ctx) => solQuickBuy(ctx, ctx.match[2], () => BigInt(ctx.match[1])));
+bot.action(/^qsp:([\d.]+):(\w+)$/, (ctx) => solQuickBuy(ctx, ctx.match[2], (sp) => pctOf(sp, Number(ctx.match[1]))));
 
 bot.action(/^solbuya:(\d+)$/, async (ctx) => {
   const f = solBuyFlows.get(ctx.from!.id);
@@ -4873,7 +4951,7 @@ async function cmdBuy(ctx: any) {
   resetFlows(ctx.from.id);
   const ca = ((ctx.message?.text as string) || '').trim().split(/\s+/)[1];
   if (!ca) {
-    tswapFlows.set(ctx.from.id, { chainKey: DEFAULT_CHAIN, buy: true, awaitingCA: true, startedAt: Date.now() });
+    tswapFlows.set(ctx.from.id, { chainKey: 'robinhood', buy: true, awaitingCA: true, startedAt: Date.now() });
     return buyAskCA(ctx, false);
   }
   const prog = await ctx.reply(msg.msgProgress('detecting chain…'), html);
@@ -4895,11 +4973,10 @@ bot.action('buy:go', async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
   if (!flow?.token) return ctx.answerCbQuery('Expired. Start again with /buy.');
   await ctx.answerCbQuery();
-  if (flow.screenBahaya) return void (await refuseRisky(ctx, flow.screenReasons));
   await buyBaseStep(ctx, flow, true);
 });
 
-bot.action(/^buybase:(weth|usdt)$/, async (ctx) => {
+bot.action(/^buybase:(weth|usdg|usdt)$/, async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
   if (!flow?.token) return ctx.answerCbQuery('Expired. Start again with /buy.');
   flow.base = baseOf(CHAINS[flow.chainKey]!, ctx.match[1] as BaseKind);
@@ -5026,27 +5103,26 @@ function hubBuyFlow(ctx: any): TSwapFlow | null {
     tokenDec: h.dec,
     screenText: h.screenText,
     screenBahaya: h.bahaya,
-    screenReasons: h.reasons,
     fromHub: true,
     base,
-    quick: true,
     startedAt: Date.now(),
   };
+  tswapFlows.set(ctx.from!.id, flow);
   return flow;
 }
 
-bot.action(/^qba:([\d.]+)$/, (ctx) => oncePerTap(ctx, async () => {
+bot.action(/^qba:([\d.]+)$/, async (ctx) => {
   const flow = hubBuyFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery('Quoting…');
   return buyFromAmount(ctx, flow, ctx.match[1]);
-}));
-bot.action(/^qbp:([\d.]+)$/, (ctx) => oncePerTap(ctx, async () => {
+});
+bot.action(/^qbp:([\d.]+)$/, async (ctx) => {
   const flow = hubBuyFlow(ctx);
   if (!flow) return ctx.answerCbQuery('Expired. Paste the CA again.');
   await ctx.answerCbQuery('Quoting…');
   return buyFromPct(ctx, flow, Number(ctx.match[1]));
-}));
+});
 
 bot.action('buyback:size', async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
@@ -5059,7 +5135,7 @@ bot.action('buyback:size', async (ctx) => {
 // chain picker when there is only one base.
 // ── /sell = the holdings-first flow ──────────────────────────────────────────
 // /sell: list the tokens held, pick one, pick a percentage or amount, preview, confirm,
-//   result. The receiving base is chosen AUTOMATICALLY, by best USD value: BNB vs USDT.
+//   result. The receiving base is chosen AUTOMATICALLY, by best USD value: ETH vs USDG/USDT.
 type SellHolding = {
   ca: string;
   symbol: string;
@@ -5070,16 +5146,30 @@ type SellHolding = {
   chainKey?: string; // the chain the token is held on, used by the sell execution path
 };
 
+async function bsFetch(url: string): Promise<any | null> {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    const r = await fetch(url, { headers: EXPLORER_HEADERS, signal: ctrl.signal });
+    clearTimeout(timer);
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// ERC20 tokens (not bases) with a balance above zero. Blockscout first, on-chain fallback.
 /**
  * Every ERC-20 the WALLET holds, straight from the node.
  *
- * Alchemy answers `alchemy_getTokenBalances` on BSC; a node that
+ * Alchemy answers `alchemy_getTokenBalances` on Robinhood, BSC, Base and Arc; a node that
  * does not know the method just errors, and the caller falls back to the journal. This is
  * the only source that can see a token the bot never touched.
  */
 async function walletErc20s(cc: ChainCtx): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>();
-  // Straight at the primary endpoint: only its vendor can know this method.
+  // Straight at the primary endpoint: cc.provider may be a FallbackProvider, which has no
+  // .send() for a vendor method like this one.
   // Fail fast: with ethers' default 429 backoff a capped Alchemy plan held /portfolio for
   // 196s (30 Sep 2026). A miss here only costs the tokens the bot never touched.
   const req = new ethers.FetchRequest(cc.rpcUrl);
@@ -5103,15 +5193,47 @@ async function walletErc20s(cc: ChainCtx): Promise<Map<string, bigint>> {
 
 async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
   // Only wrapped-native is skipped (that is /unwrap's job, not a swap).
-  // The stablecoin bases are DELIBERATELY included: turning them back into
+  // The stablecoin bases (USDT/USDG) are DELIBERATELY included: turning them back into
   // native is a reasonable thing to ask, and without it USDT on BSC has no way out.
   const skip = new Set<string>([cc.wethAddress.toLowerCase()]);
   // Tokens we have TOUCHED before (bought or LP'd) count as legitimate even without a market price.
   const known = new Set<string>();
-  for (const t of journal.recentTokens(80)) if (t.ca && chainOf(t) === cc.key) known.add(t.ca.toLowerCase());
+  for (const t of journal.recentTokens(80)) if (t.ca) known.add(t.ca.toLowerCase());
   for (const p of store.active()) if (p.ca) known.add(p.ca.toLowerCase());
   const out: SellHolding[] = [];
-  // Candidates come from the WALLET
+  if (cc.blockscout) {
+    const data = await bsFetch(`${cc.blockscout}/addresses/${cc.wallet.address}/token-balances`);
+    for (const it of Array.isArray(data) ? data : []) {
+      const tk = it?.token;
+      const ca = tk?.address_hash || tk?.address;
+      if (!tk || !ca || (tk.type && tk.type !== 'ERC-20')) continue;
+      const cal = String(ca).toLowerCase();
+      if (skip.has(cal)) continue;
+      let balWei: bigint;
+      try { balWei = BigInt(it.value ?? '0'); } catch { continue; }
+      if (balWei <= 0n) continue;
+      const rate = Number(tk.exchange_rate ?? 0);
+      // Airdrop spam guard: only tokens with VALUE (an exchange_rate) or ones we have traded.
+      if (!(rate > 0) && !known.has(cal)) continue;
+      // Blockscout sometimes leaves decimals empty, and guessing 18 gets the sell amount wrong.
+      let dec: number;
+      if (tk.decimals != null) dec = Number(tk.decimals);
+      else {
+        const d = await new ethers.Contract(ca, ERC20_ABI, cc.provider)
+          .decimals()
+          .catch(() => null);
+        if (d === null) continue; // it cannot be confirmed, so do not offer it for sale
+        dec = Number(d);
+      }
+      const amountNum = Number(ethers.formatUnits(balWei, dec));
+      out.push({ ca: ethers.getAddress(ca), symbol: String(tk.symbol || '?'), dec, balWei, amountNum, usd: rate ? amountNum * rate : null });
+    }
+    await addStableBases(cc, out);
+    await addNativeHolding(cc, out);
+    out.sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0));
+    return out.filter(sellable).slice(0, SELL_HOLDINGS_CAP);
+  }
+  // No Blockscout on this chain (BSC, Base, HyperEVM, Arc). Candidates come from the WALLET
   // ITSELF where the RPC can enumerate them -- Alchemy answers alchemy_getTokenBalances --
   // and from the journal plus live positions everywhere else.
   //
@@ -5119,7 +5241,7 @@ async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
   // appeared: /swap could only offer what the journal already knew about, which is why a
   // meme held on BSC had no way out.
   const cand = new Map<string, string>();
-  for (const t of journal.recentTokens(40)) if (t.ca && chainOf(t) === cc.key) cand.set(t.ca.toLowerCase(), t.symbol);
+  for (const t of journal.recentTokens(40)) if (t.ca) cand.set(t.ca.toLowerCase(), t.symbol);
   for (const p of store.active()) if (p.ca) cand.set(p.ca.toLowerCase(), p.symbol);
   const scanned = await walletErc20s(cc).catch(() => new Map<string, bigint>());
   for (const ca of scanned.keys()) if (!cand.has(ca)) cand.set(ca, '?');
@@ -5162,12 +5284,13 @@ async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
 const NATIVE_SELL_RESERVE = ethers.parseEther('0.0005');
 
 /**
- * The NATIVE balance (BNB) as a sell candidate into a stablecoin. It is recorded
+ * The NATIVE balance (ETH/BNB) as a sell candidate into a stablecoin. It is recorded
  * under the wrapped-native address: the execution path wraps as needed before swapping,
  * and the receiving side falls to the stablecoin automatically (the same base the sold
  * token is dropped for).
  */
 async function addNativeHolding(cc: ChainCtx, out: SellHolding[]): Promise<void> {
+  if (!cc.hasWethBase) return;
   if (!basesFor(cc).some((b) => isStableBase(b.kind))) return; // there is nothing to sell into
   try {
     const raw: bigint = await cc.provider.getBalance(cc.wallet.address);
@@ -5188,8 +5311,10 @@ async function addNativeHolding(cc: ChainCtx, out: SellHolding[]): Promise<void>
   }
 }
 
-/** This chain's stablecoin base balance (USDT) as a sell candidate. */
+/** This chain's stablecoin base balance (USDT/USDG) as a sell candidate. */
 async function addStableBases(cc: ChainCtx, out: SellHolding[]): Promise<void> {
+  // It needs a native counterpart: without one there is no sensible swap destination.
+  if (!cc.hasWethBase) return;
   for (const b of basesFor(cc)) {
     if (!isStableBase(b.kind)) continue;
     if (out.some((h) => h.ca.toLowerCase() === b.address.toLowerCase())) continue;
@@ -5233,7 +5358,7 @@ function sellAmountStep(ctx: any, flow: TSwapFlow, edit: boolean) {
   const back = flow.sellList ? 'sellback:list' : flow.fromHub ? 'hub:back' : 'cancel';
   // Four amounts worth that much of the chain's native coin, and four shares of the
   // holding (/settings -> Swap Token).
-  const nat = CHAINS[flow.chainKey]?.nativeSymbol ?? getChain().nativeSymbol;
+  const nat = CHAINS[flow.chainKey]?.nativeSymbol ?? 'ETH';
   const rows = [
     pctPresets.get('sellamt').slice(0, 4).map((a) => Markup.button.callback(`${a} ${nat}`, `sellamt:${a}`)),
     pctPresets.get('sell').slice(0, 4).map((p) => Markup.button.callback(`${p}%`, `sellpct:${p}`)),
@@ -5249,13 +5374,15 @@ function sellAmountStep(ctx: any, flow: TSwapFlow, edit: boolean) {
 }
 
 /**
- * The sell preview card. The payout is ALWAYS the native coin, at the owner's request on
- * 2 Aug 2026: automatic selection between bases made /sell sometimes land in a stablecoin
- * unasked, and mixed PnL across two denominations.
+ * The sell preview card. The payout is ALWAYS ETH, at the owner's request on 2 Aug 2026.
  *
- * A token whose liquidity is only in a USDT pool is still served: the pools are also asked by
- * way of USDT (swapRoute.ts). So this does not narrow what can be sold, it only fixes where it
- * ends up.
+ * There used to be automatic base selection here: ETH/USDG/USDT were compared by USD
+ * value and the highest won. That made /sell sometimes land in a stablecoin unasked, and
+ * mixed PnL across two denominations. Now there is no choice at all.
+ *
+ * A token whose liquidity is only in a USDG pool is still served: swapTokenToEthRobust
+ * carries a 2-hop token->USDG->ETH route internally. So "always ETH" does not narrow what
+ * can be sold, it only fixes where it ends up.
  */
 async function sellPreview(ctx: any, flow: TSwapFlow, amountWei: bigint, amtLabel: string) {
   const cc = CHAINS[flow.chainKey]!;
@@ -5270,7 +5397,7 @@ async function sellPreview(ctx: any, flow: TSwapFlow, amountWei: bigint, amtLabe
     ? basesFor(cc).find((b) => isStableBase(b.kind))
     : basesFor(cc).find((b) => b.wrappable);
   if (!dest) {
-    tswapFlows.spend(ctx.from!.id, flow);
+    tswapFlows.delete(ctx.from!.id);
     return editProgress(
       ctx,
       prog,
@@ -5346,9 +5473,11 @@ bot.action('sell:start', async (ctx) => {
 
 // ---------- Solana: token -> SOL through Jupiter, picked from the /swap list ----------
 const solSellLists = new Map<number, SolHolding[]>();
-bindButtons(/^solsell:/, 'Expired. Open /swap again.', (uid) => solSellLists.get(uid));
-const solSellPick = new FlowMap<SolHolding & { startedAt: number }>(/^(?:solsellp|solsella):|^solselltype$/, 'Expired. Open /swap again.');
-registerFlowReset((uid) => void solSellLists.delete(uid));
+const solSellPick = new Map<number, SolHolding & { startedAt: number }>();
+registerFlowReset((uid) => {
+  solSellLists.delete(uid);
+  solSellPick.delete(uid);
+});
 
 bot.action(/^solsell:(\d+)$/, async (ctx) => {
   const h = solSellLists.get(ctx.from!.id)?.[Number((ctx.match as RegExpMatchArray)[1])];
@@ -5383,7 +5512,7 @@ bot.action(/^solsellp:([\d.]+)$/, async (ctx) => {
   // and left dust behind (0.36 NPC, 26 Sep 2026).
   const kp = solWallet.keypair();
   const live = pct === 100 && kp && h.mint !== jupiter.WSOL ? await splHave(kp, h.mint) : null;
-  if (live !== null && live > 0n) return solSellExec(ctx, h, live, true, live);
+  if (live !== null && live > 0n) return solSellExec(ctx, { ...h, raw: live }, live, true);
   return solSellExec(ctx, h, pctOf(h.raw, pct), true);
 });
 
@@ -5425,12 +5554,8 @@ export async function handleSolSellAmount(ctx: any, raw: string): Promise<boolea
   return true;
 }
 
-/**
- * Quote and send one Solana swap: SOL goes to USDC, any other token to SOL.
- * `pick` is the open flow, used up by the send. `held` is a newer balance than the one on its card.
- */
-async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, amount: bigint, edit: boolean, held = pick.raw): Promise<unknown> {
-  const h = { ...pick, raw: held };
+/** Quote and send one Solana swap: SOL goes to USDC, any other token to SOL. */
+async function solSellExec(ctx: any, h: SolHolding, amount: bigint, edit: boolean): Promise<unknown> {
   const kp = solWallet.keypair();
   const say = (text: string, extra: Record<string, unknown> = html) =>
     edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
@@ -5442,8 +5567,8 @@ async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, a
     const max = isSol ? `${fmtSol(h.raw)} SOL (${fmtSol(SOL_RESERVE_LAMPORTS)} is kept for fees)` : `${fmt4(h.amount)} ${h.symbol}`;
     return say(msg.msgError('swap', `That is more than you hold. Max: ${max}.`));
   }
-  // Used up BEFORE the send: a second tap must not sell twice.
-  if (!solSellPick.spend(ctx.from.id, pick)) return;
+  // Cleared BEFORE the send: a second tap must not sell twice.
+  solSellPick.delete(ctx.from.id);
   if (config.safety.dryRun) return say(msg.msgDryRunAddDone());
   const out = isSol ? SOL_USDC : { mint: jupiter.WSOL, symbol: 'SOL', decimals: 9 };
   const sold = isSol ? fmtSol(amount) : fmt4((h.amount * Number(amount)) / Number(h.raw));
@@ -5479,7 +5604,7 @@ async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, a
     return;
   } catch (e) {
     console.error(`[sol-sell] ${h.mint} ${amount} failed:`, (e as Error).message);
-    return show(msg.msgError('swap', e));
+    return show(msg.msgError('swap', (e as Error).message));
   }
 }
 
@@ -5570,7 +5695,7 @@ async function gasPaid(cc: ChainCtx, hashes: string[]): Promise<string | null> {
     for (const rc of rcs) if (rc) wei += rc.gasUsed * (rc.gasPrice ?? 0n);
     if (wei === 0n) return null;
     const nat = Number(ethers.formatEther(wei));
-    const px = await getEthUsd(cc.wethAddress, cc).catch(() => null);
+    const px = cc.hasWethBase ? await getEthUsd(cc.wethAddress, cc).catch(() => null) : 1;
     const natLabel = `${Number(nat.toPrecision(3))} ${cc.nativeSymbol}`;
     return px ? `$${(nat * px).toFixed(nat * px < 0.01 ? 4 : 2)} (${natLabel})` : natLabel;
   } catch {
@@ -5601,10 +5726,9 @@ bot.action(/^solpos:(\w{8})$/, async (ctx) => {
   if (!ref) return ctx.answerCbQuery('Expired. Open /positions again.');
   await ctx.answerCbQuery('Loading…');
   // Merged like /positions merges them: a ladder's card shows the whole ladder, not leg 1.
-  const { rows, unread } = await solanaRows();
+  const rows = await solanaRows().catch(() => [] as PosRow[]);
   collapseLadderRows(rows);
   const row = rows.find((r) => r.id === ctx.match[1]);
-  if (!row && unread) return ctx.reply(msg.msgError('positions', 'this position could not be read; try again in a moment'), html);
   if (!row) return ctx.reply(msg.msgAlreadyClosed(ctx.match[1]), html);
   const c = solPosCard(row, ref.pool);
   return ctx.reply(c.text, c.extra);
@@ -5643,6 +5767,7 @@ function solCardKeyboard(id: string, pool: string) {
   return Markup.inlineKeyboard([
     [Markup.button.callback('⛔ Close Position', `solcl:${id}`)],
     [Markup.button.callback('🎯 Take Profit', `tp:sol:${id}`)],
+    [Markup.button.callback('🛡️ Stop Loss', `sl:sol:${id}`)],
     ...flip,
     [Markup.button.url('🔍 Meteora', `https://app.meteora.ag/dlmm/${pool}`), Markup.button.callback('📊 Positions', 'positions')],
   ]);
@@ -5672,7 +5797,7 @@ bot.action(/^solcl:(\w{8})$/, async (ctx) => {
  */
 function solSweepLater(chatId: number, mint: string, amount: bigint, position: string, symbol: string, onDone?: (lamports: bigint) => void): void {
   let tries = 0;
-  const tick = () => inBackground(async () => {
+  const tick = async () => {
     const kp = solWallet.keypair();
     if (!kp) return;
     tries++;
@@ -5688,17 +5813,17 @@ function solSweepLater(chatId: number, mint: string, amount: bigint, position: s
         .sendMessage(chatId, msg.msgSwept({ symbol, tokenId: position.slice(0, 8), amountLabel: `${Number((Number(out) / 1e9).toFixed(5))} SOL`, dryRun: false }), html)
         .catch(() => {});
     } catch (e) {
-      const { message } = e as Error;
-      if (tries >= 30 || mayLand(e)) {
-        console.error(`[sol-sweep] ${symbol} gave up after ${tries} tries:`, message.slice(0, 120));
-        const why = mayLand(e) ? Object.assign(new Error(`$${symbol}: ${message}`), e) : `$${symbol} could not be sold for SOL after 15 minutes. It is in your wallet: sell it with /swap.`;
-        await bot.telegram.sendMessage(chatId, msg.msgError('sweep', why), html).catch(() => {});
+      if (tries >= 30) {
+        console.error(`[sol-sweep] ${symbol} gave up after ${tries} tries:`, (e as Error).message.slice(0, 120));
+        await bot.telegram
+          .sendMessage(chatId, msg.msgError('sweep', `$${symbol} could not be sold for SOL after 15 minutes. It is in your wallet: sell it with /swap.`), html)
+          .catch(() => {});
         onDone?.(0n);
         return;
       }
       setTimeout(tick, 30_000);
     }
-  });
+  };
   setTimeout(tick, 5_000);
 }
 
@@ -5792,7 +5917,7 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
   // No entry: recover it now, while the position is still listed. Without one the close books
   // nothing in /pnl and draws no PnL card (HUNG 6EH5, closed by PHILIPS 12 Nov 2026).
   if (!leg0) {
-    const p = (await solPositions(kp.publicKey).catch(() => null))?.list.find((x) => x.position === ref.position);
+    const p = (await solPositions(kp.publicKey).catch(() => [])).find((x) => x.position === ref.position);
     if (p) leg0 = await backfillSol(p, (await solTokenView(p.tokenMint).catch(() => null))?.facts?.symbol?.replace(/^\$+/, ''));
   }
   // A ladder closes as ONE: every leg, one swap, one card, one PnL (the EVM ladder's rule).
@@ -5821,7 +5946,6 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
     for (const [i, t] of targets.entries()) {
       if (ladder) await editProgress(ctx, prog, msg.msgProgress(`closing ${pair}, leg ${i + 1}/${targets.length}…`));
       parts.push(await closePosition(t.pool, t.position, kp));
-      solStore.markClosed(t.position);
     }
     const r = {
       ...parts[0],
@@ -5858,21 +5982,16 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
             // What actually arrived, not the quote: the card has to match the wallet.
             return (await solArrived(kp, before)) ?? BigInt(q.outAmount);
           } catch (e) {
-            if (i >= 4 || mayLand(e)) throw e;
+            if (i >= 4) throw e;
             console.error(`[sol-close] ${what} -> SOL try ${i + 1} failed, retrying:`, (e as Error).message.slice(0, 120));
             await new Promise((r) => setTimeout(r, 1_500));
           }
         }
       } catch (e) {
-        const { message } = e as Error;
-        console.error(`[sol-close] ${what} -> SOL failed:`, message.slice(0, 160));
-        if (mayLand(e)) {
-          notes.push(`${what} → SOL: ${message}. Check /portfolio before you sell it again`);
-          return 0n;
-        }
         // It stays in the wallet and /swap can move it; the close itself succeeded.
         leftover = true;
         unswapped.push({ mint, amount });
+        console.error(`[sol-close] ${what} -> SOL failed:`, (e as Error).message.slice(0, 160));
         notes.push(`Swap ${what} → SOL failed: retrying in the background`);
         return 0n;
       }
@@ -5973,11 +6092,11 @@ async function solCloseRun(ctx: any, id: string): Promise<boolean> {
     }
     // A PnL or range take profit belongs to this position alone: closed, it has nothing left to
     // watch, and left in /limits it read as an open order (the HOGE TP, 18 Nov 2026).
-    for (const l of limits.all()) if (l.kind === 'tp' && l.metric && l.posRef === `sol:${ref.position}`) limits.remove(l.id);
+    for (const l of limits.all()) if ((l.kind === 'sl' || (l.kind === 'tp' && l.metric)) && l.posRef === `sol:${ref.position}`) limits.remove(l.id);
     return true;
   } catch (e) {
     console.error(`[sol-close] ${ref.position} failed:`, (e as Error).message);
-    await editProgress(ctx, prog, msg.msgError('close', e));
+    await editProgress(ctx, prog, msg.msgError('close', (e as Error).message));
     return false;
   } finally {
     solClosing.delete(ref.position);
@@ -6020,8 +6139,32 @@ async function sendSolProfitCard(ctx: any, e: solStore.SolEntry, outRaw: bigint,
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${e.position.slice(0, 8)}.png`));
 }
 
-/** Price impact when buying. Slippage has its own ceiling, SLIP_MAX_PCT. */
+/** Price impact, slippage and gas all stop at 3%. */
 const MAX_IMPACT_PCT = TRADE_LIMIT_PCT;
+
+/**
+ * Price impact alone, in %: how much worse this order's rate is than a tenth-sized order's on the
+ * same route. Both quotes carry the same pool fee and the same pricing, so those cancel and
+ * only the size effect is left.
+ *
+ * It used to compare the fill against a market price feed, which folded the pool fee in:
+ * on 24 Sep 2026 ten buys in a row were refused at exactly "3.1%", whatever the amount --
+ * a 3% fee pool can never pass a 3% limit measured that way.
+ */
+async function swapImpactPct(cc: ChainCtx, fromAddr: string, toAddr: string, inWei: bigint, outWei: bigint): Promise<number | null> {
+  // A TENTH, not a thousandth: aggregator routes carry fixed costs that make a dust-sized
+  // quote read worse per unit than the real one (measured -15% at 1/1000 on LI.FI), while at
+  // 1/10 the figure tracks size as it should (0.15% at 0.05 BNB, 2.33% at 1 BNB on $GPU).
+  const small = inWei / 10n;
+  if (small <= 0n || outWei <= 0n) return null;
+  const ref = await previewSwapOut(fromAddr, toAddr, small, cc).catch(() => null);
+  if (!ref || ref.out <= 0n) return null;
+  // Rates as out-per-in; the small order is the reference, scaled up by the same 10x.
+  const refOut = ref.out * 10n;
+  if (refOut <= 0n) return null;
+  const pct = (Number(refOut - outWei) / Number(refOut)) * 100;
+  return Math.max(0, pct);
+}
 
 async function tswapQuoteConfirm(
   ctx: any,
@@ -6034,35 +6177,45 @@ async function tswapQuoteConfirm(
   prog0?: { message_id: number },
 ) {
   const base = tflow.base!;
-  // Every buy passes here, whichever button or typed amount it came from. A sell is never held back.
-  if (tflow.buy && tflow.screenBahaya) {
-    tswapFlows.spend(ctx.from!.id, tflow);
-    return refuseRisky(ctx, tflow.screenReasons);
-  }
   const prog = prog0 ?? (await ctx.reply(msg.msgProgress('requesting the best-route quote…'), html));
   // The per-tx limit used to be enforced only in the /add wizard, so presets and typed
   // amounts elsewhere went unchecked. Each denomination carries its own limit (consistent
-  // with amountCtx). It is a limit on what a buy SPENDS: a sell's amount is in the token
-  // itself, and held against 0.05 BNB it stopped every sell above 0.05 tokens.
-  const over = tflow.buy && overCap(capOf(base), Number(ethers.formatUnits(amountWei, base.decimals)));
-  if (over) {
-    tswapFlows.spend(ctx.from!.id, tflow);
-    return editProgress(ctx, prog, msg.msgError('buy', over));
+  // with amountCtx).
+  {
+    const stable = isStableBase(base.kind);
+    const cap = stable ? maxStable : maxEth;
+    const spend = Number(ethers.formatUnits(amountWei, base.decimals));
+    if (spend > cap) {
+      tswapFlows.delete(ctx.from!.id);
+      return editProgress(
+        ctx,
+        prog,
+        // Name the knob. "Lower the amount" alone leaves the owner guessing where a
+        // number they never chose came from -- it is set in .env, not in /settings,
+        // which only displays it.
+        msg.msgError(
+          'swap',
+          `Above the ${capLabelFor(cap, base.symbol)}/tx limit. Lower the amount, or raise ${
+            isStableBase(base.kind) ? 'MAX_STABLE_PER_TX' : 'MAX_ETH_PER_TX'
+          } in .env ('off' removes it) and restart.`,
+        ),
+      );
+    }
   }
   const q = await previewSwapOut(fromAddr, toAddr, amountWei, cc);
   if (!q) {
-    tswapFlows.spend(ctx.from!.id, tflow);
+    tswapFlows.delete(ctx.from!.id);
     return editProgress(ctx, prog, msg.msgError('swap', 'No route (thin pool/liquidity). Try a different amount or token.'));
   }
-  // Price impact: this order's rate against that of one a tenth the size, so the pool fee is
-  // not counted as impact. A reference quote that cannot be had skips the check rather than
-  // blocking on a guess.
+  // Price impact, capped at 3%: this order's rate against a tiny order's on the same route,
+  // so the pool fee is not counted as impact. A reference quote that cannot be had skips
+  // the check rather than blocking on a guess.
   {
-    const impact = await swapImpactPct(fromAddr, toAddr, amountWei, q.out, cc);
+    const impact = await swapImpactPct(cc, fromAddr, toAddr, amountWei, q.out).catch(() => null);
     // 3% to buy, 10% to sell: an exit must stay possible on a thin token.
     const limit = tflow.buy ? MAX_IMPACT_PCT : SELL_IMPACT_PCT;
-    if (impact > limit) {
-      tswapFlows.spend(ctx.from!.id, tflow);
+    if (impact !== null && impact > limit) {
+      tswapFlows.delete(ctx.from!.id);
       return editProgress(
         ctx,
         prog,
@@ -6073,6 +6226,13 @@ async function tswapQuoteConfirm(
   const outDec = tflow.buy ? tflow.tokenDec! : base.decimals;
   const outSym = tflow.buy ? tflow.tokenSym! : base.symbol;
   const estOutLabel = `${Number(ethers.formatUnits(q.out, outDec)).toLocaleString('id-ID', { maximumFractionDigits: outDec >= 18 ? 6 : 2 })} ${outSym}`;
+  tflow.amountWei = amountWei;
+  tflow.amountInLabel = amountInLabel;
+  tflow.outLabel = estOutLabel;
+  tflow.route = q.route;
+  tflow.quotedAt = Date.now();
+  tflow.quotedOutWei = q.out;
+  tflow.awaitingAmount = false;
 
   // The balance AT STAKE goes on the card. For a buy with a wrappable base, what funds it
   // is native ETH (the execution path wraps), not the WETH balance.
@@ -6093,23 +6253,12 @@ async function tswapQuoteConfirm(
   } catch {
     /* an unreadable balance hides the balance line rather than blocking */
   }
-  // Cancel was tapped, or another tap or token took over, while the quote was read. Everything
-  // from here to the send happens at once, so one flow makes one swap.
-  if (!tflow.quick && tswapFlows.get(ctx.from!.id) !== tflow) return editProgress(ctx, prog, msg.msgCancelled());
-  tflow.amountWei = amountWei;
-  tflow.amountInLabel = amountInLabel;
-  tflow.outLabel = estOutLabel;
-  tflow.route = q.route;
-  tflow.quotedAt = Date.now();
-  tflow.quotedOutWei = q.out;
-  tflow.awaitingAmount = false;
   // A swap executes as soon as the amount is set -- BUY and SELL alike (the buy side kept
   // its Confirm button until 16 Sep 2026, when the owner asked for one behaviour, not two).
   // The protections that button carried are all still on: quotedOutWei becomes the floor
   // execTSwap holds the fill to, the per-tx limit was checked above, the token was screened
   // before this step, and a shortfall still stops here with a card instead of a send.
   if (!shortLabel && !config.safety.dryRun) {
-    tswapFlows.spend(ctx.from!.id, tflow);
     await editProgress(
       ctx,
       prog,
@@ -6122,14 +6271,9 @@ async function tswapQuoteConfirm(
     auto.answerCbQuery = async () => {};
     auto.editMessageText = (text: string, extra?: any) =>
       ctx.telegram.editMessageText(ctx.chat.id, prog.message_id, undefined, text, extra).catch(() => {});
-    return execTSwap(auto, tflow);
+    return execTSwap(auto);
   }
 
-  // The card below has buttons, so from here on a quick buy is the open flow too.
-  if (tflow.quick) {
-    tflow.quick = false;
-    tswapFlows.set(ctx.from!.id, tflow);
-  }
   const kb = shortLabel
     ? [[Markup.button.callback('⬅️ Back', tflow.previewBack ?? 'buyback:size'), Markup.button.callback('❌ Cancel', 'cancel')]]
     : [
@@ -6203,7 +6347,7 @@ async function swapCost(
  * cycle). Safe to repeat: a zero balance sends no transaction at all.
  */
 async function recoverStrayWeth(cc: ChainCtx, why: string): Promise<void> {
-  if (config.safety.dryRun) return;
+  if (config.safety.dryRun || !cc.hasWethBase) return;
   const bal: bigint = await cc.weth.balanceOf(cc.wallet.address);
   if (bal === 0n) return;
   const tx = await cc.weth.withdraw(bal);
@@ -6212,6 +6356,9 @@ async function recoverStrayWeth(cc: ChainCtx, why: string): Promise<void> {
 }
 
 const TSWAP_QUOTE_TTL_MS = 120_000;
+/** Maximum slippage for /buy and /sell. Now simply the bot-wide ceiling: close and
+ *  sweep are held to the same 1-3% band, so this is no longer a stricter special case. */
+const MAX_SLIP_PCT = SLIP_MAX_PCT;
 
 async function wrapWithGasReserve(cc: ChainCtx, wrapWei: bigint): Promise<void> {
   const [nativeBal, buffer] = await Promise.all([
@@ -6260,12 +6407,11 @@ async function sendSellCard(ctx: any, chain: string, chainLabel: string, ca: str
 /**
  * Execute the swap the flow describes. Registered as the Confirm button, and called
  * directly when a typed amount executes straight away -- one implementation, so the
- * auto path cannot drift from the confirmed one. That path hands over `order`, a flow it has
- * already used up.
+ * auto path cannot drift from the confirmed one.
  */
-async function execTSwap(ctx: any, order?: TSwapFlow) {
+async function execTSwap(ctx: any) {
   const uid = ctx.from!.id;
-  const flow = order ?? tswapFlows.get(uid);
+  const flow = tswapFlows.get(uid);
   if (!flow || flow.amountWei === undefined || !flow.base || !flow.token) {
     return ctx.answerCbQuery('Expired. Start again with /buy or /sell.');
   }
@@ -6279,10 +6425,7 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
       html,
     );
   }
-  if (tswapInFlight.has(uid)) {
-    await ctx.answerCbQuery('Another swap is still running.');
-    return ctx.editMessageText(msg.msgError('swap', 'Another swap is still running, so this one was not sent. Start it again when that one is done.'), html);
-  }
+  if (tswapInFlight.has(uid)) return ctx.answerCbQuery('Processing…');
   tswapInFlight.add(uid);
   store.beginMoneyOp();
   const { chainKey, buy, base, token, tokenSym, tokenDec, amountWei, amountInLabel } = flow;
@@ -6298,43 +6441,80 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
       return;
     }
     await ctx.editMessageText(msg.msgProgress('swapping via the best route…'), html);
-    // Paid in BNB: that is wrapped first, because the routers want WBNB. The sell list has the
-    // native balance under the wrapped address, and that one is sold for the stablecoin: native
-    // into native is a swap into itself.
-    const sellNative = !buy && token!.toLowerCase() === cc.wethAddress.toLowerCase();
-    const paysNative = sellNative || (buy && base!.wrappable);
-    // Selling an ordinary token ends in the native coin (owner's request, 2 Aug 2026).
-    const [from, to] = buy ? [base!.address, token!] : [token!, sellNative ? base!.address : NATIVE];
-    const amount = (wei: bigint): string => {
-      if (buy) return `${Number(ethers.formatUnits(wei, tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${tokenSym}`;
-      if (sellNative) return `${Number(ethers.formatUnits(wei, base!.decimals)).toFixed(2)} ${base!.symbol}`;
-      return `${Number(ethers.formatEther(wei)).toFixed(6)} ${cc.nativeSymbol}`;
-    };
-    const attempt = async (): Promise<SwapResult> => {
-      if (paysNative) {
+    // The price floor is the number the user ACTUALLY saw on the Preview card, minus 3%.
+    // The execution route re-quotes itself and steps 1% -> 2% -> 3%, never beyond;
+    // without this comparison nothing ties the executed result back to the figure shown.
+    // agreed to. The check runs BEFORE the first tx, so aborting here costs 1 RPC.
+    if (flow.quotedOutWei && flow.quotedOutWei > 0n) {
+      const [qFrom, qTo] = buy ? [base!.address, token!] : [token!, base!.address];
+      const fresh = await previewSwapOut(qFrom, qTo, amountWei, cc).catch(() => null);
+      const floor = (flow.quotedOutWei * 97n) / 100n;
+      if (fresh && fresh.out < floor) {
+        throw new Error(
+          `Price moved against you since the preview (quoted ${flow.outLabel}, now ~${Number(
+            ethers.formatUnits(fresh.out, buy ? tokenDec! : base!.decimals),
+          ).toFixed(6)}). Nothing was swapped — run /${buy ? 'buy' : 'sell'} again.`,
+        );
+      }
+    }
+    const attempt = async (): Promise<{ outLabel: string; route: string; outWei: bigint; txHashes: string[] }> => {
+      if (buy) {
+        // base -> token. With an ETH base: wrap what is needed first (Uniswap wants WETH).
+        if (base!.wrappable) {
+          const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
+          if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
+        }
+        const r = await swapExactInBest(base!.address, token!, amountWei, cc, MAX_SLIP_PCT, MAX_SLIP_PCT);
+        return {
+          outLabel: `${Number(ethers.formatUnits(r.outWei, tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${tokenSym}`,
+          route: r.route,
+          outWei: r.outWei,
+          txHashes: r.txHashes,
+        };
+      }
+      // Selling the NATIVE balance: the sell list records it under the wrapped-native address,
+      // but the money is still native and has never been wrapped. Without this step every
+      // route tries to pull WBNB with a zero balance ("STF", "did not reduce the token
+      // balance"). Selling native goes to the stablecoin, not to native: native into native
+      // is a swap into itself.
+      if (token!.toLowerCase() === cc.wethAddress.toLowerCase()) {
         const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
         if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
+        const r = await swapTokenToUsdgRobust(token!, amountWei, base!.address, cc, MAX_SLIP_PCT);
+        return {
+          outLabel: `${Number(ethers.formatUnits(r.outWei, base!.decimals)).toFixed(2)} ${base!.symbol}`,
+          route: r.route,
+          outWei: r.outWei,
+          txHashes: r.txHashes,
+        };
       }
-      // The price floor is the number the user ACTUALLY saw on the Preview card, minus 3%. The swap
-      // asks for quotes of its own, and without this nothing ties those back to the figure the user
-      // agreed to.
-      return swapBest(from, to, amountWei, cc, { exit: !buy, minQuote: ((flow.quotedOutWei ?? 0n) * 97n) / 100n }).catch(async (e) => {
-        if (e.best === undefined) throw e;
-        await recoverStrayWeth(cc, 'swap').catch(() => {});
-        throw Object.assign(new Error(`Price moved against you since the preview (quoted ${flow.outLabel}, now ~${amount(e.best)}). Nothing was swapped — run /${buy ? 'buy' : 'sell'} again.`), e);
-      });
+      // Selling an ordinary token ends in native ETH (owner's request, 2 Aug 2026).
+      // A token with only a USDG pool is still served, through the internal 2-hop route.
+      // swapTokenToEthRobust (token→USDG→ETH).
+      const r = await swapTokenToEthRobust(token!, amountWei, cc, MAX_SLIP_PCT);
+      return {
+        outLabel: `${Number(ethers.formatEther(r.outEthWei)).toFixed(6)} ${cc.nativeSymbol}`,
+        route: r.route,
+        outWei: r.outEthWei,
+        txHashes: r.txHashes,
+      };
     };
 
     // The probe is the input asset's balance. A drop means the swap already ran (at least
-    // partly), so do not retry. Paid in BNB, that is BNB and WBNB together: the wrap for the
-    // router moves money from one to the other without spending it, so either one alone reads
-    // a landed buy as "not started" and buys twice. Gas moves the sum a little, so only losing
-    // most of the amount counts.
-    const { route, outWei, txHashes } = await retryOnce('swap', () => held(paysNative ? NATIVE : from, cc), attempt, {
-      moved: paysNative ? (before, after) => before - after > amountWei / 2n : undefined,
-      onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
-    });
-    const outLabel = amount(outWei);
+    // partly), so do not retry. When selling native, it is NATIVE that drops. Using the
+    // WBNB balance here would instead RISE from 0 after the wrap, so an attempt that had
+    // landed would read as "not started" and be retried — wrapping twice.
+    const sellNative = !buy && token!.toLowerCase() === cc.wethAddress.toLowerCase();
+    const inC = new ethers.Contract(buy ? base!.address : token!, ERC20_ABI, cc.provider);
+    const probe = sellNative
+      ? () => cc.provider.getBalance(cc.wallet.address)
+      : () => inC.balanceOf(cc.wallet.address) as Promise<bigint>;
+    const { outLabel, route, outWei, txHashes } = await retryOnce(
+      'swap',
+      probe,
+      attempt,
+      { onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)) },
+    );
     // Gas actually burned, and how far the fill landed from the quote. Both are
     // measured after the fact -- the quote's own fee estimate is a guess, and slippage
     // that is not compared against a real fill is just the slippage cap restated.
@@ -6363,7 +6543,7 @@ async function execTSwap(ctx: any, order?: TSwapFlow) {
   }
 }
 
-bot.action('tswapok', (ctx) => execTSwap(ctx));
+bot.action('tswapok', execTSwap);
 
 bot.action(/^stop:(\d+)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -6481,133 +6661,36 @@ async function sendProfitCard(
   await ctx.replyWithDocument(Input.fromBuffer(buf, `philips-${tokenId}.png`));
 }
 
-const sumWei = (amounts: string[]): string => amounts.reduce((sum, a) => sum + BigInt(a), 0n).toString();
-
 /**
- * What each leg of a close came to, in proportion to the capital put into it, for the journal. One
- * position counts as a ladder of one leg.
- *
- * The journal reads a missing result as unknown, and a 0 as a placeholder to leave out. So nothing
- * is given when the result could not be measured, and a close that has brought in nothing YET,
- * because its tokens are still to be sold, is booked with 1 wei. What they bring in is added later.
+ * A withdrawal that failed with the position still there: its mark would take what you buy or
+ * withdraw next for the close's own. `legs` are the ones that failed. A ladder's batch lands whole
+ * or not at all, so one of them still there means it returned nothing; with all of them gone it
+ * did land, and only its answer was lost.
  */
-function legResults(capital: string[], r: CashOut): Array<{ resultEthWei?: bigint }> {
-  const out = r.outWei;
-  if (out === null) return capital.map(() => ({}));
-  const total = BigInt(sumWei(capital));
-  let given = 0n;
-  return capital.map((c, i) => {
-    const share = i === capital.length - 1 ? out - given : total > 0n ? (out * BigInt(c)) / total : 0n;
-    given += share;
-    if (share > 0n) return { resultEthWei: share };
-    return r.unsold ? { resultEthWei: 1n } : {};
-  });
+async function unmark(cc: ChainCtx, token: ethers.Contract, marked: string, legs = [marked]): Promise<void> {
+  // The balance first: it waits for an RPC that was gone, and only then is "still there" worth asking.
+  const bal = await answered(() => token.balanceOf(cc.wallet.address)).catch(() => null);
+  if ((await v3StillOpen(cc, legs)).length > 0) store.update(marked, { heldWei: undefined });
+  else store.settleLost(marked, bal);
 }
 
-/** The button that sells what a close left in the wallet. It goes as far as the price impact it names, and no further. */
-function heldSellButton(chain: string, ca: string, impact: number | undefined) {
-  const upTo = impact === undefined ? SELL_IMPACT_PCT : Math.min(100, Math.ceil((impact + 3) / 5) * 5);
-  const label = impact === undefined ? '🔁 Try Selling Again' : `💱 Sell Anyway · up to ${upTo}% impact`;
-  return Markup.button.callback(label, `heldsell:${chain}:${ca}:${upTo}`);
-}
-
-/**
- * The end of every BSC close, v3 and v4, one position or a ladder: the card with its steps, hashes
- * and result, and the PnL image.
- */
-async function reportClose(
-  ctx: any,
-  c: {
-    cc: ChainCtx;
-    protocol: 'V3' | 'V4';
-    legs: string[]; // token ids
-    kind: BaseKind;
-    symbol: string; // the paired token
-    notes: string[];
-    result: CashOut;
-    rec: store.PosRecord | undefined; // for the image: the deposit, and when it was opened
-    feesWei?: bigint;
-    shape?: 'spot' | 'bidask';
-  },
-): Promise<void> {
-  const { cc, legs } = c;
-  const { outWei, unsold, txHashes } = c.result;
-  const base = baseOf(cc, c.kind);
-  const sym = base.wrappable ? cc.nativeSymbol : base.symbol;
-  // Unmeasured means inventing nothing: '—' is honest, while '0' reads as a total loss.
-  const outLabel = outWei === null ? '—' : `${base.wrappable ? msg.fmtEth(outWei) : msg.cleanUnits(outWei, base.decimals)} ${sym}`;
-  await ctx.reply(
-    msg.msgCashOut({
-      tokenId: legs[0],
-      legs: legs.length,
-      pair: `$${msg.posPair(`${sym} / ${c.symbol}`, sym)}`,
-      protocol: c.protocol,
-      notes: c.notes,
-      ethOut: outLabel,
-      txHashes,
-      baseSymbol: sym,
-      native: base.wrappable,
-      leftover: !!unsold,
-      impact: unsold?.impact,
-    }),
-    {
-      ...html,
-      ...Markup.inlineKeyboard([
-        ...(unsold ? [[heldSellButton(cc.key, unsold.ca, unsold.impact)]] : []),
-        [Markup.button.callback('📊 View Other Positions', 'positions')],
-        [Markup.button.callback('💧 Open a New LP', 'howto:add')],
-      ]),
-    },
-  );
-  // A result that is not known would be drawn as -100% while the money is intact. Better no card
-  // than a lying one.
-  if (outWei === null || (outWei === 0n && !unsold)) {
-    await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
-    return;
-  }
-  // One image for a whole ladder: what the user deposited is ONE position, not 8.
-  const id = legs.length > 1 ? `${legs[0]} +${legs.length - 1}` : legs[0];
-  const draw = (more: bigint) =>
-    void sendProfitCard(ctx, id, c.rec, outWei + more, c.feesWei, c.shape).catch((e) =>
-      console.log('[profit-card] failed:', (e as Error).message.slice(0, 120)),
-    );
-  if (unsold) onceSold(cc.key, unsold, draw);
-  else draw(0n);
-}
-
-/** Sell what a close left in the wallet, from the button on its card. */
-bot.action(/^heldsell:(\w+):(0x[0-9a-fA-F]{40}):(\d+)$/, async (ctx) => {
-  const [, chain, ca, upTo] = ctx.match;
-  await ctx.answerCbQuery('Selling…');
-  if (config.safety.dryRun) return ctx.reply(msg.note('DRY RUN: nothing is sold.'), html);
-  const prog = await ctx.reply(msg.msgProgress('selling what the close left in your wallet…'), html);
-  store.beginMoneyOp();
-  try {
-    const sold = await sellLeftover(chain, ca, Number(upTo));
-    return await editProgress(ctx, prog, typeof sold === 'string' ? msg.msgNotSold(sold) : msg.msgSwept({ ...sold, dryRun: false }));
-  } catch (e) {
-    const { impact } = e as { impact?: number };
-    return await editProgress(ctx, prog, msg.msgError('sell', e), { ...html, ...Markup.inlineKeyboard([[heldSellButton(chain, ca, impact)]]) });
-  } finally {
-    store.endMoneyOp();
-  }
-});
+/** What is unsold is known: first all the withdrawal returned, then what the sale left. On record at once, for the same reason as `unmark`: the bot can still die, or a later step fail. */
+const markLeft = (tokenId: string, leftoverWei: bigint): void =>
+  store.note(() => store.update(tokenId, leftoverWei > 0n ? { leftoverWei: leftoverWei.toString() } : { heldWei: undefined, leftoverWei: undefined }));
 
 /**
  * Close every leg of a ladder group as a BATCH: remove+collect+burn all legs through
  * multicall (~1 tx per chunk), then ONE aggregate token->base swap. Proceeds are split
  * proportionally to each leg (by capital) so the per-leg PnL journal stays correct.
  */
-async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): Promise<boolean> {
+async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
   await ctx.answerCbQuery('Closing ladder…');
-  if (config.safety.dryRun) {
-    await ctx.editMessageText(msg.msgDryRunClose(groupId), html);
-    return true;
-  }
+  if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunClose(groupId), html));
   const cc = ctxOf(legs[0]);
   const tokenIds = legs.map((l) => l.tokenId);
   for (const l of legs) closingInFlight.set(l.tokenId, Date.now());
   store.beginMoneyOp();
+  const endTurn = await store.takeTurn();
   try {
     // Every leg shares a pool, so base and token are the same. Read from the first leg that
     // STILL exists (leg 0 may already be burned, making positions() throw; do not fail the close).
@@ -6623,32 +6706,70 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
     }
     if (!p) throw new Error('All ladder legs already closed on-chain.');
     const base = detectBase(cc, p.token0, p.token1);
-    if (!base) throw new Error('This pool is not paired with WBNB/USDT. Close it on the DEX it was opened on.');
-    const token = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
-    const { symbol, tokenId } = legs[0];
-    const fees = Promise.all(tokenIds.map((id) => getPositionDetail(id, cc).then((dd) => dd.feesBaseWei).catch(() => 0n)));
-    await ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg ladder (batched)…`), html).catch(() => {});
+    if (!base) throw new Error('This pool is not paired with WETH/USDG/USDT. Close manually at app.uniswap.org.');
+    const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
+    const otherC = new ethers.Contract(otherAddr, ERC20_ABI, cc.wallet);
+    const baseC = base.wrappable ? cc.weth : new ethers.Contract(base.address, ERC20_ABI, cc.wallet);
+    // Balances, fees and the progress edit all run at once: none depends on another.
+    // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds.
+    const [baseBefore, otherBefore, feeList] = await Promise.all([
+      baseC.balanceOf(cc.wallet.address) as Promise<bigint>,
+      (otherC.balanceOf(cc.wallet.address) as Promise<bigint>).catch(() => null), // null, never 0: that would sell your own bag
+      Promise.all(tokenIds.map((id) => getPositionDetail(id, cc).then((dd) => dd.feesBaseWei).catch(() => 0n))),
+      ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg ladder (batched)…`), html).catch(() => {}),
+    ]);
     const notes: string[] = [];
-    const batch: { feesWei?: bigint; failed?: Error } = {};
-    const close = async (): Promise<string | undefined> => {
-      // Read BEFORE the burn: afterwards the fees have merged into the cash-out proceeds.
-      batch.feesWei = (await fees).reduce((a, b) => a + b, 0n);
-      const closed = await executeRemoveBatch(tokenIds, cc);
-      notes.push(...closed.notes);
-      batch.failed = closed.failed;
-      // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
-      // mark LIVE positions as closed and then delete their records — exactly what happened
-      // on 28 Aug 2026.
-      if (!notes.some((n) => n.startsWith('Batch close ') && n.includes('tx '))) {
-        throw new Error(
-          'No withdrawal transaction was sent, so nothing was closed. Your positions are untouched. Try again.',
-        );
-      }
-      return lastTx(notes);
-    };
-    const result = await cashOut({ base: base.address, baseKind: base.kind, token, symbol, tokenId, close }, cc, notes);
+    const feesWei = feeList.reduce((a, b) => a + b, 0n);
+    // An earlier try can have withdrawn the first batch and failed on the next. Those tokens are
+    // still unsold and part of this close, and the mark from before them stays the right one.
+    const earlier = BigInt(legs[0].leftoverWei ?? 0);
+    const heldWei = earlier > 0n ? legs[0].heldWei : store.ownTokens(cc.key, otherAddr, otherBefore);
+    store.note(() => store.update(tokenIds[0], { heldWei })); // one leg answers for the ladder
+    const done: { receipts: Receipts; batch: string[] } = { receipts: [], batch: [] };
+    const unsoldNow = () => earlier + tokenMoved(done.receipts, otherAddr, cc.wallet.address);
+    const removed = await executeRemoveBatch(tokenIds, cc, done).catch(async (e) => {
+      if (unsoldNow() > 0n) store.update(tokenIds[0], { leftoverWei: unsoldNow().toString() });
+      else await unmark(cc, otherC, tokenIds[0], done.batch);
+      throw e;
+    });
+    notes.push(...removed.notes);
+    // No withdrawal tx sent means nothing was closed. Carrying on to finalisation would
+    // mark LIVE positions as closed and then delete their records — exactly what happened
+    // on 28 Aug 2026.
+    if (!notes.some((n) => n.startsWith('Batch close ') && n.includes('tx '))) {
+      throw new Error(
+        'No withdrawal transaction was sent, so nothing was closed. Your positions are untouched. Try again.',
+      );
+    }
+    await settled(cc, lastTx(notes));
+    const returned = unsoldNow();
+    markLeft(tokenIds[0], returned);
+    const keepFloor = earlier > 0n ? (heldWei === undefined ? null : BigInt(heldWei)) : otherBefore;
+    const sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, keepFloor, returned).catch(() => ({
+      baseOut: 0n,
+      txHashes: [] as string[],
+      leftover: returned > 0n,
+      leftoverWei: returned,
+    }));
+    markLeft(tokenIds[0], sw.leftoverWei);
 
-    if (batch.failed) throw batch.failed;
+    let totalOut: bigint;
+    if (base.wrappable) {
+      // The principal lands as WETH, the token sale pays out native ETH: the result is both, as in a single close.
+      const wethBal: bigint = await cc.weth.balanceOf(cc.wallet.address).catch(() => 0n);
+      totalOut = (wethBal > baseBefore ? wethBal - baseBefore : 0n) + sw.baseOut;
+      if (wethBal > 0n) {
+        try {
+          await (await cc.weth.withdraw(wethBal)).wait();
+        } catch (e) {
+          console.error(`[unwrap] failed to close ladder ${groupId}: ${(e as Error).message.slice(0, 120)}`);
+        }
+      }
+    } else {
+      const baseAfter: bigint = await baseC.balanceOf(cc.wallet.address).catch(() => baseBefore);
+      totalOut = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
+    }
+
     // PROVE the burn, exactly as the single-position and v4 paths do. A ladder is where it
     // matters most: the legs are closed together, so a silent failure orphans all of them.
     const aliveLegsV3 = await v3StillOpen(cc, legs.map((l) => l.tokenId));
@@ -6658,37 +6779,201 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]): P
           `so the ladder is still yours and still tracked. Try again.`,
       );
     }
-    // Stamp the ladder: these 8 legs are ONE position. Without the stamp /pnl counts
-    // them as 8 trades and splits the PnL into eighths — small enough to be treated as
-    // dust and vanish from W/L. See `groupOf` in journal.ts.
-    const capital = legs.map((l) => l.initialWethWei || '0');
-    const results = legResults(capital, result);
-    legs.forEach((l, i) => finalizeClose(l.tokenId, { groupId, ...results[i], reason: 'cashed' }));
-    await reportClose(ctx, {
-      cc,
-      protocol: 'V3',
-      legs: tokenIds,
-      kind: base.kind,
-      symbol,
-      notes,
-      result,
-      rec: { ...legs[0], initialWethWei: sumWei(capital), openedAt: Math.min(...legs.map((l) => l.openedAt)) },
-      feesWei: batch.feesWei,
-      shape: legs[0].shape ?? 'bidask',
+    // Split the proceeds proportionally to each leg's capital, so the per-leg PnL journal
+    // still makes sense.
+    const totalInit = legs.reduce((s, l) => s + BigInt(l.initialWethWei || '0'), 0n);
+    let attributed = 0n;
+    legs.forEach((l, i) => {
+      const share = i === legs.length - 1 ? totalOut - attributed : totalInit > 0n ? (totalOut * BigInt(l.initialWethWei || '0')) / totalInit : 0n;
+      attributed += share;
+      finalizeClose(l.tokenId, {
+        // Stamp the ladder: these 8 legs are ONE position. Without the stamp /pnl counts
+        // them as 8 trades and splits the PnL into eighths — small enough to be treated as
+        // dust and vanish from W/L. See `groupOf` in journal.ts.
+        groupId,
+        ...(share > 0n ? { resultEthWei: share } : {}),
+        reason: 'cashed',
+        keep: i === 0 && sw.leftover,
+        leftoverWei: i === 0 ? sw.leftoverWei : 0n,
+      });
     });
-    return true;
+    endTurn(); // the money part is done, the next close need not wait for the cards
+
+    const baseSym = base.wrappable ? cc.nativeSymbol : base.symbol;
+    const outLabel = base.wrappable ? `${msg.fmtEth(totalOut)} ${baseSym}` : `${msg.cleanUnits(totalOut, base.decimals)} ${baseSym}`;
+    // The SAME card as a single-position close: steps, hashes and closing sentence. A
+    // ladder used to get one line with no transaction trail — and this is precisely where
+    // there are the most transactions.
+    await ctx.reply(
+      msg.msgCashOut({
+        tokenId: legs[0].tokenId,
+        legs: legs.length,
+        pair: `$${msg.posPair(`${baseSym} / ${legs[0].symbol}`, baseSym)}`,
+        protocol: 'V3',
+        notes,
+        ethOut: outLabel,
+        txHashes: sw.txHashes ?? [],
+        baseSymbol: baseSym,
+        native: base.wrappable,
+        leftover: sw.leftover,
+      }),
+      { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
+    );
+    // A PnL card for the WHOLE ladder (see the matching note on the v4 path). A result of 0
+    // means the balance delta could not be measured, NOT a total loss: the card would print
+    // -100% while the money is intact. Better no card than a lying one.
+    if (totalOut > 0n) {
+      void sendProfitCard(
+      ctx,
+      `${legs[0].tokenId} +${legs.length - 1}`,
+      { ...legs[0], initialWethWei: totalInit.toString(), openedAt: Math.min(...legs.map((l) => l.openedAt)) },
+      totalOut,
+      feesWei,
+        legs[0].shape ?? 'bidask',
+      ).catch((e) => console.log('[profit-card] the ladder card failed:', (e as Error).message.slice(0, 120)));
+    } else {
+      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
+    }
   } catch (err) {
     await recoverStrayWeth(cc, 'close ladder').catch(() => {});
-    await ctx.reply(msg.msgError('close ladder', err), html);
-    return false;
+    await ctx.reply(msg.msgError('close ladder', (err as Error).message), html);
   } finally {
+    endTurn();
     for (const l of legs) closingInFlight.delete(l.tokenId);
     store.endMoneyOp();
   }
 }
 
-/** Close ONE v3 position. Registered as the Close button, and reused by Close All. False when it is still open. */
-async function execCloseV3(ctx: any): Promise<boolean> {
+/** Close a v4 ladder group in one batch (BURN x N + TAKE_PAIR in a single tx) plus an aggregate swap, journalled per leg. */
+async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.js').V4Record[]) {
+  await ctx.answerCbQuery('Closing v4 ladder…');
+  if (config.safety.dryRun) return void (await ctx.editMessageText(msg.msgDryRunClose(groupId), html));
+  const cc = getChain(legs[0].chain);
+  const tokenIds = legs.map((l) => l.tokenId);
+  for (const l of legs) closingInFlight.set(`v4:${l.tokenId}`, Date.now());
+  store.beginMoneyOp();
+  const endTurn = await store.takeTurn();
+  try {
+    await ctx.editMessageText(msg.msgProgress(`closing ${legs.length}-leg v4 ladder (batched)…`), html);
+    // Fees are read BEFORE the burn: afterwards they have merged into the cash-out proceeds
+    // and cannot be separated again. A failed read is not a failed close — the card simply
+    // loses one box.
+    const feesWei = (
+      await Promise.all(
+        tokenIds.map((id) => checkV4Status(cc, id).then((st) => st.val?.feesBaseWei ?? 0n).catch(() => 0n)),
+      )
+    ).reduce((a, b) => a + b, 0n);
+    const r = await closeLadderV4(tokenIds, cc, { dryRun: false });
+    // PROVE the burn, exactly as the single-position path does. A ladder is where this
+    // matters most: one batched transaction covers every leg, so a silent revert would
+    // orphan all of them at once.
+    const aliveLegs = await v4StillOpen(cc, tokenIds);
+    if (aliveLegs.length > 0) {
+      throw new Error(
+        `The close did NOT take effect: ${aliveLegs.length} of ${tokenIds.length} legs still hold liquidity on-chain (#${aliveLegs.join(', #')}), ` +
+          `so the ladder is still yours and still tracked. The batch reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
+          `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
+      );
+    }
+    // Split the proceeds proportionally to each leg's capital, keeping the per-leg PnL journal correct.
+    const totalInit = legs.reduce((s, l) => s + BigInt(l.entryBaseWei || '0'), 0n);
+    let attributed = 0n;
+    legs.forEach((l, i) => {
+      const share = i === legs.length - 1 ? r.baseOutWei - attributed : totalInit > 0n ? (r.baseOutWei * BigInt(l.entryBaseWei || '0')) / totalInit : 0n;
+      attributed += share;
+      journal.recordClose(
+        {
+          tokenId: l.tokenId,
+          symbol: `${r.sym0}/${r.sym1}`,
+          ca: r.other,
+          chain: cc.key,
+          baseKind: v4Kind(cc, r.base),
+          openedAt: l.openedAt,
+          initialWethWei: l.entryBaseWei || '0',
+        },
+        { ...(share > 0n ? { resultEthWei: share } : {}), reason: 'cashed', groupId },
+      );
+      v4store.removeV4(l.tokenId);
+    });
+    endTurn(); // the money part is done, the next close need not wait for the cards
+    invalidateV4ListCache();
+    const dec = v4BaseDecimals(cc, r.base);
+    const sym = v4BaseSymbol(cc, r.base);
+    // The token side's symbol, for the pair on the card. A failed read is not fatal.
+    const otherSym = r.other ? await v4TokenSymbol(r.other, cc).catch(() => 'token') : 'token';
+    // The same close card as the v3 path. v4 returns no list of steps, so one is assembled
+    // here from what actually happened — without it the card loses the "Steps performed"
+    // section that makes a close traceable.
+    await ctx.reply(
+      msg.msgCashOut({
+        tokenId: legs[0].tokenId,
+        legs: legs.length,
+        pair: `$${msg.posPair(`${sym} / ${otherSym}`, sym)}`,
+        protocol: 'V4',
+        notes: [
+          `Close ${legs.length}-leg v4 ladder (batched)`,
+          ...(r.cashedOut ? [`Swap: token → ${r.cashedOut}`] : []),
+        ],
+        ethOut: `${msg.cleanUnits(r.baseOutWei, dec)} ${sym}`,
+        // The swap's own hash too: the close alone does not prove the cash-out happened.
+        txHashes: [...(r.txHash ? [r.txHash] : []), ...(r.cashTxHashes ?? [])],
+        baseSymbol: sym,
+        native: r.base === 'ETH',
+        leftover: r.leftover,
+      }),
+      { ...html, ...Markup.inlineKeyboard([[Markup.button.callback('📊 View Other Positions', 'positions')]]) },
+    );
+    // A leg forced to burn without a price floor has to be visible, not just in the log.
+    if (r.unprotected?.length) await ctx.reply(msg.esc(V4_UNPROTECTED_NOTE(r.unprotected.join(', #'))), html);
+    // Ghost legs (absent from the chain) are dropped from the records — left in place they
+    // would fail EVERY subsequent close attempt with NOT_MINTED.
+    if (r.gone?.length) {
+      for (const id of r.gone) v4store.removeV4(id);
+      await ctx.reply(
+        msg.note(`${r.gone.length} leg no longer existed on-chain and were dropped from tracking.`),
+        html,
+      );
+    }
+    // A PnL card for the WHOLE ladder — what the user deposited is one ladder, not 8
+    // separate positions. The ladder paths (v3 and v4) used to send no card at all; only a
+    // single-position close had one.
+    if (r.baseOutWei > 0n) {
+      void sendProfitCard(
+      ctx,
+      `${legs[0].tokenId} +${legs.length - 1}`,
+      {
+        tokenId: legs[0].tokenId,
+        chain: cc.key,
+        baseKind: v4Kind(cc, r.base),
+        symbol: `${r.sym0}/${r.sym1}`,
+        initialWethWei: totalInit.toString(),
+        openedAt: Math.min(...legs.map((l) => l.openedAt)),
+      } as store.PosRecord,
+      r.baseOutWei,
+      feesWei,
+        legs[0].shape ?? 'bidask',
+      ).catch((e) => console.log('[profit-card] the v4 ladder card failed:', (e as Error).message.slice(0, 120)));
+    } else {
+      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
+    }
+  } catch (err) {
+    await recoverStrayWeth(cc, 'close v4 ladder').catch(() => {});
+    // The entire group turns out to be absent from the chain, so drop its records. Leaving
+    // them makes every later close attempt fail for the same reason.
+    if (/no longer exist on-chain/i.test((err as Error).message)) {
+      for (const l of legs) v4store.removeV4(l.tokenId);
+      invalidateV4ListCache();
+    }
+    await ctx.reply(msg.msgError('close v4 ladder', (err as Error).message), html);
+  } finally {
+    endTurn();
+    for (const l of legs) closingInFlight.delete(`v4:${l.tokenId}`);
+    store.endMoneyOp();
+  }
+}
+
+/** Close ONE v3 position. Registered as the Close button, and reused by Close All. */
+async function execCloseV3(ctx: any) {
   const tokenId = ctx.match[1];
   const tappedRec = store.get(tokenId);
   // For a ladder, closing one leg closes the WHOLE group, since it is one logical position.
@@ -6697,26 +6982,24 @@ async function execCloseV3(ctx: any): Promise<boolean> {
     const legs = store.group(tappedRec.groupId).filter((r) => !closeLocked(r.tokenId));
     if (legs.length > 1) return closeGroup(ctx, tappedRec.groupId, legs);
   }
-  if (closeLocked(tokenId)) {
-    await ctx.answerCbQuery('Processing…');
-    return false;
-  }
+  if (closeLocked(tokenId)) return ctx.answerCbQuery('Processing…');
   closingInFlight.set(tokenId, Date.now());
   const closingRec = store.get(tokenId); // capture it BEFORE finalizeClose removes it
   // A close is remove + collect + swap + unwrap and can take 1-2 minutes. Without this
   // marker the monitor's sweep (every minute) could run in the middle of it from the same
   // wallet: a nonce clash, or this close's WETH being swept along with it.
   store.beginMoneyOp();
+  await ctx.answerCbQuery('Processing…'); // before waiting for the turn: the button spins until then
+  const endTurn = await store.takeTurn();
   try {
-    await ctx.answerCbQuery('Processing…');
     if (config.safety.dryRun) {
       await ctx.editMessageText(msg.msgDryRunClose(tokenId), html);
-      return true;
+      return;
     }
     // MUST be venue-aware: a position opened on Uniswap v3 on BSC has to be closed through
     // Uniswap's PositionManager. With getChain() alone it uses PancakeSwap's PM, and
     // positions(tokenId) points at SOMEONE ELSE'S position — detectBase fails and the close
-    // stops with "pool is not paired with WBNB/USDT".
+    // stops with "pool is not paired with WETH/USDG/USDT".
     const ccClose = closingRec ? ctxOf(closingRec) : getChain();
     const baseSym = isStableBase(closingRec?.baseKind ?? 'weth')
       ? baseSymbolOf(closingRec?.baseKind, ccClose)
@@ -6725,7 +7008,7 @@ async function execCloseV3(ctx: any): Promise<boolean> {
     // The probe is the position's liquidity. A drop means decreaseLiquidity or the burn
     // landed, so starting over would only revert (and could sell twice). A position already
     // gone makes pm.positions throw, giving probe -1n — also not retried.
-    const result = await retryOnce(
+    const summary = await retryOnce(
       'close',
       async () => BigInt((await ccClose.positionManager.positions(tokenId)).liquidity),
       () => stopAndCashOut(tokenId, ccClose),
@@ -6740,24 +7023,38 @@ async function execCloseV3(ctx: any): Promise<boolean> {
           `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. Try again.`,
       );
     }
-    finalizeClose(tokenId, { ...legResults([closingRec?.initialWethWei || '0'], result)[0], reason: 'cashed' });
-    const { kind, symbol, notes, feesWei } = result;
-    await reportClose(ctx, { cc: ccClose, protocol: 'V3', legs: [tokenId], kind, symbol, notes, result, rec: closingRec, feesWei });
-    return true;
+    // resultEthWei = 0 is a backfill PLACEHOLDER in the journal (excluded from PnL). A
+    // genuinely unmeasurable result must be undefined, not 0.
+    finalizeClose(tokenId, {
+      ...(summary.baseOutWei > 0n ? { resultEthWei: summary.baseOutWei } : {}),
+      reason: 'cashed',
+      keep: summary.leftover,
+      leftoverWei: summary.leftoverWei,
+    });
+    endTurn(); // the money part is done, the next close need not wait for the cards
+    await ctx.reply(summary.text, {
+      ...html,
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback('📊 View Other Positions', 'positions')],
+        [Markup.button.callback('💧 Open a New LP', 'howto:add')],
+      ]),
+    });
+    void sendProfitCard(ctx, tokenId, closingRec, summary.baseOutWei, summary.feesBaseWei).catch((e) =>
+      console.log('[profit-card] failed:', (e as Error).message.slice(0, 120)),
+    );
   } catch (err) {
     if (isGoneErr(err)) {
-      closingInFlight.delete(tokenId); // no result is coming, so there is nothing to keep the record for
       finalizeClose(tokenId, { reason: 'gone' });
       await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
-      return true;
+    } else {
+      // A close that fails part-way usually leaves WETH from the remove behind. That used
+      // to mean a manual /unwrap (or waiting up to a minute for the monitor's sweep). Tidy
+      // it up here too: withdraw() is safe and idempotent — no WETH means no tx.
+      await recoverStrayWeth(getChain(closingRec?.chain), 'close').catch(() => {});
+      await ctx.reply(msg.msgError('close', err), html);
     }
-    // A close that fails part-way usually leaves WETH from the remove behind. That used
-    // to mean a manual /unwrap (or waiting up to a minute for the monitor's sweep). Tidy
-    // it up here too: withdraw() is safe and idempotent — no WETH means no tx.
-    await recoverStrayWeth(getChain(closingRec?.chain), 'close').catch(() => {});
-    await ctx.reply(msg.msgError('close', err), html);
-    return false;
   } finally {
+    endTurn();
     closingInFlight.delete(tokenId);
     store.endMoneyOp();
   }
@@ -6765,21 +7062,20 @@ async function execCloseV3(ctx: any): Promise<boolean> {
 
 bot.action(/^close:(\d+)$/, execCloseV3);
 
-/**
- * Close ONE v3 position on the chain: remove, collect and burn it, then sell the token side into
- * the base it is paired with, BNB (unwrapped) or USDT.
- */
+/** Remove + collect, then swap every LP asset to ETH (tokens via Relay, WETH unwrapped). */
+
 async function stopAndCashOut(
   tokenId: string,
   cc: ChainCtx = getChain(),
-): Promise<CashOut & { kind: BaseKind; symbol: string; notes: string[]; feesWei?: bigint }> {
+): Promise<{ text: string; baseOutWei: bigint; leftover: boolean; leftoverWei: bigint; feesBaseWei?: bigint }> {
+  const { positionManager: pm, weth: wethC, wallet: w } = cc;
   // Unclaimed fees are READ BEFORE the burn: afterwards the position is gone and the fees
-  // have merged into the cash-out proceeds, never to be separated. A failed read is not a failed
+  // have merged into the cash-out proceeds, never to be separated. A failed read is not
   // close: the card merely loses one box. Started now, alongside the other pre-burn reads.
-  const fees = getPositionDetail(tokenId, cc)
+  const feesP = getPositionDetail(tokenId, cc)
     .then((d) => d.feesBaseWei)
     .catch(() => undefined);
-  const p = await cc.positionManager.positions(tokenId);
+  const p = await pm.positions(tokenId);
   // A pool with no base we recognise (an imported TOKENA/TOKENB, say) has no two-sided
   // cash-out route. Falling back to WETH would burn the position, then miscalculate
   // (unwrapping WETH belonging to another operation) and leave one token side stranded.
@@ -6787,21 +7083,129 @@ async function stopAndCashOut(
   const base = detectBase(cc, p.token0, p.token1);
   if (!base) {
     throw new Error(
-      'This pool is not paired with WBNB/USDT: the bot cannot cash out both sides. Close it on the DEX it was opened on.',
+      'This pool is not paired with WETH/USDG/USDT: the bot cannot cash out both sides. Close it manually at app.uniswap.org.',
     );
   }
-  const token = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
-  const symbol = store.get(tokenId)?.symbol ?? 'token';
+  const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
+  const otherC = new ethers.Contract(otherAddr, ERC20_ABI, w);
+  const baseC = base.wrappable ? wethC : new ethers.Contract(base.address, ERC20_ABI, w);
+  // The token balance BEFORE the burn is any spot bag you hold separately. The cash-out may
+  // only sell what THIS position produced (the delta above it), never your bag.
+  const [baseBefore, otherBefore, feesBaseWei] = await Promise.all([
+    baseC.balanceOf(w.address) as Promise<bigint>,
+    (otherC.balanceOf(w.address) as Promise<bigint>).catch(() => null), // null, never 0: that would sell your bag
+    feesP,
+  ]);
+  // On record before the withdrawal goes out: if the bot dies or loses track after it, the
+  // monitor sells what came in above this.
+  store.note(() => store.update(tokenId, { heldWei: store.ownTokens(cc.key, otherAddr, otherBefore) }));
+
   const notes: string[] = [];
-  const read: { feesWei?: bigint } = {};
-  const close = async (): Promise<string | undefined> => {
-    read.feesWei = await fees;
-    notes.push(...(await executeRemove(tokenId, cc)).notes);
-    return lastTx(notes);
+  const removed = await executeRemove(tokenId, cc).catch(async (e) => {
+    await unmark(cc, otherC, tokenId);
+    throw e;
+  });
+  notes.push(...removed.notes);
+  await settled(cc, lastTx(notes)); // the collect must be visible before reading the balance
+
+  const txHashes: string[] = [];
+  // (1) Swap the position's token proceeds (above the old bag) to base, repeating until
+  //     none remain (not once, and not by delta). This covers leftovers from an older close,
+  //     a lagging RPC, and no-ops.
+  // The NFT is already burned above: from here on NOTHING may throw, or the user sees only
+  // a raw ERROR and never learns the position was withdrawn (losing the PnL with it).
+  const returned = tokenMoved(removed.receipts, otherAddr, w.address);
+  markLeft(tokenId, returned);
+  let sw: { baseOut: bigint; txHashes: string[]; leftover: boolean; leftoverWei: bigint } = {
+    baseOut: 0n,
+    txHashes: [],
+    leftover: returned > 0n, // a conservative default: assume all of it is left, so the monitor retries
+    leftoverWei: returned,
   };
-  const result = await cashOut({ base: base.address, baseKind: base.kind, token, symbol, tokenId, close }, cc, notes);
+  try {
+    sw = await sweepTokenToBase(otherAddr, otherC, base, cc, notes, otherBefore, returned);
+  } catch (e) {
+    notes.push(`Cash-out failed: ${(e as Error).message.slice(0, 120)} — token held, the monitor will retry.`);
+  }
+  txHashes.push(...sw.txHashes);
+  markLeft(tokenId, sw.leftoverWei);
+
+  let baseOutWei: bigint;
+  if (base.wrappable) {
+    // 2. WETH: unwrap the ENTIRE balance, principal plus swap proceeds, into native ETH.
+    const wethBal: bigint = await wethC.balanceOf(w.address).catch(() => 0n);
+
+    // The position's proceeds are the WETH that ACCUMULATED during this close, measured
+    // BEFORE the unwrap.
+    // Two mistakes used to live here, both making the PnL card lie:
+    //  - using the whole wallet balance rather than the increase, so WETH left over from
+    //    another operation (the 0.12 that was once stranded) counted as this position's gain;
+    //  - computing from the unwrap's result, so a FAILED unwrap recorded a result of 0 and
+    //    the journal reported -100% while the money was intact, merely still in WETH form.
+    // Unwrapping is about form (WETH against ETH), not about value.
+    const gainedWeth = wethBal > baseBefore ? wethBal - baseBefore : 0n;
+    if (wethBal > gainedWeth) {
+      notes.push(
+        `Note: ${msg.fmtEth(wethBal - gainedWeth)} WETH was already in the wallet before this close — ` +
+          `unwrapped too, but not counted as this position's result.`,
+      );
+    }
+
+    if (wethBal > 0n) {
+      try {
+        const tx = await wethC.withdraw(wethBal);
+        const rc = await tx.wait();
+        if (rc) txHashes.push(rc.hash);
+        notes.push(`Unwrap ${msg.fmtEth(wethBal)} WETH → ETH`);
+      } catch (e) {
+        // Do not trust an exception about what landed on chain. On 2 Aug 2026 an "Unwrap
+        // failed" message appeared for a transaction that SUCCEEDED (block 25593905, status
+        // 1) — most likely a failed wait()/RPC rather than the transaction. That reads wrong
+        // twice over: the user is told to /unwrap when there is nothing to unwrap.
+        const after: bigint = await wethC.balanceOf(w.address).catch(() => wethBal);
+        if (after < wethBal) {
+          notes.push(`Unwrap ${msg.fmtEth(wethBal - after)} WETH → ETH (confirmed by balance)`);
+        } else {
+          console.error(`[unwrap] failed during close #${tokenId}: ${(e as Error).message.slice(0, 160)}`);
+          notes.push('Unwrap failed: the WETH stays in your wallet (use /unwrap). Your result is unaffected.');
+        }
+      }
+    }
+    baseOutWei = gainedWeth + sw.baseOut;
+  } else {
+    // (2) USDG stays a stablecoin (never unwrapped). The net total is the balance increase.
+    const baseAfter: bigint = await baseC.balanceOf(w.address).catch(() => baseBefore);
+    baseOutWei = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
+    // No "Received" note: the card adds that line itself, so it was printed twice.
+  }
+
+  if (sw.leftover) {
+    notes.push('⚠️ Some tokens are left over: the monitor will retry automatically.');
+  }
+
+  // The unit follows the CHAIN rather than a hardcoded 'ETH': a close on BSC receives BNB
+  // and on HyperEVM receives HYPE. The "Received" line is the most trusted number on this
+  // card — a wrong unit means misreading the whole trade's result.
+  const ethOut = base.wrappable
+    ? `${msg.fmtEth(baseOutWei)} ${cc.nativeSymbol}`
+    : `${msg.cleanUnits(baseOutWei, base.decimals)} ${base.symbol}`;
   console.log(`[cashout] #${tokenId}:`, notes.join(' | ')); // rekam ke journal
-  return { ...result, kind: base.kind, symbol, notes, ...read };
+  const text = msg.msgCashOut({
+    tokenId,
+    pair: (() => {
+      const bs = base.wrappable ? cc.nativeSymbol : base.symbol;
+      return `$${msg.posPair(`${bs} / ${store.get(tokenId)?.symbol ?? 'token'}`, bs)}`;
+    })(),
+    protocol: 'V3',
+    notes,
+    ethOut,
+    txHashes,
+    baseSymbol: base.wrappable ? cc.nativeSymbol : base.symbol,
+    native: base.wrappable,
+    leftover: sw.leftover,
+  });
+  // leftover means tokens genuinely still sitting in the wallet after every attempt.
+  return { text, baseOutWei, leftover: sw.leftover, leftoverWei: sw.leftoverWei, feesBaseWei };
 }
 
 // ── Close a Uniswap v4 position (read-only for viewing; closing is supported) ──
@@ -6810,29 +7214,26 @@ async function stopAndCashOut(
  * The chain a v4 tokenId actually lives on.
  *
  * v4 ids are per-chain, so reaching for getChain() means asking the DEFAULT chain about
- * someone else's id. The local record
+ * someone else's id — Robinhood's PositionManager answers NOT_MINTED for a BSC position
+ * and the close reports a revert for a position that was never touched. The local record
  * answers instantly; an untracked position is found by asking each v4 chain who owns it.
- * undefined: this wallet has no such position. Throws when a chain could not say.
  */
 async function v4ChainOf(tokenId: string): Promise<ReturnType<typeof getChain> | undefined> {
   const tracked = v4store.getV4(tokenId);
   if (tracked?.chain && CHAINS[tracked.chain]) return getChain(tracked.chain);
   for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
-    const owner = await v4OwnerOf(c, tokenId).catch((e) => {
-      if (isGoneErr(e)) return null;
-      throw new Error(`Could not read v4 position #${tokenId} (${(e as Error).message.slice(0, 80)}). Try again in a moment.`);
-    });
-    if (owner?.toLowerCase() === c.wallet.address.toLowerCase()) return c;
+    const owner = await v4OwnerOf(c, tokenId).catch(() => null);
+    if (owner && owner.toLowerCase() === c.wallet.address.toLowerCase()) return c;
   }
   return undefined;
 }
 
 bot.action(/^posv4:(\d+)$/, async (ctx) => {
   await ctx.answerCbQuery();
+  // Same rule as the close path: no chain means no position, not "try the active chain".
+  const cc = await v4ChainOf(ctx.match[1]);
+  if (!cc) return ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html).catch(() => {});
   try {
-    // Same rule as the close path: no chain means no position, not "try the active chain".
-    const cc = await v4ChainOf(ctx.match[1]);
-    if (!cc) return await ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html);
     const list = await listPositionsV4(cc);
     const p = list.find((x) => x.tokenId === ctx.match[1]);
     if (!p) return ctx.editMessageText(msg.msgAlreadyClosed(ctx.match[1]), html);
@@ -6857,139 +7258,207 @@ bot.action(/^closev4:(\d+)$/, async (ctx) => {
   });
 });
 
-/** What closing a v4 position has to know of a leg. One that was not opened here has no deposit on record. */
-type LegV4 = Pick<v4store.V4Record, 'tokenId' | 'openedAt' | 'entryBaseWei' | 'shape' | 'groupId'>;
-
-/**
- * Close a v4 position, and with a leg of a ladder the WHOLE ladder. Registered as the Close button,
- * and reused by Close All. False when it is still open.
- */
-async function execCloseV4(ctx: any): Promise<boolean> {
+/** Close ONE v4 position. Registered as the Close button, and reused by Close All. */
+async function execCloseV4(ctx: any) {
   const tokenId = ctx.match[1];
-  const tracked = v4store.getV4(tokenId);
-  const ladder = tracked?.groupId ? v4store.groupV4(tracked.groupId) : [];
-  const legs: LegV4[] = ladder.length > 1 ? ladder : [tracked ?? { tokenId, openedAt: Date.now(), entryBaseWei: '0' }];
-  const keys = legs.map((l) => `v4:${l.tokenId}`);
-  if (keys.some(closeLocked)) {
-    await ctx.answerCbQuery('Processing…');
-    return false;
+  // A v4 ladder closes the WHOLE group in one batched transaction (BURN x N + TAKE_PAIR).
+  const trk = v4store.getV4(tokenId);
+  if (trk?.groupId) {
+    const legs = v4store.groupV4(trk.groupId);
+    if (legs.length > 1) return closeGroupV4(ctx, trk.groupId, legs);
   }
-  for (const key of keys) closingInFlight.set(key, Date.now());
+  const key = `v4:${tokenId}`;
+  if (closeLocked(key)) return ctx.answerCbQuery('Processing…');
+  closingInFlight.set(key, Date.now());
+  // The POSITION's chain, never the default one. With getChain() a BSC position was
+  // closed against Robinhood's PositionManager, which answers NOT_MINTED, reported as a
+  // failed close for a position that had not been touched at all.
+  //
+  // And NO fallback to the active chain. v4ChainOf already searched every v4 chain for a
+  // position this wallet owns; undefined is its answer that there is none, so falling back
+  // meant re-running the close against a DIFFERENT chain's token of the same number. On
+  // 17 Sep 2026 a stale card for an Arc ladder (#157580/#157581, closed an hour earlier)
+  // was tapped again and the close ran against Robinhood, where those ids belong to
+  // strangers. The ownership check stopped it -- but had that number been one of ours on
+  // the active chain, the bot would have closed an unrelated position instead.
+  const cc = await v4ChainOf(tokenId);
+  if (!cc) {
+    closingInFlight.delete(key);
+    v4store.removeV4(tokenId);
+    return ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
+  }
+  const tracked = v4store.getV4(tokenId); // captured BEFORE removeV4
+  // The base is read from the poolKey BEFORE the close (after the burn, pool info is gone).
+  const trackedBase = await getPoolKeyV4(cc, tokenId)
+    .then((x) => v4Kind(cc, x.base))
+    .catch(() => 'weth' as const);
+  // The close's result is measured from the position's BASE balance delta. An ETH base uses
+  // the native balance; a USDG base uses the USDG token balance. `afterWei` used to be
+  // forced to null for anything non-ETH, so EVERY USDG-paired v4 close was recorded with no
+  // result: missing from /pnl and never producing a profit card. The best pools are often
+  // the USDG ones.
+  const readBase = async (): Promise<bigint | null> => {
+    // ANY stable base, not just USDG. This used to test `trackedBase === 'usdg'`, so on BSC
+    // -- where the stable is USDT -- the delta was measured against the BNB balance, which
+    // does not move when USDT arrives. Every BSC v4 close then read "Received —", was
+    // journalled with no result, and produced no PnL card.
+    if (trackedBase && isStableBase(trackedBase)) {
+      const st = stableOf(cc);
+      if (!st) return null;
+      return (await new ethers.Contract(st.addr, ERC20_ABI, cc.provider)
+        .balanceOf(cc.wallet.address)
+        .catch(() => null)) as bigint | null;
+    }
+    return cc.provider.getBalance(cc.wallet.address).catch(() => null);
+  };
+  await ctx.answerCbQuery('Processing…');
+  const endTurn = await store.takeTurn();
+  const beforeWei = await readBase();
+  // Same reason as the v3 path: v4 fees only exist while the position is alive.
+  const feesBaseWei = await checkV4Status(cc, tokenId)
+    .then((st) => st.val?.feesBaseWei)
+    .catch(() => undefined);
+  // The v4 profit card needs a measured result plus the cost basis. It is filled in by the
+  // journal branch below (the only place both are known) and sent after the text card.
+  let cardRec: store.PosRecord | undefined;
+  let cardOutWei: bigint | undefined;
+  // A v4 cash-out can only be measured from the balance delta (closePositionV4 does not
+  // return it), and it feeds the "Received" line on the close card.
+  let measuredOut: bigint | undefined;
   store.beginMoneyOp();
   try {
-    await ctx.answerCbQuery('Processing…');
-    // The POSITION's chain, with NO fallback to the default one. v4ChainOf already searched
-    // every v4 chain for a position this wallet owns; undefined is its answer that there is
-    // none, and falling back would run the close against a different token of the same number.
-    const cc = await v4ChainOf(tokenId);
-    if (!cc) {
-      v4store.removeV4(tokenId);
-      await ctx.editMessageText(msg.msgAlreadyClosed(tokenId), html).catch(() => ctx.reply(msg.msgAlreadyClosed(tokenId), html));
-      return true;
+    await ctx.editMessageText(msg.msgProgress('closing v4 position…'), html).catch(() => {});
+    // The probe is the v4 position's liquidity: a drop means part of the close landed, so do not retry.
+    const r = await retryOnce(
+      'close v4',
+      () => v4Liquidity(cc, tokenId),
+      () => closePositionV4(tokenId, cc, { dryRun: config.safety.dryRun }),
+      { onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)) },
+    );
+    if (!r.dryRun) {
+      // PROVE the burn before journalling or untracking. A close that returns is not a
+      // close that happened: on 20 Sep 2026 a reverted BSC transaction produced a
+      // "✅ POSITION CLOSED" card, the position was dropped from tracking, and it stayed
+      // alive on-chain holding liquidity that the bot could no longer see.
+      const alive = await v4StillOpen(cc, [tokenId]);
+      if (alive.length > 0) {
+        throw new Error(
+          `The close did NOT take effect: position #${tokenId} still holds liquidity on-chain, so it is still yours and still tracked. ` +
+            `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
+            `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
+        );
+      }
+      // Journal before we stop tracking it — without this /history and /pnl are blind to v4.
+      if (r.base === 'ETH' || r.base === 'USDG') {
+        const afterWei = await readBase();
+        // ponytail: the ETH proceeds are the native balance delta, gas included, which keeps PnL conservative.
+        // A precise ledger only becomes worthwhile if v4 turns into the main path.
+        // The base measured must MATCH the close's base; otherwise the delta belongs to
+        // another asset, and "unmeasured" beats a wrong number.
+        const sameBase = trackedBase === v4Kind(cc, r.base);
+        const measured =
+          sameBase && beforeWei !== null && afterWei !== null && afterWei > beforeWei
+            ? afterWei - beforeWei
+            : undefined;
+        const rec = {
+          tokenId,
+          symbol: `${r.sym0}/${r.sym1}`,
+          ca: r.other,
+          chain: cc.key,
+          baseKind: v4Kind(cc, r.base),
+          openedAt: tracked?.openedAt ?? Date.now(),
+          initialWethWei: tracked?.entryBaseWei ?? '0',
+        };
+        measuredOut = measured;
+        journal.recordClose(rec, { resultEthWei: measured, reason: 'cashed' });
+        // The card only means anything when both cost and result are measured; an untracked
+        // v4 position (entry 0) would give a misleading PnL of +infinity.
+        if (measured !== undefined && tracked?.entryBaseWei) {
+          cardRec = rec as store.PosRecord;
+          cardOutWei = measured;
+        }
+      }
+      // A v4 base outside ETH/USDG has no balance reader, so its result is unmeasurable.
+      // It is still JOURNALLED without a result ('untracked') — without this the position is
+      // deleted from v4store and vanishes entirely from /pnl and /history, without a trace.
+      else if (tracked) {
+        journal.recordClose(
+          {
+            tokenId,
+            symbol: `${r.sym0}/${r.sym1}`,
+            ca: r.other,
+            chain: cc.key,
+            baseKind: v4Kind(cc, r.base),
+            openedAt: tracked.openedAt,
+            initialWethWei: tracked.entryBaseWei ?? '0',
+          },
+          { reason: 'cashed' },
+        );
+      }
+      v4store.removeV4(tokenId); // stop tracking it once closed
+      endTurn(); // the money part is done, the next close need not wait for the cards
+      invalidateV4ListCache();
     }
-    return await closeLegsV4(ctx, cc, legs);
+    if (r.dryRun) {
+      await ctx.reply(msg.msgV4Closed({ tokenId, base: r.base, dryRun: true }), html);
+    } else {
+      // One card for every close, v3 and v4 alike. v4 used to use a compact card with no
+      // steps and no hashes — the same outcome with far less of a trail, and a different
+      // look for the same event.
+      const dec4 = v4BaseDecimals(cc, r.base);
+      const sym4 = v4BaseSymbol(cc, r.base);
+      const otherSym4 = r.other ? await v4TokenSymbol(r.other, cc).catch(() => 'token') : 'token';
+      // Unmeasured means inventing nothing: '—' is honest, while '0' reads as a total loss.
+      const outLabel4 = measuredOut === undefined ? '—' : `${msg.cleanUnits(measuredOut, dec4)} ${sym4}`;
+      await ctx.reply(
+        msg.msgCashOut({
+          tokenId,
+          pair: `$${msg.posPair(`${sym4} / ${otherSym4}`, sym4)}`,
+          protocol: 'V4',
+          notes: [
+            `Close v4 position #${tokenId}`,
+            ...(r.cashedOut ? [`Swap: token → ${r.cashedOut}`] : []),
+          ],
+          ethOut: outLabel4,
+          // The swap's own hash too: the close alone does not prove the cash-out happened.
+        txHashes: [...(r.txHash ? [r.txHash] : []), ...(r.cashTxHashes ?? [])],
+          baseSymbol: sym4,
+          native: r.base === 'ETH',
+          leftover: r.leftover,
+        }),
+        html,
+      );
+    }
+    if (r.unprotected) await ctx.reply(msg.esc(V4_UNPROTECTED_NOTE(tokenId)), html);
+    if (cardOutWei !== undefined) {
+      void sendProfitCard(ctx, tokenId, cardRec, cardOutWei, feesBaseWei, tracked?.shape).catch((e) =>
+        console.log('[profit-card] v4 failed:', (e as Error).message.slice(0, 120)),
+      );
+    } else if (!r.dryRun) {
+      // The card needs cost AND result both measured. A v4 position the bot never recorded
+      // (opened elsewhere), or an unreadable balance delta, would produce a made-up figure —
+      // so say why rather than staying silent.
+      await ctx.reply(msg.note('Result could not be measured, so no PnL card for this close.'), html);
+    }
   } catch (e) {
-    await ctx.reply(msg.msgError('close v4', e), html);
-    return false;
+    await recoverStrayWeth(cc, 'close v4').catch(() => {});
+    // Already closed is not an error: stop tracking it and say so plainly. It used to
+    // arrive as a raw revert card, once per attempt and once per ladder leg.
+    if (isGoneErr(e)) {
+      v4store.removeV4(tokenId);
+      invalidateV4ListCache();
+      await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
+    } else {
+      await ctx.reply(msg.msgError('close v4', e), html);
+    }
   } finally {
-    for (const key of keys) closingInFlight.delete(key);
+    endTurn();
+    closingInFlight.delete(key);
     store.endMoneyOp();
   }
 }
 
-async function closeLegsV4(ctx: any, cc: ChainCtx, legs: LegV4[]): Promise<boolean> {
-  const tokenId = ctx.match[1];
-  const ids = legs.map((l) => l.tokenId);
-  const many = ids.length > 1;
-  const alreadyClosed = async (): Promise<boolean> => {
-    for (const id of ids) v4store.removeV4(id);
-    invalidateV4ListCache();
-    await ctx.reply(msg.msgAlreadyClosed(tokenId), html);
-    return true;
-  };
-  try {
-    await ctx.editMessageText(msg.msgProgress(many ? `closing ${ids.length}-leg v4 ladder (batched)…` : 'closing v4 position…'), html).catch(() => {});
-    // Same reason as the v3 path: v4 fees only exist while the position is alive. A failed read
-    // is not a failed close: the card simply loses one box.
-    const fees = await Promise.all(ids.map((id) => checkV4Status(cc, id).then((st) => st.val?.feesBaseWei ?? 0n)));
-    // The probe is the liquidity: a drop means part of the close landed, so do not retry.
-    const liquidity = async (): Promise<bigint> => (await Promise.all(ids.map((id) => v4Liquidity(cc, id)))).reduce((a, b) => a + b, 0n);
-    const r = await retryOnce('close v4', liquidity, () => closeV4(ids, cc, { dryRun: config.safety.dryRun, giveUpToken: !!ctx.match[2] }), {
-      onRetry: async () => void (await ctx.editMessageText(msg.msgProgress('first attempt failed: retrying…'), html)),
-    });
-    if (r === 'gone') return await alreadyClosed();
-    if (r.dryRun) {
-      await ctx.reply(msg.msgV4Closed({ tokenId, base: r.base, dryRun: true }), html);
-      return true;
-    }
-    // PROVE the burn before journalling or untracking. A close that returns is not a
-    // close that happened: on 20 Sep 2026 a reverted BSC transaction produced a
-    // "✅ POSITION CLOSED" card, the position was dropped from tracking, and it stayed
-    // alive on-chain holding liquidity that the bot could no longer see. A ladder is where
-    // this matters most: one batched transaction covers every leg.
-    const alive = await v4StillOpen(cc, ids);
-    if (alive.length > 0) {
-      throw new Error(
-        `The close did NOT take effect: #${alive.join(', #')} still hold${many ? '' : 's'} liquidity on-chain, so it is still yours and still tracked. ` +
-          `The transaction reverted after simulating cleanly, which usually means the price moved past the close's own price floor. ` +
-          `Try again${r.txHash ? ` (failed tx ${r.txHash})` : ''}.`,
-      );
-    }
-    // Journal before we stop tracking it — without this /history and /pnl are blind to v4. A leg
-    // that was not on the chain has no part in this result.
-    const closed = legs.filter((l) => !r.gone.includes(l.tokenId));
-    const capital = closed.map((l) => l.entryBaseWei || '0');
-    const results = legResults(capital, r);
-    const position = { symbol: `${r.sym0}/${r.sym1}`, ca: r.other, chain: cc.key, baseKind: v4Kind(r.base) };
-    closed.forEach((l, i) =>
-      journal.recordClose(
-        { ...position, tokenId: l.tokenId, openedAt: l.openedAt, initialWethWei: capital[i] },
-        { ...results[i], reason: 'cashed', groupId: l.groupId },
-      ),
-    );
-    for (const id of ids) v4store.removeV4(id); // stop tracking it once closed
-    invalidateV4ListCache();
-    await reportClose(ctx, {
-      cc,
-      protocol: 'V4',
-      legs: closed.map((l) => l.tokenId),
-      kind: position.baseKind,
-      symbol: r.tokenSym,
-      notes: [many ? `Close ${closed.length}-leg v4 ladder (batched)` : `Close v4 position #${tokenId}`, ...r.notes],
-      // The swap's own hash too: the close alone does not prove the cash-out happened.
-      result: { ...r, txHashes: [...(r.txHash ? [r.txHash] : []), ...r.txHashes] },
-      rec: { ...position, tokenId, initialWethWei: sumWei(capital), openedAt: Math.min(...closed.map((l) => l.openedAt)) } as store.PosRecord,
-      feesWei: fees.reduce((a, b) => a + b, 0n),
-      shape: legs[0].shape ?? (many ? 'bidask' : undefined),
-    });
-    if (r.gone.length) await ctx.reply(msg.note(`Not on-chain any more, and no longer tracked: #${r.gone.join(', #')}.`), html);
-    return true;
-  } catch (e) {
-    await recoverStrayWeth(cc, 'close v4').catch(() => {});
-    // Already closed is not an error: stop tracking it and say so plainly. It used to
-    // arrive as a raw revert card, once per attempt and once per ladder leg. Of a ladder only one
-    // leg may be gone: the next try leaves that one out.
-    if (isGoneErr(e) && !many) return await alreadyClosed();
-    const stuck = stuckTokenOf(e);
-    if (stuck) {
-      const base = v4BaseSymbol(cc, stuck.base);
-      const worth = stuck.worthWei === null ? null : `${msg.cleanUnits(stuck.worthWei, v4BaseDecimals(cc, stuck.base))} ${base}`;
-      await ctx.reply(msg.msgStuckToken({ tokenId, symbol: stuck.symbol, worth, base }), {
-        ...html,
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback('⛔ Close And Give It Up', `closev4go:${tokenId}:drop`)],
-          [Markup.button.callback('❌ Keep It Open', 'dismiss')],
-        ]),
-      });
-      return false;
-    }
-    await ctx.reply(msg.msgError('close v4', e), html);
-    return false;
-  }
-}
-
-// `:drop` is the answer to msgStuckToken(): close it without the token that will not move.
-bot.action(/^closev4go:(\d+)(:drop)?$/, execCloseV4);
+bot.action(/^closev4go:(\d+)$/, execCloseV4);
 
 // Cancel applies to every flow (the /add wizard and close confirmations alike).
 bot.action('cancel', async (ctx) => {
@@ -7076,12 +7545,10 @@ async function mcapOf(chain: string, ca: string): Promise<number | null> {
 
 type LimitDraft =
   | { type: 'entry'; order: Omit<limits.LimitEntry, 'id' | 'createdAt' | 'targetMcap' | 'dir' | 'amount'>; at: number }
-  | { type: 'tp'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number };
+  | { type: 'tp'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number }
+  | { type: 'sl'; order: Omit<limits.LimitTp, 'id' | 'createdAt' | 'targetMcap'>; at: number };
 const limitDrafts = new Map<number, LimitDraft>();
 registerFlowReset((uid) => limitDrafts.delete(uid));
-endWhenFlowOpens((uid) => void limitDrafts.delete(uid));
-// The limit button belongs to the wizard on its card, EVM or Solana. Only one of them can be open.
-bindButtons(/^lim:new$/, 'Expired. Paste the CA again.', (uid) => flows.get(uid) ?? solLpFlows.get(uid));
 
 const limitsKbRow = () => [Markup.button.callback('⏰ Limit Orders', 'limits')];
 
@@ -7103,7 +7570,7 @@ bot.action('lim:new', async (ctx: any) => {
         ca: f.token,
         symbol: f.selected.otherSymbol,
         poolRef: evmPoolRef(f.selected),
-        poolLabel: poolName(f.selected),
+        poolLabel: `$${f.selected.otherSymbol}/$${f.selected.baseSymbol} (${f.selected.protocol}, fee ${Number((f.selected.fee / 10_000).toFixed(2))}%)`,
         rangePct: f.rangePct ?? 10,
         legs: f.shape === 'bidask' ? f.legs : undefined,
         unit: base.wrappable ? wizardCtx(f).nativeSymbol : base.symbol,
@@ -7142,11 +7609,11 @@ bot.action(/^tp:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
   let chain = '', ca = '', symbol = '', posRef = '';
   if (kind === 'v3') {
     const r = store.get(id);
-    if (r) [chain, ca, symbol, posRef] = [chainOf(r), r.ca, r.symbol.split('/').find((s) => !/^(W?BNB|USDT|ETH)$/i.test(s)) ?? r.symbol, `v3:${id}`];
+    if (r) [chain, ca, symbol, posRef] = [r.chain ?? 'robinhood', r.ca, r.symbol.split('/').find((s) => !/^(W?ETH|USDG|USDT0?|USDC|W?BNB|W?HYPE)$/i.test(s)) ?? r.symbol, `v3:${id}`];
   } else if (kind === 'v4') {
     const r = v4store.getV4(id);
     if (r) {
-      chain = chainOf(r);
+      chain = r.chain ?? 'robinhood';
       ca = r.baseIsCurrency0 ? r.currency1 : r.currency0;
       symbol = await v4TokenSymbol(ca, getChain(chain)).catch(() => '?');
       posRef = `v4:${id}`;
@@ -7163,6 +7630,36 @@ bot.action(/^tp:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
   limitDrafts.set(ctx.from.id, { type: 'tp', at: Date.now(), order: { kind: 'tp', chain, ca, symbol, posRef } });
   const [nowMcap, pnl] = await Promise.all([mcapOf(chain, ca), posPnl(posRef)]);
   return ctx.reply(msg.msgLimitAsk({ kind: 'tp', label: `$${symbol} #${id}`, nowMcap, pnl }), {
+    ...html,
+    ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cancel')]]),
+  });
+});
+
+// "🛡️ Stop Loss" on a position card: same close as a take profit, armed on the downside.
+bot.action(/^sl:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
+  const [kind, id] = [ctx.match[1], ctx.match[2]];
+  let chain = '', ca = '', symbol = '', posRef = '';
+  if (kind === 'v3') {
+    const r = store.get(id);
+    if (r) [chain, ca, symbol, posRef] = [r.chain ?? 'robinhood', r.ca, r.symbol.split('/').find((s) => !/^(W?ETH|USDG|USDT0?|USDC|W?BNB|W?HYPE)$/i.test(s)) ?? r.symbol, `v3:${id}`];
+  } else if (kind === 'v4') {
+    const r = v4store.getV4(id);
+    if (r) {
+      chain = r.chain ?? 'robinhood';
+      ca = r.baseIsCurrency0 ? r.currency1 : r.currency0;
+      symbol = await v4TokenSymbol(ca, getChain(chain)).catch(() => '?');
+      posRef = `v4:${id}`;
+    }
+  } else {
+    const ref = solRowRef.get(id);
+    const sym = ref ? solStore.getEntry(ref.position)?.symbol || (await solTokenView(ref.mint).catch(() => null))?.facts?.symbol : '';
+    if (ref) [chain, ca, symbol, posRef] = ['solana', ref.mint, sym || ref.mint.slice(0, 4), `sol:${ref.position}`];
+  }
+  if (!ca) return ctx.answerCbQuery('Expired. Open /positions again.');
+  await ctx.answerCbQuery();
+  limitDrafts.set(ctx.from.id, { type: 'sl', at: Date.now(), order: { kind: 'sl', chain, ca, symbol, posRef } });
+  const [nowMcap, pnl] = await Promise.all([mcapOf(chain, ca), posPnl(posRef)]);
+  return ctx.reply(msg.msgLimitAsk({ kind: 'sl', label: `$${symbol} #${id}`, nowMcap, pnl }), {
     ...html,
     ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'cancel')]]),
   });
@@ -7279,6 +7776,33 @@ async function handleLimitReply(ctx: any, raw: string): Promise<boolean> {
       if (sf) sf.limitBin = undefined;
     }
   }
+  if (d.type === 'sl') {
+    const sl = parts.length === 1 ? limits.parseSl(parts[0]) : null;
+    if (!sl) {
+      await ctx.reply(msg.msgLimitInvalid('Type the loss to close at: a market cap floor (500K), a PnL % (20%) or a PnL in dollars ($10).'), html);
+      return true;
+    }
+    if (sl.metric === 'mcap') {
+      if (now !== null && sl.value >= now) {
+        await ctx.reply(msg.msgLimitInvalid(`Market cap is already ${explore.usdShort(now)}. A stop loss needs a floor below it.`), html);
+        return true;
+      }
+      const o = limits.add({ ...d.order, targetMcap: sl.value });
+      limitDrafts.delete(ctx.from.id);
+      await ctx.reply(msg.msgLimitSaved(o, now), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) });
+      return true;
+    }
+    const pnl = await posPnl(d.order.posRef);
+    const cur = pnl?.[sl.metric] ?? null;
+    if (cur !== null && sl.value >= cur) {
+      await ctx.reply(msg.msgLimitInvalid(`PnL is already ${sl.metric === 'pct' ? msg.fmtPct(cur) : msg.usdPlain(cur)}. A stop loss needs a target below it.`), html);
+      return true;
+    }
+    const o = limits.add({ ...d.order, targetMcap: 0, metric: sl.metric, target: sl.value });
+    limitDrafts.delete(ctx.from.id);
+    await ctx.reply(msg.msgLimitSaved(o, cur), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) });
+    return true;
+  }
   const tp = parts.length === 1 ? limits.parseTp(parts[0]) : null;
   if (!tp) {
     await ctx.reply(msg.msgLimitInvalid('Type a market cap (2M), a PnL % (5%) or a PnL in dollars ($10).'), html);
@@ -7347,62 +7871,49 @@ async function replay(messageId: number, what: { text?: string; data?: string })
   const n = Date.now();
   await bot.handleUpdate(
     what.data
-      ? ({ update_id: n, replay: true, callback_query: { id: `lim-${n}`, from, chat_instance: 'limit', data: what.data, message: { message_id: messageId, date: 0, chat, from, text: '' } } } as any)
-      : ({ update_id: n, replay: true, message: { message_id: messageId, date: Math.floor(n / 1000), chat, from, text: what.text } } as any),
+      ? ({ update_id: n, callback_query: { id: `lim-${n}`, from, chat_instance: 'limit', data: what.data, message: { message_id: messageId, date: 0, chat, from, text: '' } } } as any)
+      : ({ update_id: n, message: { message_id: messageId, date: Math.floor(n / 1000), chat, from, text: what.text } } as any),
   );
 }
 
-/** Every open position of a take profit's token in this wallet, as posRefs. Throws when Solana's cannot be read. */
+/** Every open position of a take profit's token in this wallet, as posRefs. */
 async function tokenPosRefs(l: limits.LimitTp): Promise<string[]> {
   if (l.chain === 'solana') {
-    const { list, missing } = await solOpen();
-    return [...list.filter((p) => p.tokenMint === l.ca), ...missing.filter((e) => e.mint === l.ca)].map((p) => `sol:${p.position}`);
+    return (await solanaRows().catch(() => []))
+      .map((r) => solRowRef.get(r.id))
+      .filter((r) => r?.mint === l.ca)
+      .map((r) => `sol:${r!.position}`);
   }
   const same = (a?: string) => (a ?? '').toLowerCase() === l.ca.toLowerCase();
   return [
-    ...store.active().filter((r) => chainOf(r) === l.chain && same(r.ca)).map((r) => `v3:${r.tokenId}`),
-    ...v4store.allV4().filter((r) => chainOf(r) === l.chain && same(r.baseIsCurrency0 ? r.currency1 : r.currency0)).map((r) => `v4:${r.tokenId}`),
+    ...store.active().filter((r) => (r.chain ?? 'robinhood') === l.chain && same(r.ca)).map((r) => `v3:${r.tokenId}`),
+    ...v4store.allV4().filter((r) => (r.chain ?? 'robinhood') === l.chain && same(r.baseIsCurrency0 ? r.currency1 : r.currency0)).map((r) => `v4:${r.tokenId}`),
   ];
 }
 
-/** Take profits that are due but could not read which positions are open: how often, and when to try again. */
-const limitWait = new Map<string, { n: number; until: number }>();
-
 async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   const uid = config.telegram.allowedUserId;
-  let open: string[] = [];
-  try {
-    if (l.kind === 'tp') open = await tokenPosRefs(l);
-  } catch (e) {
-    // Not read is not closed: the order stays, and is tried again soon.
-    const n = (limitWait.get(l.id)?.n ?? 0) + 1;
-    limitWait.set(l.id, { n, until: Date.now() + Math.min(60_000, 5_000 * n) });
-    console.error(`[limits] ${l.symbol} is due, but the positions could not be read (${n}x), retrying:`, (e as Error).message.slice(-160));
-    if (n === 1 || n % 10 === 0) await bot.telegram.sendMessage(uid, msg.msgLimitWaiting(l), html).catch(() => {});
-    return;
-  }
   const head = await bot.telegram.sendMessage(uid, msg.msgLimitTriggered(l, now), html);
   const mid = head.message_id;
-  // An entry is off the list before its first step: cut off half way and tried again, it could open
-  // a second position. A take profit stays on it, or the position would lose it: closing twice does no harm.
-  if (l.kind === 'entry') limits.remove(l.id);
   limitSeen = [];
   let why: string | null = null;
   try {
-    if (l.kind === 'tp') {
+    if (l.kind !== 'entry') {
       // A market-cap target closes EVERY open position of the token in this wallet, whenever
       // and wherever it was opened: bound to one id, HUNG's TP fired on 12 Nov 2026 at $842K
       // against a position closed hours earlier and left its replacement open. A PnL target
       // belongs to its own position's cost basis, so it closes that one only.
-      const refs = l.metric ? open.filter((ref) => ref === l.posRef) : open;
+      const refs = l.kind === 'sl' || l.metric ? [l.posRef] : await tokenPosRefs(l);
       const fails: string[] = [];
       let closed = 0;
       for (const ref of refs) {
         const [k, id] = ref.split(':');
         const seen = limitSeen.length;
         if (k === 'sol') {
-          if (solStore.isClosed(id)) continue; // a ladder's legs close together with the first
-          await replay(mid, { data: `solcl:${id.slice(0, 8)}` });
+          // Rows are re-read before each close: a ladder's legs close together with the first.
+          const row = id.slice(0, 8);
+          if (!(await solanaRows().catch(() => [])).some((r) => r.id === row)) continue;
+          await replay(mid, { data: `solcl:${row}` });
         } else if (k === 'v4') {
           if (!v4store.getV4(id)) continue;
           await replay(mid, { data: `closev4go:${id}` });
@@ -7415,13 +7926,11 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
         else fails.push(`#${id.slice(0, 8)}: ${lastLine(out)}`);
       }
       if (fails.length) why = fails.join(' · ');
-      else if (!closed) why = l.metric ? 'the position is no longer open' : `no $${l.symbol} position is open in this wallet`;
+      else if (!closed) why = refs.length ? 'the position is no longer open' : `no $${l.symbol} position is open in this wallet`;
     } else if (l.chain === 'solana') {
       await replay(mid, { text: l.ca });
       const i = solPoolPicks.get(uid)?.pools.findIndex((p) => p.pool === l.poolRef) ?? -1;
-      const danger = (await mintRisk(l.ca))?.danger;
-      if (danger?.length) why = `the token is blocked: ${danger[0]}`;
-      else if (i < 0) why = 'that pool is no longer listed';
+      if (i < 0) why = 'that pool is no longer listed';
       else {
         await replay(mid, { data: `sollp:${i}` });
         await replay(mid, { data: `sollpr:${l.rangePct}` });
@@ -7430,13 +7939,9 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
       }
     } else {
       await replay(mid, { text: l.ca });
-      const h = hubs.get(uid);
-      const i = h?.pools?.findIndex((p) => evmPoolRef(p) === l.poolRef) ?? -1;
-      const pool = h?.pools?.[i];
-      if (h?.bahaya) why = `the token is blocked: ${h.reasons[0]}`;
-      else if (!pool || i > 2) why = 'that pool is no longer among the three listed';
-      else if (pool.protocol === 'v4') why = await v4PoolProblem(getChain(l.chain), pool);
-      if (!why) {
+      const i = hubs.get(uid)?.pools?.findIndex((p) => evmPoolRef(p) === l.poolRef) ?? -1;
+      if (i < 0 || i > 2) why = 'that pool is no longer among the three listed';
+      else {
         await replay(mid, { data: `hp:${i}` });
         await replay(mid, { data: `rng:${l.rangePct}` });
         if (flows.get(uid)?.shape === 'bidask' && !flows.get(uid)?.awaitingAmount) await replay(mid, { data: `leg:${l.legs ?? pctPresets.get('legs')[0]}` });
@@ -7453,7 +7958,6 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
   }
   // One shot either way: a failed order that stayed armed would retry every 30 seconds.
   limits.remove(l.id);
-  limitWait.delete(l.id);
   await bot.telegram.sendMessage(uid, msg.msgLimitResult(l, why), { ...html, ...Markup.inlineKeyboard([limitsKbRow()]) }).catch(() => {});
 }
 
@@ -7473,7 +7977,7 @@ const lastLine = (texts: string[]): string => {
 async function livePx(l: limits.Limit): Promise<{ px: number; pool: string | null } | null> {
   try {
     if (l.chain === 'solana') {
-      const pos = l.kind === 'tp' ? l.posRef.replace(/^sol:/, '') : '';
+      const pos = l.kind !== 'entry' ? l.posRef.replace(/^sol:/, '') : '';
       const pool = l.kind === 'entry' ? l.poolRef : solStore.getEntry(pos)?.pool ?? solRowRef.get(pos.slice(0, 8))?.pool;
       if (!pool) return null;
       const lp = await lbPair(pool);
@@ -7565,7 +8069,7 @@ async function posPnl(posRef: string): Promise<{ pct: number; usd: number } | nu
         // Meteora down, or the position not indexed yet: the same dollars by our own reading,
         // as the PnL card counts them -- the deposit at the SOL price it went in at, the value
         // and fees now at today's. Without a SOL price, the base figure as before.
-        const { rows } = await solanaRows();
+        const rows = await solanaRows();
         const rowId = [...solRowRef.entries()].find(([, r]) => r.position === id)?.[0];
         const row = rows.find((r) => r.id === rowId);
         if (row && row.pnlPct !== null && row.pnlUsd !== null) {
@@ -7591,7 +8095,7 @@ async function posPnl(posRef: string): Promise<{ pct: number; usd: number } | nu
  *  position's PnL for a % / $ one, market cap otherwise. */
 async function limitNow(l: limits.Limit): Promise<number | null> {
   if (l.kind === 'tp' && l.metric === 'range') return rangeProgress(l.posRef);
-  if (l.kind === 'tp' && (l.metric === 'pct' || l.metric === 'usd')) return (await posPnl(l.posRef))?.[l.metric] ?? null;
+  if ((l.kind === 'tp' || l.kind === 'sl') && (l.metric === 'pct' || l.metric === 'usd')) return (await posPnl(l.posRef))?.[l.metric] ?? null;
   return limitMcap(l);
 }
 
@@ -7608,20 +8112,19 @@ async function checkLimits(): Promise<void> {
   limitBusy = true;
   try {
     for (const l of limits.all()) {
-      if (stopping()) break;
-      if (l.chain === 'solana' && !solOn()) continue; // switched off: its orders wait until it is on again
-      if (Date.now() < (limitWait.get(l.id)?.until ?? 0)) continue;
       const now = await limitNow(l);
       if (now === null) continue;
-      const hit = l.kind === 'tp' ? now >= (l.metric ? l.target ?? Infinity : l.targetMcap) : l.dir === 'below' ? now <= l.targetMcap : now >= l.targetMcap;
+      const hit =
+        l.kind === 'entry' ? (l.dir === 'below' ? now <= l.targetMcap : now >= l.targetMcap)
+        : l.kind === 'sl' ? now <= (l.metric ? l.target ?? -Infinity : l.targetMcap)
+        : now >= (l.metric ? l.target ?? Infinity : l.targetMcap);
       if (hit) await fireLimit(l, now).catch((e) => console.error('[limits] fire failed:', (e as Error).message));
-      else limitWait.delete(l.id);
     }
   } finally {
     limitBusy = false;
   }
 }
-if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void inBackground(checkLimits), 5_000);
+if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void checkLimits(), 5_000);
 else (globalThis as any).__checkLimits = checkLimits; // an audit script drives it by hand
 
 // ─── Auto-flip ────────────────────────────────────────────────────────────────────
@@ -7659,7 +8162,7 @@ bot.action(/^flip:(\w{8})$/, async (ctx: any) => {
   await ctx.answerCbQuery('Arming…');
   const wallet = e.wallet ?? solWallet.address();
   const [p, lp] = await Promise.all([
-    wallet ? solPositions(wallet).then((r) => r.list.find((x) => x.position === ref.position)).catch(() => undefined) : undefined,
+    wallet ? solPositions(wallet).then((l) => l.find((x) => x.position === ref.position)).catch(() => undefined) : undefined,
     lbPair(ref.pool).catch(() => null),
   ]);
   if (!p || !lp) return ctx.reply(msg.msgError('auto-flip', 'the position could not be read; try again in a moment'), html);
@@ -7726,8 +8229,10 @@ async function runFlip(e: solStore.SolEntry, kp: SolKeypair): Promise<void> {
     solClosing.delete(e.position);
   }
   if (r === 'gone') {
-    // Closed outside this path: nothing left to flip. A position this new may just not have reached the node yet.
-    if (solStore.settled(e)) solStore.forget([e.position]);
+    // Closed outside this path: nothing left to flip.
+    delete e.autoFlip;
+    delete e.flipBins;
+    solStore.record(e);
     return;
   }
   if (!r) {
@@ -7753,8 +8258,7 @@ async function runFlip(e: solStore.SolEntry, kp: SolKeypair): Promise<void> {
     })
     .catch(() => {});
 }
-if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void inBackground(checkFlips), 2_000);
-else (globalThis as any).__checkFlips = checkFlips;
+if (process.env.PHILIPS_HARNESS !== '1') setInterval(() => void checkFlips(), 2_000);
 
 /** An amount typed at the /add wizard's amount step. Returns true when the message was consumed. */
 async function handleAddAmount(ctx: any, raw: string): Promise<boolean> {
@@ -7772,18 +8276,27 @@ async function handleAddAmount(ctx: any, raw: string): Promise<boolean> {
     await ctx.reply(msg.msgInvalidAmount(), html);
     return true;
   }
-  // The first ceiling is the CAPITAL ACTUALLY HELD, not a policy number: for a wrappable base
+  const num = Number(ethers.formatUnits(w, dec));
+  // The ceiling is the CAPITAL ACTUALLY HELD, not a policy number: for a wrappable base
   // it is the native balance minus the gas reserve (spend it all and the tx itself goes
   // unpaid), for a stablecoin the balance in full. The base side used to lean on the
-  // per-tx limit alone, so the moment that limit was switched off nothing held it back.
-  // A failed read leaves that limit, planThenOpen's, rather than blocking over a flaky RPC.
+  // per-tx limit instead, so the moment that limit was switched off nothing held it back.
+  // A failed read falls back to amountCtx's limit rather than blocking over a flaky RPC.
+  let cap = a.cap;
+  let capLabel = a.capLabel;
   const balWei = await usableFor(flow).catch(() => null);
-  if (balWei !== null && w > balWei) {
+  if (balWei !== null) {
     const sym = wizardBase(flow).wrappable ? wizardCtx(flow).nativeSymbol : a.symbol;
-    await ctx.reply(msg.msgOverLimit(`${Number(ethers.formatUnits(balWei, dec)).toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${sym}`), html);
+    cap = Number(ethers.formatUnits(balWei, dec));
+    capLabel = `${cap.toLocaleString('id-ID', { maximumFractionDigits: 6 })} ${sym}`;
+  }
+  if (num > cap) {
+    await ctx.reply(msg.msgOverLimit(capLabel), html);
     return true;
   }
-  await planThenOpen(ctx, flow, ethers.formatUnits(w, dec)); // already normalised, with the extra decimals trimmed
+  flow.awaitingAmount = false;
+  flow.ethAmount = ethers.formatUnits(w, dec); // already normalised, with the extra decimals trimmed
+  await planThenOpen(ctx, flow);
   return true;
 }
 
@@ -7826,6 +8339,7 @@ bot.on(message('text'), async (ctx) => {
   if (await handleLimitReply(ctx, raw)) return;
 
   // /bridge waiting on an amount — checked first because its state is separate.
+  if (await handleBridgeAmount(ctx, raw)) return;
   if (await handleSolBridgeAmount(ctx, raw)) return;
 
   // A Solana buy waiting on an amount. Checked here, alongside the other amount flows: a
@@ -7855,8 +8369,8 @@ bot.on(message('text'), async (ctx) => {
     const prog = await ctx.reply(msg.msgProgress('detecting chain…'), html);
     return buyStartFromCA(ctx, raw.trim(), { message_id: prog.message_id });
   }
-  if (tflow?.awaitingAmount && !tflow.buy) {
-    // A sell, from the /swap list or the token card: the user types a token amount or "all".
+  if (tflow?.awaitingAmount && tflow.sellList) {
+    // /sell, holdings flow: the user types a token amount (absolute) or "all".
     const bal = tflow.tokenBalWei ?? 0n;
     let amountWei: bigint;
     if (/^(all|max)$/i.test(raw)) {
@@ -7873,15 +8387,39 @@ bot.on(message('text'), async (ctx) => {
     return sellPreview(ctx, tflow, amountWei, amtLabel);
   }
   if (tflow?.awaitingAmount) {
-    // A buy.
     const cc = CHAINS[tflow.chainKey]!;
     const base = tflow.base!;
     try {
-      const amountWei = parseAmt(raw, base.decimals);
-      if (amountWei === null) return ctx.reply(msg.msgInvalidAmount(), html);
-      // A wrappable base is funded from native (ETH/BNB), so that is what the card names.
-      const amountInLabel = `${raw} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
-      return tswapQuoteConfirm(ctx, tflow, cc, base.address, tflow.token!, amountWei, amountInLabel);
+      let amountWei: bigint;
+      let amountInLabel: string;
+      let fromAddr: string;
+      let toAddr: string;
+      if (tflow.buy) {
+        const w = parseAmt(raw, base.decimals);
+        if (w === null) return ctx.reply(msg.msgInvalidAmount(), html);
+        amountWei = w;
+        // A wrappable base is funded from native (ETH/BNB), so that is what the card names.
+        amountInLabel = `${raw} ${base.wrappable ? cc.nativeSymbol : base.symbol}`;
+        fromAddr = base.address;
+        toAddr = tflow.token!;
+      } else {
+        const tc = new ethers.Contract(tflow.token!, ['function balanceOf(address) view returns (uint256)'], cc.provider);
+        const balTok: bigint = await tc.balanceOf(cc.wallet.address);
+        if (/^(all|max)$/i.test(raw)) {
+          amountWei = balTok;
+        } else {
+          const w = parseAmt(raw, tflow.tokenDec!);
+          if (w === null) return ctx.reply(msg.msgInvalidAmount(), html);
+          amountWei = w;
+        }
+        if (amountWei <= 0n || amountWei > balTok) {
+          return ctx.reply(msg.msgError('swap', `Not enough token balance (you have ${ethers.formatUnits(balTok, tflow.tokenDec!)}).`), html);
+        }
+        amountInLabel = `${Number(ethers.formatUnits(amountWei, tflow.tokenDec!)).toLocaleString('id-ID', { maximumFractionDigits: 4 })} ${tflow.tokenSym}`;
+        fromAddr = tflow.token!;
+        toAddr = base.address;
+      }
+      return tswapQuoteConfirm(ctx, tflow, cc, fromAddr, toAddr, amountWei, amountInLabel);
     } catch (e) {
       tswapFlows.delete(ctx.from.id);
       return ctx.reply(msg.msgError('swap', e), html);
@@ -7928,7 +8466,7 @@ bot.catch((err, ctx) => {
   // The button spins until it times out if an error occurs before answerCbQuery.
   if (ctx.callbackQuery) ctx.answerCbQuery('Failed. See the message.').catch(() => {});
   console.error('Bot error:', err);
-  ctx.reply?.(msg.msgError('bot', err), html).catch(() => {});
+  ctx.reply?.(msg.msgError('bot', (err as Error).message), html).catch(() => {});
 });
 
 /**
@@ -8046,23 +8584,16 @@ async function registerBotCommands() {
   }
 }
 
-/** How long a stop waits for what is running. systemd allows a little more (philips.sh). */
-const STOP_MS = 90_000;
-
 // --- Start up ---
 // A failed launch() (a 409 conflict during an overlapping deploy, or the network) RETRIES
 // with backoff rather than exiting. A 409 means the old instance is still polling; wait for it.
 // Give up after maxTries with exit(1), and let systemd restart.
 function launchWithRetry(attempt = 1, maxTries = 6) {
-  if (stopping()) return;
   // onLaunch fires when polling STARTS. Its promise only settles when the bot STOPS
   // (Telegraf v4) — "online" and the menu installation used to hang there, so the "/" menu
   // was only sent as the process died and was always one version behind.
   bot
-    // On every launch, whatever Telegram still holds is dropped. A tap is delivered again when the bot
-    // stopped before it could say it had it, and would buy a second time; one made while the bot was
-    // away would buy at the price of now.
-    .launch({ dropPendingUpdates: true }, () => {
+    .launch(() => {
       console.log(
         'PHILIPS online | wallet:',
         walletStore.address() ?? '(not connected)',
@@ -8080,12 +8611,6 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
         );
       }
       registerBotCommands().catch((e) => console.error('[menu]', (e as Error).message));
-      for (const message_id of cutOff) {
-        bot.telegram
-          .sendMessage(config.telegram.allowedUserId, msg.msgCutOff(), { ...html, reply_parameters: { message_id, allow_sending_without_reply: true } })
-          .then(() => told(message_id))
-          .catch((e) => console.error('[running]', (e as Error).message));
-      }
     })
     .then(
       () => console.log('PHILIPS stopped'),
@@ -8105,7 +8630,7 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
               '  Open @BotFather, send /mybots, pick your bot, then "API Token".\n' +
               '  Copy the whole line (it looks like 1234567890:AA...) into .env and restart.',
           );
-          void finish(STOP_MS).then(() => process.exit(EXIT_CONFIG));
+          process.exit(EXIT_CONFIG);
           return;
         }
 
@@ -8115,7 +8640,7 @@ function launchWithRetry(attempt = 1, maxTries = 6) {
         );
         if (attempt >= maxTries) {
           console.error('Giving up. Check the network, the RPC, and TELEGRAM_BOT_TOKEN.');
-          void finish(STOP_MS).then(() => process.exit(1));
+          process.exit(1);
           return;
         }
         setTimeout(() => launchWithRetry(attempt + 1, maxTries), is409 ? 5000 : 2000);
@@ -8154,7 +8679,7 @@ function startWatchdog() {
       if (fails >= MAX_FAILS) {
         console.error('[watchdog] Telegram is unreachable, restarting through systemd.');
         await notifyCrash('watchdog', 'long-poll ngadat. Restart otomatis').catch(() => {});
-        await shutdown('watchdog', 1);
+        setTimeout(() => process.exit(1), 2000).unref();
       }
     }
   }, EVERY_MS).unref();
@@ -8196,16 +8721,14 @@ process.on('unhandledRejection', (err) => {
   console.error('unhandledRejection:', err);
 });
 
-// Clean shutdown: stop polling, finish what is running, then EXIT (it used to hang until SIGKILL).
-async function shutdown(why: string, code = 0) {
-  if (stopping()) return; // tsx can hand the same signal on a second time
+// Clean shutdown: stop polling, then EXIT (it used to hang until SIGKILL).
+const shutdown = (sig: string) => {
   try {
-    bot.stop(why);
+    bot.stop(sig);
   } catch {
     /* ignored */
   }
-  await finish(STOP_MS);
-  setTimeout(() => process.exit(code), 1500).unref();
-}
-process.on('SIGINT', () => void shutdown('SIGINT'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  setTimeout(() => process.exit(0), 1500).unref();
+};
+process.once('SIGINT', () => shutdown('SIGINT'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));

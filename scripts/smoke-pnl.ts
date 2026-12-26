@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { baseDecimalsOf } from '../src/chains.js';
 
+assert.equal(baseDecimalsOf('robinhood', 'usdg'), 6, 'USDG Robinhood 6 desimal');
+assert.equal(baseDecimalsOf('robinhood', 'weth'), 18);
 assert.equal(baseDecimalsOf('bsc', 'usdt'), 18, 'USDT on BSC has 18 decimals, NOT 6');
 assert.equal(baseDecimalsOf('bsc', 'weth'), 18);
 assert.equal(baseDecimalsOf(undefined, 'weth'), 18, 'no chain means the primary chain');

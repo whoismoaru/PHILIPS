@@ -2,7 +2,6 @@ import { ethers } from 'ethers';
 import { existsSync, readFileSync, writeFileSync, unlinkSync, chmodSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { config } from './config.js';
-import type { Nodes } from './nodes.js';
 
 /**
  * The wallet connected through /connect.
@@ -116,26 +115,32 @@ export function address(): string | null {
  * One queue across every chain. Split it per chainId if multi-chain throughput ever matters.
  */
 let txQueue: Promise<unknown> = Promise.resolve();
-
-/**
- * Gas on top of what a node estimates, which is for the second its last block is in. A pool that was
- * used in that second costs less to go through than it does a moment later, when it writes to its price
- * history as well: a close of a position in a busy pool ran out of gas. What is not used is not paid for.
- */
-const SPARE_GAS = 200_000n;
+// A local nonce floor per chainId. Ordering the sends is not enough on its own: a nonce
+// can be read early, before the previous operation's transaction lands, and only then join
+// the queue -- so the RPC hands back a stale "pending" and the transaction dies with
+// `nonce has already been used`. The nonce is therefore computed INSIDE the serialised
+// section, as max(pending, floor). The floor only advances after a successful broadcast,
+// so a failure leaves no hole.
+//
+// If a broadcast succeeds but its transaction vanishes from the mempool (rare on Alchemy),
+// the floor can sit above the chain; restart the service to reset it.
+const nonceFloor = new Map<number, number>();
 
 /** A signer for this provider, or null when no wallet is connected. */
-export function signerFor(provider: Nodes): ethers.Wallet | null {
+export function signerFor(provider: ethers.Provider): ethers.Wallet | null {
   const w = load();
   if (!w) return null;
   const s = new ethers.Wallet(w.privateKey, provider);
-  const estimate = s.estimateGas.bind(s);
-  s.estimateGas = async (tx) => (await estimate(tx)) + SPARE_GAS;
   const send = s.sendTransaction.bind(s);
   s.sendTransaction = (tx) => {
-    // The nonce is read INSIDE the serialised section: read early, it can be the one the
-    // transaction ahead in the queue is about to use.
-    const run = txQueue.then(async () => send({ ...tx, nonce: await provider.nextNonce(s.address) }));
+    const run = txQueue.then(async () => {
+      const cid = Number((await provider.getNetwork()).chainId);
+      const pending = await provider.getTransactionCount(s.address, 'pending');
+      const nonce = Math.max(pending, nonceFloor.get(cid) ?? 0);
+      const resp = await send({ ...tx, nonce });
+      nonceFloor.set(cid, nonce + 1);
+      return resp;
+    });
     txQueue = run.catch(() => {}); // a failed route must not break the queue
     return run;
   };

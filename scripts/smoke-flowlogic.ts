@@ -44,12 +44,9 @@ for (const f of files) {
 }
 assert.deepEqual(silent, [], `button handlers that never answer, leaving the spinner to hang:\n  ${silent.join('\n  ')}`);
 
-// 3) every state waiting for input must be cleared by resetFlows. A FlowMap registers itself.
-assert.match(src, /class FlowMap<[\s\S]*?constructor\([\s\S]*?registerFlowReset\(\(uid\) => void this\.delete\(uid\)\)/);
-for (const state of ['flows', 'tswapFlows'])
-  assert.ok(src.includes(`const ${state} = new FlowMap<`), `state "${state}" is missing from resetFlows, so an orphan prompt swallows what is typed`);
+// 3) every state waiting for input must be cleared by resetFlows
 const reset = src.match(/registerFlowReset\(\([^)]*\)\s*=>\s*\{[\s\S]*?\n\}\)|registerFlowReset\([^\n]*\)/g)?.join('\n') ?? '';
-for (const state of ['hubs.delete', 'awaitingSecret.delete', 'clearEdit'])
+for (const state of ['flows.delete', 'tswapFlows.delete', 'hubs.delete', 'awaitingSecret.delete', 'clearEdit'])
   assert.ok(reset.includes(state), `state "${state}" is missing from resetFlows, so an orphan prompt swallows what is typed`);
 
 // An abandoned connect prompt must not swallow input that is plainly NOT a key.

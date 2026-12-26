@@ -16,14 +16,40 @@
  * into the token. The token side is never deposited from the wallet; auto-flip (end of this
  * file) only re-shapes token a position already holds.
  */
-import { highPriorityMicro } from './fees.js';
-import { land, mayLand } from './land.js';
+import { highPriorityMicro, broadcastOfficial } from './fees.js';
 import { createRequire } from 'node:module';
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, type TransactionInstruction } from '@solana/web3.js';
 import { rpcUrl } from './rpc.js';
 import { baseOfMint } from './bases.js';
 import type { SolKeypair } from './keys.js';
 import { encodeBase58 } from './addr.js';
+
+/**
+ * Blockhash, sign, send with preflight. "Blockhash not found" from preflight means the RPC
+ * node that simulated is behind the one that handed out the hash (27 Sep 2026, 11:32 WIB:
+ * a close failed that way and the same tap 12s later went through). Preflight rejecting it
+ * means nothing was forwarded, so a fresh hash and a resend cannot land twice.
+ */
+async function signAndSend(conn: Connection, tx: Transaction, signers: Keypair[]) {
+  for (let i = 0; ; i++) {
+    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
+    tx.recentBlockhash = blockhash;
+    tx.feePayer = signers[0].publicKey;
+    tx.signatures = [];
+    tx.sign(...signers);
+    const raw = tx.serialize();
+    try {
+      await conn.sendRawTransaction(raw, { maxRetries: 3 });
+    } catch (e) {
+      if (i < 2 && /blockhash not found/i.test((e as Error).message)) {
+        await new Promise((r) => setTimeout(r, 1_500));
+        continue;
+      }
+      throw e;
+    }
+    return { signature: encodeBase58(Uint8Array.from(tx.signature!)), raw, blockhash, lastValidBlockHeight };
+  }
+}
 
 const req = createRequire(import.meta.url);
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -281,14 +307,12 @@ export async function openPosition(
         }
         break;
       } catch (e) {
-        const { message } = e as Error;
-        if (attempt < 2 && !mayLand(e)) {
+        if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 3_000));
           continue;
         }
-        console.error(`[sol-lp] wide deposit failed after create ${positionKp.publicKey.toBase58()}:`, message);
-        if (mayLand(e)) throw Object.assign(new Error(`the position was created; ${message}`), e);
-        throw new Error(`the position was created but the deposit failed (${message.slice(0, 80)}); close it from /positions to get the rent back`);
+        console.error(`[sol-lp] wide deposit failed after create ${positionKp.publicKey.toBase58()}:`, (e as Error).message);
+        throw new Error(`the position was created but the deposit failed (${(e as Error).message.slice(0, 80)}); close it from /positions to get the rent back`);
       }
     }
     return { signature, position: positionKp.publicKey.toBase58(), plan };
@@ -311,31 +335,86 @@ export async function openPosition(
       // moving memecoin outran that on 27 Sep 2026 (ExceededBinSlippageTolerance, QSVwVvtJ…).
       slippage: 5,
     });
+    // A PRICE for the compute units, which the SDK does not set.
+    //
+    // It emits SetComputeUnitLimit and nothing else, so the transaction goes out bidding
+    // zero. On 22 Sep 2026 at 21:15 WIB that is exactly what happened: signature 2kwdfKed…
+    // never landed and died with "block height exceeded" after sitting behind everything
+    // that did pay. The Jupiter buy path has always set a fee; this one now matches it.
+    await addPriorityFee(tx, pool);
+
+    const { signature, raw, blockhash, lastValidBlockHeight } = await signAndSend(conn, tx, [user, positionKp]);
+    // Re-sent every 2s until confirmed or expired: a node that cannot forward in time drops
+    // it. Same bytes and a single-use position key, so it can land at most once.
+    const b64 = Buffer.from(raw).toString('base64');
+      broadcastOfficial(b64);
+      const resend = setInterval(() => {
+        conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
+        broadcastOfficial(b64);
+      }, 2_000);
     try {
-      // Its position key is used once, so a transaction can open at most one position.
-      const signature = await landTx(conn, tx, [user, positionKp], pool, 'deposit');
-      return { signature, position: positionKp.publicKey.toBase58(), plan };
-    } catch (e) {
+      const r = await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed').finally(() => clearInterval(resend));
       // The active bin outran the tolerance while the tx was in flight. A failed tx is
       // atomic -- the position account was never created -- so the same key can go again
       // against the pool re-read.
-      if (attempt > 0 || !JSON.stringify((e as Error).cause ?? '').includes('"Custom":6004')) throw e;
-      console.log(`[sol-lp] ${pool} bin moved past tolerance, retrying once`);
+      if (attempt === 0 && JSON.stringify(r.value.err).includes('"Custom":6004')) {
+        console.log(`[sol-lp] ${pool} bin moved past tolerance, retrying once (${signature})`);
+        continue;
+      }
+      if (r.value.err) throw new Error(`the position failed on-chain (${signature})`);
+    } catch (e) {
+      if ((e as Error).message.startsWith('the position failed')) throw e;
+      // An expiry is not an answer, it is the absence of one. A transaction whose blockhash
+      // ran out can still have landed, and telling the owner to "try again" then opens a
+      // SECOND position. So the chain is asked before anything is claimed -- the same rule
+      // the four EVM close paths carry since 20 Sep 2026.
+      const landed = await landedStatus(conn, signature);
+      if (landed === 'ok') return { signature, position: positionKp.publicKey.toBase58(), plan };
+      if (landed === 'failed') throw new Error(`the position failed on-chain (${signature})`);
+      console.error(`[sol-lp] open did not land: ${signature} — ${(e as Error).message}`);
+      throw new Error(`the transaction never landed (${signature}); nothing was deposited, so it is safe to try again`);
     }
+    return { signature, position: positionKp.publicKey.toBase58(), plan };
   }
 }
 
-/** Fee, sign, send, and stay with it to the end. A transaction that landed and failed has the chain's error as its `cause`. */
+/**
+ * Did this signature actually land? 'ok', 'failed', or 'absent'.
+ *
+ * Polled for a few seconds rather than asked once: a transaction that lands in the same
+ * moment its blockhash expires shows up a beat later, and answering "absent" too early is
+ * what would let a second position be opened on top of a first.
+ */
+async function landedStatus(conn: Connection, signature: string): Promise<'ok' | 'failed' | 'absent'> {
+  for (let i = 0; i < 5; i++) {
+    const st = await conn
+      .getSignatureStatus(signature, { searchTransactionHistory: true })
+      .catch(() => null);
+    const v = st?.value;
+    if (v) return v.err ? 'failed' : 'ok';
+    await new Promise((r) => setTimeout(r, 3_000));
+  }
+  return 'absent';
+}
+
+/** Fee, sign, send, re-broadcast, confirm; an expiry asks the chain before failing. */
 async function landTx(conn: Connection, tx: Transaction, signers: Keypair[], pool: string, what: string): Promise<string> {
   await addPriorityFee(tx, pool);
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
-  tx.recentBlockhash = blockhash;
-  tx.feePayer = signers[0].publicKey;
-  tx.signatures = [];
-  tx.sign(...signers);
-  const signature = encodeBase58(Uint8Array.from(tx.signature!));
-  const err = await land({ base64: tx.serialize().toString('base64'), signature, lastValidBlockHeight }, what);
-  if (err) throw new Error(`the ${what} failed on-chain (${signature})`, { cause: err });
+  const { signature, raw, blockhash, lastValidBlockHeight } = await signAndSend(conn, tx, signers);
+  const b64 = Buffer.from(raw).toString('base64');
+  broadcastOfficial(b64);
+  const resend = setInterval(() => {
+    conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
+    broadcastOfficial(b64);
+  }, 2_000);
+  try {
+    const r = await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed').finally(() => clearInterval(resend));
+    if (r.value.err) throw new Error(`the ${what} failed on-chain (${signature})`);
+  } catch (e) {
+    const landed = await landedStatus(conn, signature);
+    if (landed === 'failed') throw new Error(`the ${what} failed on-chain (${signature})`);
+    if (landed === 'absent') throw new Error(`the ${what} never landed (${signature})`);
+  }
   return signature;
 }
 
@@ -418,7 +497,28 @@ export async function closePosition(pool: string, position: string, kp: SolKeypa
     shouldClaimAndClose: true,
   });
   const signatures: string[] = [];
-  for (const tx of txs) signatures.push(await landTx(conn, tx, [user], pool, 'close'));
+  for (const tx of txs) {
+    await addPriorityFee(tx, pool);
+    const { signature, raw, blockhash, lastValidBlockHeight } = await signAndSend(conn, tx, [user]);
+    const b64 = Buffer.from(raw).toString('base64');
+    broadcastOfficial(b64);
+    const resend = setInterval(() => {
+      conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
+      broadcastOfficial(b64);
+    }, 2_000);
+    try {
+      const r = await conn.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, 'confirmed').finally(() => clearInterval(resend));
+      if (r.value.err) throw new Error(`the close failed on-chain (${signature})`);
+    } catch (e) {
+      const landed = await landedStatus(conn, signature);
+      if (landed === 'failed') throw new Error(`the close failed on-chain (${signature})`);
+      if (landed === 'absent') {
+        console.error(`[sol-lp] close did not land: ${signature} — ${(e as Error).message}`);
+        throw new Error(`the close never landed (${signature}); the position is untouched, so it is safe to try again`);
+      }
+    }
+    signatures.push(signature);
+  }
   const [postX, postY] = await Promise.all([splBal(xMint), splBal(yMint)]);
   const cap = (want: bigint, pre: bigint | null, post: bigint | null) =>
     pre != null && post != null && post >= pre && post - pre < want ? post - pre : want;
