@@ -212,15 +212,18 @@ CLOSED card plus a PnL picture.
 
 - **BSC** positions cash out into what you deposited (BNB or USDT).
 - **Solana** positions always cash out into native SOL.
-- **A ladder closes as one**: every leg, one swap, one card, one PnL.
-- **On BSC, a sale that would push the token's price down by more than 10% waits.** The position
+- **A ladder closes as one**: every leg, one swap, one card, one PnL. When a leg fails to close on
+  Solana, the others are sold and booked all the same. The card says what is still open and has a
+  button that closes it.
+- **A sale that would push the token's price down by more than 10% waits.** The position
   still closes, and the tokens stay in your wallet. The card says so and has a button that sells
   them anyway. The bot looks again every 30 minutes and sells them once the drop is within the
   limit. The PnL picture comes when they are sold.
 - **A v4 token that refuses to be transferred** cannot be paid out by its pool, so the position
   can only be closed without it. The bot asks you first, unless that side is worth about $1 or less.
-- If the swap back fails on Solana, the bot keeps retrying in the background for 15
-  minutes, then adds the result to that position's PnL.
+- **If the swap back fails**, the tokens stay in your wallet, the card has a button to try again, and
+  the bot tries by itself: every minute on Solana for the first 15 minutes, and every 6 hours after
+  that and on BSC. What it brings in is added to that position's PnL.
 
 `/stop` shows every open position with its own close button, and **Close All** in
 `/positions` closes them all, BSC and Solana.
@@ -363,8 +366,8 @@ These are fixed in the code, on both chains:
 | Gas | each chain's official "high" rate, no ceiling, so transactions land. On BSC with 200,000 gas to spare: what is not used is not paid |
 | Solana priority fee | the official RPC's "high" rate for that account |
 
-Price impact is measured against a trade one tenth the size, so the pool's own fee is not
-counted as impact.
+On BSC, price impact is measured against a trade one tenth the size, so the pool's own fee is not
+counted as impact. On Solana it is what Jupiter says it is.
 
 The most one buy or one LP may spend is yours to set, in `.env`: `MAX_ETH_PER_TX` in BNB,
 `MAX_STABLE_PER_TX` in USDT and `MAX_SOL_PER_TX` in SOL. `off` removes the limit. Selling,

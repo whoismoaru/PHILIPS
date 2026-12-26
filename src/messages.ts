@@ -1112,11 +1112,17 @@ export function msgTSwapDone(o: {
   ].join('\n');
 }
 
-export function msgError(where: string, err: unknown): string {
+/** The warning that goes with an error whose transaction went through, or may have. */
+function landedNote(err: unknown): string | undefined {
   // `retryOnce` and the swap routes mark errors whose transaction ALREADY landed, or may
-  // still. Without the warning line below, this card says "failed" for a mint that in fact
+  // still. Without this line, the card says "failed" for a mint that in fact
   // succeeded — and the owner opens a second position with the same capital.
   const { landed, unsettled } = (typeof err === 'object' && err !== null ? err : {}) as { landed?: boolean; unsettled?: boolean };
+  if (landed) return note('the transaction DID land on-chain. Check /positions and /portfolio before retrying.');
+  return unsettled ? note('it may still land. Check /positions and /portfolio before retrying.') : undefined;
+}
+
+export function msgError(where: string, err: unknown): string {
   // An ethers revert is a multi-line block (reason/code/transaction) that buries the
   // "do this" line. Take the first line only; the full detail stays in the service log.
   // Callers may pass a string OR an Error object (the latter is needed for `landed`).
@@ -1138,13 +1144,10 @@ export function msgError(where: string, err: unknown): string {
     `${esc('Step')}   : ${bold(where)}`,
     `${esc('Reason')} : ${code(first)}`,
     '',
-    landed
-      ? note('the transaction DID land on-chain. Check /positions and /portfolio before retrying.')
-      : unsettled
-        ? note('it may still land. Check /positions and /portfolio before retrying.')
-        : where === 'bot' // caught by nobody, so not even its step is known
-          ? note('check /positions and /portfolio before retrying. Full details are in the service log.')
-          : note('try again. Full details are in the service log.'),
+    landedNote(err) ??
+      (where === 'bot' // caught by nobody, so not even its step is known
+        ? note('check /positions and /portfolio before retrying. Full details are in the service log.')
+        : note('try again. Full details are in the service log.')),
     note(nowWib()),
   ].join('\n');
 }
@@ -2419,12 +2422,14 @@ export function msgCashOut(opts: {
   native?: boolean; // the proceeds were unwrapped into the chain's native asset, not a stablecoin
   leftover?: boolean; // some of the token could not be sold and is on the monitor's list
   impact?: number; // that was by choice: selling it would have moved its price by this many %
+  open?: Error; // why a part of it is still open (Solana). The rest of the card is about what did come out
   pair?: string; // "$富贵/USDT": the same label the position card uses
   protocol?: 'V3' | 'V4' | 'DLMM';
 }): string {
   const ladder = (opts.legs ?? 0) > 1;
   const out = [
-    `\u2705 ${bold('POSITION CLOSED')}`,
+    // A take profit looks for "POSITION CLOSED" to know that it is done.
+    opts.open ? `🟡 ${bold('PARTLY CLOSED')}` : `\u2705 ${bold('POSITION CLOSED')}`,
     '',
     `${bold(opts.pair ?? '')} | #${esc(opts.tokenId)}${opts.protocol ? ` (${opts.protocol})` : ''}${ladder ? ` \u00B7 ladder, ${opts.legs} legs` : ''}`,
   ];
@@ -2451,12 +2456,6 @@ export function msgCashOut(opts: {
   // closes that returned USDT, which is never unwrapped. It
   // follows the asset actually received.
   const sym = opts.baseSymbol ?? 'BNB';
-  // A failed swap on Solana: the token is in the wallet and nothing retries it later, so
-  // the card must not claim it was swapped.
-  if (opts.leftover && opts.protocol === 'DLMM') {
-    out.push('', 'The token swap failed. It is retried in the background and added to this PnL once sold.', '', note(nowWib()));
-    return out.join('\n');
-  }
   // Only when a swap actually went through: an untouched range returns the base alone, and
   // the sentence then described a swap that never happened.
   const swapped = opts.notes.some((n) => /^Swap\b(?!.*\bfailed\b)|swap actually landed/.test(n));
@@ -2472,6 +2471,14 @@ export function msgCashOut(opts: {
       opts.impact === undefined
         ? note('Some of the token could not be sold and stays in your wallet. The monitor will retry that amount, or swap it yourself.')
         : `⏸️ ${bold('TOKEN NOT SOLD')}: selling it now would push its price down ${opts.impact.toFixed(1)}%, and the limit is ${SELL_IMPACT_PCT}%. It stays in your wallet. The bot looks again every 30 minutes and sells it once the drop is within the limit, or sell it now with the button below. What it brings in is added to this PnL.`,
+    );
+  }
+  if (opts.open) {
+    out.push(
+      '',
+      `⚠️ ${bold('The rest is still open.')}`,
+      `${esc('Reason')} : ${code(opts.open.message.slice(0, 200))}`, // a limit order repeats this line in its own report
+      landedNote(opts.open) ?? note('close it with the button below. What it brings in is added to the same PnL.'),
     );
   }
   out.push('', note(nowWib()));

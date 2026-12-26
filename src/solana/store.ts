@@ -99,11 +99,13 @@ export function forget(positions: string[]): void {
   writeJson(FILE, next);
 }
 
-/** Positions the bot closed since it started. An address is used once, so a node that still lists one is behind. */
-const closed = new Set<string>();
+/** Positions that were closed since the bot started, with the ladder they were part of. An address is used once, so a node that still lists one is behind. */
+const closed = new Map<string, string | undefined>();
 export const isClosed = (position: string): boolean => closed.has(position);
+/** What is still open of the ladder a closed position was part of. */
+export const restOf = (position: string): SolEntry[] => group(closed.get(position) ?? '');
 export function markClosed(position: string): void {
-  closed.add(position);
+  closed.set(position, load()[position]?.groupId);
   try {
     forget([position]);
   } catch (e) {

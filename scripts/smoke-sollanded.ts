@@ -213,17 +213,11 @@ const left = (): bigint => ledger.tokens.get(MINT)!;
   assert.deepEqual([landed, left()], [['a close', 'AAA to SOL'], held], 'more was sold than the position paid out');
 }
 {
-  // A sale that never lands is tried again, there and then and in the background. The one that then
-  // lands without a word is the last.
+  // A sale that never lands is tried again there and then. What the monitor does after that is in smoke-solclose.
   const [close, held] = [await position(), left()];
-  const { card, landed } = await during(never('AAA to SOL'), () => tap(close));
-  assert.match(card, /The token swap failed\. It is retried in the background/);
-  assert.deepEqual([landed, left()], [['a close'], held + TOKEN_OUT]);
-  const from = sent.length;
-  silentAfter(1)();
-  await pause(90);
-  assert.match(cards(from).at(-1)!, /sweep[^]*\$AAA: the swap was sent, but the node cannot say whether it landed[^]*it may still land/);
-  assert.equal(left(), held, 'the leftover was sold more than once');
+  const { card, landed, handed } = await during(never('AAA to SOL'), () => tap(close));
+  assert.match(card, /POSITION CLOSED[^]*Swap token → SOL failed: the swap never landed[^]*Some of the token could not be sold and stays in your wallet/, card);
+  assert.deepEqual([landed, handed, left()], [['a close'], 6, held + TOKEN_OUT]);
 }
 
 done('smoke-sollanded OK');

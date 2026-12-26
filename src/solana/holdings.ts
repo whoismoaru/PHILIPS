@@ -74,3 +74,23 @@ export async function solHoldings(owner: string): Promise<SolHolding[]> {
   }
   return out;
 }
+
+/** What a wallet has of one token right now, in raw units. Throws when that cannot be read. */
+export async function splBalance(owner: string, mint: string): Promise<bigint> {
+  const { value } = await solRpc<{ value: any[] }>('getTokenAccountsByOwner', [owner, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' }]);
+  return value.reduce((sum, a) => sum + BigInt(a.account.data.parsed.info.tokenAmount.amount), 0n);
+}
+
+/**
+ * Wait, up to 20 seconds, until a wallet shows that it has this much of a token: a node can be a
+ * moment behind the transaction that brought it in. Gives what there is when that stays less.
+ */
+export async function splSeen(owner: string, mint: string, want: bigint): Promise<bigint> {
+  let have = 0n;
+  for (let i = 0; i < 40; i++) {
+    have = await splBalance(owner, mint).catch(() => have);
+    if (have >= want) return want;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return have > 0n ? have : want;
+}

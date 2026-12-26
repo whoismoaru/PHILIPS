@@ -26,11 +26,10 @@ import { isSolAddress } from './solana/addr.js';
 import { solTokenView } from './solana/pools.js';
 import { solPositions, mintDecimals, type SolPosition, type SolRead } from './solana/positions.js';
 import { mintRisk } from './solana/mintSafety.js';
-import { solHoldings, solUsd, type SolHolding } from './solana/holdings.js';
+import { solHoldings, solUsd, splBalance, splSeen, type SolHolding } from './solana/holdings.js';
 import * as chainToggle from './chainToggle.js';
 import { rpcUrl as solRpcUrl, solRpc } from './solana/rpc.js';
-import { mayLand } from './solana/land.js';
-import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SOL_SLIPPAGE_BPS, SOL_SLIP_LADDER } from './tradeLimit.js';
+import { TRADE_LIMIT_PCT, SELL_IMPACT_PCT, SOL_SLIPPAGE_BPS } from './tradeLimit.js';
 import { USDC as SOL_USDC } from './solana/bases.js';
 import * as solStore from './solana/store.js';
 import * as limits from './limits.js';
@@ -38,11 +37,9 @@ import * as costBasis from './costBasis.js';
 import { backfillEntry } from './solana/backfill.js';
 import { meteoraPnl } from './solana/meteora.js';
 import { WSOL as WSOL_MINT } from './solana/jupiter.js';
-import { binsForRange, binsForRangeUncapped, planLadder, openPosition, quoteOpenCost, closePosition, binAtRatio, MAX_BINS, MAX_WIDE_BINS, flipToTokenSide, rangePct } from './solana/lp.js';
+import { binsForRange, binsForRangeUncapped, planLadder, openPosition, quoteOpenCost, binAtRatio, MAX_BINS, MAX_WIDE_BINS, flipToTokenSide, rangePct } from './solana/lp.js';
 import { keypairFromSecret, type SolKeypair } from './solana/keys.js';
 import { lbPair, binPrice } from './solana/lbpair.js';
-import { Keypair, PublicKey } from '@solana/web3.js';
-import { solConn } from './solana/send.js';
 import * as jupiter from './solana/jupiter.js';
 import * as solWallet from './solana/walletStore.js';
 import { message } from 'telegraf/filters';
@@ -78,7 +75,8 @@ import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
 import { screenToken, dangersOf, formatScreen, bustScreenCache, getEthUsd } from './screening.js';
 import { NATIVE } from './relay.js';
-import { cashOut, onceSold, sellLeftover, type CashOut } from './cashOut.js';
+import { cashOut, heldSellButton, onceSold, sellLeftover, type CashOut } from './cashOut.js';
+import { cashOut as solCashOut } from './solana/cashOut.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
 import { cutOff, finish, inBackground, stopping, told } from './running.js';
@@ -1643,11 +1641,17 @@ async function solOpen(): Promise<SolRead> {
   return read;
 }
 
+/** Positions whose entry could not be recovered, and when /positions may try again. Reading a history can take many requests. */
+const backfillAgain = new Map<string, number>();
+
 /** Recover and store the entry of a position the bot has none for; undefined when unrecoverable. */
 async function backfillSol(p: SolPosition, symbol?: string): Promise<solStore.SolEntry | undefined> {
   if (!p.base) return undefined;
   const facts = await backfillEntry(p.position, p.pool, p.base.mint).catch(() => null);
-  if (!facts) return undefined;
+  if (!facts) {
+    backfillAgain.set(p.position, Date.now() + 5 * 60_000);
+    return undefined;
+  }
   solStore.record({
     position: p.position,
     pool: p.pool,
@@ -1710,7 +1714,7 @@ async function rowsOf(list: SolPosition[]): Promise<PosRow[]> {
   // transaction history ONCE and then stored like any other. Capped per refresh: each one
   // costs a signature listing plus a transaction read, and /positions must not turn into a
   // twenty-call crawl because a wallet holds twenty foreign positions.
-  const missing = list.filter((p) => !solStore.getEntry(p.position) && p.base).slice(0, 3);
+  const missing = list.filter((p) => !solStore.getEntry(p.position) && p.base && Date.now() > (backfillAgain.get(p.position) ?? 0)).slice(0, 3);
   await Promise.all(missing.map((p) => backfillSol(p, symbols.get(p.tokenMint))));
   const num = (v: number, dp = 4) => Number(v.toFixed(dp)).toLocaleString('en-US', { maximumFractionDigits: dp });
   // A ladder's range is the span of all its legs, so the merged row shows the whole ladder.
@@ -5382,7 +5386,7 @@ bot.action(/^solsellp:([\d.]+)$/, async (ctx) => {
   // 100% of a token sells what the wallet holds NOW: the card's figure can be seconds old
   // and left dust behind (0.36 NPC, 26 Sep 2026).
   const kp = solWallet.keypair();
-  const live = pct === 100 && kp && h.mint !== jupiter.WSOL ? await splHave(kp, h.mint) : null;
+  const live = pct === 100 && kp && h.mint !== jupiter.WSOL ? await splBalance(kp.publicKey, h.mint).catch(() => null) : null;
   if (live !== null && live > 0n) return solSellExec(ctx, h, live, true, live);
   return solSellExec(ctx, h, pctOf(h.raw, pct), true);
 });
@@ -5456,7 +5460,7 @@ async function solSellExec(ctx: any, pick: SolHolding & { startedAt: number }, a
     // full balance and failed on-chain, 6024). So a token sale never asks for more than the
     // wallet holds right now.
     if (!isSol) {
-      const live = await splHave(kp, h.mint);
+      const live = await splBalance(kp.publicKey, h.mint).catch(() => null);
       if (live !== null && live < amount) amount = live;
       if (amount <= 0n) return show(msg.msgError('swap', `No $${h.symbol} left in the wallet.`));
     }
@@ -5666,43 +5670,6 @@ bot.action(/^solcl:(\w{8})$/, async (ctx) => {
 });
 
 /**
- * Keep trying to sell a closed position's leftover token for SOL: every 30s for 15
- * minutes. Success is booked as a 'recovery' in the journal and reported with the
- * LEFTOVER SWEPT card.
- */
-function solSweepLater(chatId: number, mint: string, amount: bigint, position: string, symbol: string, onDone?: (lamports: bigint) => void): void {
-  let tries = 0;
-  const tick = () => inBackground(async () => {
-    const kp = solWallet.keypair();
-    if (!kp) return;
-    tries++;
-    try {
-      const q = await jupiter.quote(mint, jupiter.WSOL, amount, SOL_SLIP_LADDER[Math.min(tries - 1, 3)]);
-      const before = await solLamports(kp);
-      await jupiter.executeSwap(q, kp);
-      const out = (await solArrived(kp, before)) ?? BigInt(q.outAmount);
-      journal.noteUsdRate('SOL', await solUsd().catch(() => null));
-      journal.recordRecovery({ tokenId: position, symbol: `${symbol}/SOL`, ca: mint, chain: 'solana', amountWei: out });
-      onDone?.(out);
-      await bot.telegram
-        .sendMessage(chatId, msg.msgSwept({ symbol, tokenId: position.slice(0, 8), amountLabel: `${Number((Number(out) / 1e9).toFixed(5))} SOL`, dryRun: false }), html)
-        .catch(() => {});
-    } catch (e) {
-      const { message } = e as Error;
-      if (tries >= 30 || mayLand(e)) {
-        console.error(`[sol-sweep] ${symbol} gave up after ${tries} tries:`, message.slice(0, 120));
-        const why = mayLand(e) ? Object.assign(new Error(`$${symbol}: ${message}`), e) : `$${symbol} could not be sold for SOL after 15 minutes. It is in your wallet: sell it with /swap.`;
-        await bot.telegram.sendMessage(chatId, msg.msgError('sweep', why), html).catch(() => {});
-        onDone?.(0n);
-        return;
-      }
-      setTimeout(tick, 30_000);
-    }
-  });
-  setTimeout(tick, 5_000);
-}
-
-/**
  * The deposit in the pool's own base. A SOL pool takes the lamports as they are; a USDC pool
  * gets them swapped to USDC first (the amount step always asks in SOL). The minimum the
  * swap guarantees is what gets deposited, so the deposit never asks for more than arrived.
@@ -5711,270 +5678,136 @@ async function solToBase(f: SolLpFlow, lamports: bigint, kp: SolKeypair): Promis
   if (f.pick.baseSymbol !== 'USDC') return lamports;
   const q = await jupiter.quote(jupiter.WSOL, SOL_USDC.mint, lamports, SOL_SLIPPAGE_BPS);
   await jupiter.executeSwap(q, kp);
-  const min = BigInt(q.otherAmountThreshold);
-  return splSeen(kp, SOL_USDC.mint, min);
+  return splSeen(kp.publicKey, SOL_USDC.mint, BigInt(q.otherAmountThreshold));
 }
 
-/** Tokens of `mint` these transactions added to the wallet (post minus pre); null when unreadable. */
-async function solTxGain(kp: SolKeypair, sigs: string[], mint: string): Promise<bigint | null> {
-  const owner = Keypair.fromSeed(Buffer.from(kp.seed)).publicKey.toBase58();
-  const conn = solConn();
-  let gain = 0n;
-  for (const sig of sigs) {
-    let tx = null;
-    for (let t = 0; t < 20 && !tx; t++) {
-      tx = await conn.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: 'confirmed' }).catch(() => null);
-      if (!tx) await new Promise((r) => setTimeout(r, 400));
-    }
-    if (!tx?.meta) return null;
-    const sum = (b: typeof tx.meta.preTokenBalances) =>
-      (b ?? []).filter((x) => x.owner === owner && x.mint === mint).reduce((a, x) => a + BigInt(x.uiTokenAmount.amount), 0n);
-    gain += sum(tx.meta.postTokenBalances) - sum(tx.meta.preTokenBalances);
-  }
-  return gain > 0n ? gain : 0n;
-}
-
-/** The wallet's SOL at 'confirmed', null when unreadable. */
-async function solLamports(kp: SolKeypair): Promise<bigint | null> {
-  try {
-    return BigInt(await solConn().getBalance(Keypair.fromSeed(Buffer.from(kp.seed)).publicKey, 'confirmed'));
-  } catch {
-    return null;
-  }
-}
-
-/** SOL gained since `before` once the swap shows (up to ~10s); null when it cannot be told. */
-async function solArrived(kp: SolKeypair, before: bigint | null): Promise<bigint | null> {
-  if (before === null) return null;
-  for (let t = 0; t < 25; t++) {
-    const now = await solLamports(kp);
-    if (now !== null && now > before) return now - before;
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  return null;
-}
-
-/** What the wallet holds of `mint` right now, raw units; null when it cannot be read. */
-async function splHave(kp: SolKeypair, mint: string): Promise<bigint | null> {
-  try {
-    const owner = Keypair.fromSeed(Buffer.from(kp.seed)).publicKey;
-    const r = await solConn().getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(mint) }, 'confirmed');
-    return r.value.reduce((a, v) => a + BigInt(v.account.data.parsed.info.tokenAmount.amount), 0n);
-  } catch {
-    return null;
-  }
-}
-
-/** Wait (up to 20s) until the wallet shows `want` of `mint`; returns what it holds, capped. */
-async function splSeen(kp: SolKeypair, mint: string, want: bigint): Promise<bigint> {
-  const owner = Keypair.fromSeed(Buffer.from(kp.seed)).publicKey;
-  const conn = solConn();
-  let have = 0n;
-  for (let t = 0; t < 40; t++) {
-    try {
-      const r = await conn.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(mint) }, 'confirmed');
-      have = r.value.reduce((a, v) => a + BigInt(v.account.data.parsed.info.tokenAmount.amount), 0n);
-      if (have >= want) return want;
-    } catch {}
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  return have > 0n && have < want ? have : want;
-}
-
-/** Close one Solana position by its row id. Returns false when it did not close. */
+/**
+ * Close one Solana position by its row id, or all that is open of the ladder it belongs to. Returns
+ * false when some of it is still open.
+ */
 async function solCloseRun(ctx: any, id: string): Promise<boolean> {
   const ref = solRowRef.get(id);
   const kp = solWallet.keypair();
   if (!ref || !kp || solClosing.has(ref.position)) return false;
   solClosing.add(ref.position);
-  const m = [ '', id ];
-  let leg0 = solStore.getEntry(ref.position);
-  // No entry: recover it now, while the position is still listed. Without one the close books
-  // nothing in /pnl and draws no PnL card (HUNG 6EH5, closed by PHILIPS 12 Nov 2026).
-  if (!leg0) {
-    const p = (await solPositions(kp.publicKey).catch(() => null))?.list.find((x) => x.position === ref.position);
-    if (p) leg0 = await backfillSol(p, (await solTokenView(p.tokenMint).catch(() => null))?.facts?.symbol?.replace(/^\$+/, ''));
-  }
-  // A ladder closes as ONE: every leg, one swap, one card, one PnL (the EVM ladder's rule).
-  const legs = leg0?.groupId ? solStore.group(leg0.groupId) : [];
-  const ladder = legs.length > 1;
-  const entry: solStore.SolEntry | undefined = ladder
-    ? {
-        ...leg0!,
-        position: leg0!.groupId!,
-        entryBase: legs.reduce((a, l) => a + BigInt(l.entryBase), 0n).toString(),
-        openedAt: Math.min(...legs.map((l) => l.openedAt)),
-      }
-    : leg0;
-  const pair = entry ? `$${entry.symbol}/${entry.baseSymbol}` : `#${m[1]}`;
-  const prog = await ctx.reply(msg.msgProgress(`closing ${pair}…`), html);
+  let prog: { message_id: number } | undefined;
   try {
+    // The button of a leg that is closed goes on with the rest of its ladder.
+    let leg0: solStore.SolEntry | undefined = solStore.getEntry(ref.position) ?? solStore.restOf(ref.position)[0];
+    // No entry: recover it now, while the position is still listed. Without one the close books
+    // nothing in /pnl and draws no PnL card (HUNG 6EH5, closed by PHILIPS 12 Nov 2026).
+    if (!leg0) {
+      const p = (await solPositions(kp.publicKey).catch(() => null))?.list.find((x) => x.position === ref.position);
+      if (p) leg0 = await backfillSol(p, (await solTokenView(p.tokenMint).catch(() => null))?.facts?.symbol?.replace(/^\$+/, ''));
+    }
+    // A ladder closes as ONE: every leg, one swap, one card, one PnL (the EVM ladder's rule).
+    const legs = leg0?.groupId ? solStore.group(leg0.groupId) : leg0 ? [leg0] : [];
+    const targets = legs.length ? legs : [ref];
+    const pair = leg0 ? `$${leg0.symbol}/${leg0.baseSymbol}` : `#${id}`;
+    const say = async (text: string, extra: Record<string, unknown> = html) => void (prog = await editProgress(ctx, prog, text, extra));
+    await say(msg.msgProgress(`closing ${pair}…`)).catch(() => {}); // Telegram being away is no reason not to close
     if (config.safety.dryRun) {
-      await editProgress(ctx, prog, msg.msgDryRunClose(m[1]));
+      await say(msg.msgDryRunClose(id));
       return false;
     }
-    const targets = ladder ? legs.map((l) => ({ pool: l.pool, position: l.position })) : [ref];
-    // The token balance before the close: afterwards everything above it came out of this
-    // pool and is sold, dust included, while tokens held before stay untouched.
-    const tokenBefore = leg0?.mint ? await splHave(kp, leg0.mint) : null;
-    const parts = [];
-    for (const [i, t] of targets.entries()) {
-      if (ladder) await editProgress(ctx, prog, msg.msgProgress(`closing ${pair}, leg ${i + 1}/${targets.length}…`));
-      parts.push(await closePosition(t.pool, t.position, kp));
-      solStore.markClosed(t.position);
+
+    const price = solUsd().catch(() => null);
+    const tokenId = leg0?.groupId ?? ref.position;
+    const notes: string[] = [];
+    const r = await solCashOut({ legs: targets, mint: ref.mint, symbol: leg0?.symbol || '?', tokenId }, kp, notes, (leg) =>
+      targets.length > 1 ? say(msg.msgProgress(`closing ${pair}, leg ${leg}/${targets.length}…`)) : Promise.resolve(),
+    );
+    // A PnL or range take profit belongs to its position alone: closed, it has nothing left to
+    // watch, and left in /limits it read as an open order (the HOGE TP, 18 Nov 2026).
+    for (const l of limits.all()) if (l.kind === 'tp' && l.metric && solStore.isClosed(l.posRef.replace(/^sol:/, ''))) limits.remove(l.id);
+    if (!r.out.size) {
+      // Nothing came out: it failed, or everything was gone from the pool already.
+      await say(r.open ? msg.msgError('close', r.open) : msg.msgAlreadyClosed(id));
+      return !r.open;
     }
-    const r = {
-      ...parts[0],
-      signatures: parts.flatMap((p) => p.signatures),
-      baseOut: parts.reduce((a, p) => a + p.baseOut, 0n),
-      tokenOut: parts.reduce((a, p) => a + p.tokenOut, 0n),
-      baseFee: parts.reduce((a, p) => a + p.baseFee, 0n),
-      tokenFee: parts.reduce((a, p) => a + p.tokenFee, 0n),
-    };
-    // Everything ends in native SOL, whatever the pool's base (the owner's rule, 24 Sep
-    // 2026): the token side is swapped to SOL, and on a USDC pool the USDC side is too.
-    const baseIsSol = r.baseMint === jupiter.WSOL;
-    const notes = [ladder ? `Close ${targets.length} DLMM legs (withdraw, claim fees, close accounts)` : 'Close DLMM position (withdraw, claim fees, close account)'];
-    const sigs = [...r.signatures];
-    let leftover = false;
-    const unswapped: Array<{ mint: string; amount: bigint }> = [];
-    /** Swap `amount` of `mint` to SOL; returns the lamports received, 0n on failure. */
-    const toSol = async (mint: string, amount: bigint, what: string): Promise<bigint> => {
-      if (amount <= 0n) return 0n;
-      try {
-        // Right after the close, the RPC that simulates the swap can still be a slot behind
-        // the withdrawal and not see the tokens yet (Jupiter 0x1788). The same swap passes
-        // seconds later, so it is re-quoted and retried rather than left in the wallet.
-        for (let i = 0; ; i++) {
-          try {
-            // 0x1788 here is "insufficient funds": the swap RPC does not see the withdrawn
-            // tokens yet (COLLECT, 25 Sep 2026: 4 tries failed, the same swap passed 7s
-            // later). So the wallet is polled until the tokens show, and never asked for more.
-            amount = await splSeen(kp, mint, amount);
-            const q = await jupiter.quote(mint, jupiter.WSOL, amount, SOL_SLIP_LADDER[Math.min(i, 3)]);
-            const before = await solLamports(kp);
-            sigs.push(await jupiter.executeSwap(q, kp));
-            notes.push(`Swap: ${what} → SOL via Jupiter`);
-            // What actually arrived, not the quote: the card has to match the wallet.
-            return (await solArrived(kp, before)) ?? BigInt(q.outAmount);
-          } catch (e) {
-            if (i >= 4 || mayLand(e)) throw e;
-            console.error(`[sol-close] ${what} -> SOL try ${i + 1} failed, retrying:`, (e as Error).message.slice(0, 120));
-            await new Promise((r) => setTimeout(r, 1_500));
-          }
-        }
-      } catch (e) {
-        const { message } = e as Error;
-        console.error(`[sol-close] ${what} -> SOL failed:`, message.slice(0, 160));
-        if (mayLand(e)) {
-          notes.push(`${what} → SOL: ${message}. Check /portfolio before you sell it again`);
-          return 0n;
-        }
-        // It stays in the wallet and /swap can move it; the close itself succeeded.
-        leftover = true;
-        unswapped.push({ mint, amount });
-        notes.push(`Swap ${what} → SOL failed: retrying in the background`);
-        return 0n;
-      }
-    };
-    // What the close transactions themselves moved into the wallet: the position read before
-    // the close can say 0 tokens while 13,761 came out (Bagwork, 26 Sep 2026: nothing sold).
-    let tokenAmt = (await solTxGain(kp, r.signatures, r.tokenMint)) ?? r.tokenOut;
-    if (tokenAmt === r.tokenOut && tokenBefore !== null && r.tokenMint === leg0?.mint) {
-      await splSeen(kp, r.tokenMint, tokenBefore + r.tokenOut);
-      const after = await splHave(kp, r.tokenMint);
-      if (after !== null && after > tokenBefore) tokenAmt = after - tokenBefore;
+
+    // What came out is booked against its own part of the deposit. The rest of that stays with what is still open.
+    const nowUsd = await price;
+    const booked = legs.filter((l) => r.out.has(l.position));
+    let deposit = 0n;
+    for (const l of booked) {
+      const share = r.out.get(l.position)!;
+      const part = share < 1 ? BigInt(Math.round(Number(l.entryBase) * share)) : BigInt(l.entryBase);
+      deposit += part;
+      if (share < 1) solStore.record({ ...l, entryBase: `${BigInt(l.entryBase) - part}` });
     }
-    const tokenSol = await toSol(r.tokenMint, tokenAmt, 'token');
-    const baseSol = baseIsSol ? r.baseOut : await toSol(r.baseMint, r.baseOut, 'USDC');
-    const baseTotal = baseSol + tokenSol;
-    const outLabel = `${Number((Number(baseTotal) / 1e9).toFixed(5))} SOL`;
-    // Aliases kept for the card below.
-    const baseSym = 'SOL';
-    const swapOut = tokenSol;
-    await editProgress(
-      ctx,
-      prog,
+    const openedAt = Math.min(...booked.map((l) => l.openedAt));
+    // In SOL, like everything on Solana. A USDC deposit is converted at today's SOL price; with
+    // no price there is no honest figure, so it is left out rather than guessed.
+    const inUsdc = leg0?.baseSymbol === 'USDC';
+    const inLamports = !inUsdc ? deposit : nowUsd ? BigInt(Math.round((Number(deposit) / 1e6 / nowUsd) * 1e9)) : 0n;
+    if (leg0 && inLamports > 0n) {
+      journal.noteUsdRate('SOL', nowUsd);
+      journal.recordClose(
+        { tokenId, symbol: `${leg0.symbol}/SOL`, ca: leg0.mint, chain: 'solana', openedAt, initialWethWei: `${inLamports}` },
+        // The journal reads a 0 as a placeholder. While the tokens are still to be sold it is one
+        // lamport instead, and what they bring in is added later. See legResults().
+        { resultEthWei: r.lamports || (r.unsold.length ? 1n : 0n), reason: 'cashed', groupId: tokenId },
+      );
+    }
+
+    const closed = [...r.out.values()].filter((share) => share === 1).length;
+    const what =
+      targets.length > 1
+        ? `Close ${r.open ? `${closed} of ${targets.length}` : closed} DLMM legs (withdraw, claim fees, close accounts)`
+        : r.open
+          ? `Withdraw ${Math.round(r.out.get(targets[0].position)! * 100)}% of the DLMM position, with its fees`
+          : 'Close DLMM position (withdraw, claim fees, close account)';
+    const held = r.unsold.filter((u) => !u.sent);
+    const rest = r.open && targets.find((t) => !solStore.isClosed(t.position));
+    await say(
       msg.msgCashOut({
-        tokenId: m[1],
+        tokenId: id,
         pair,
         protocol: 'DLMM',
-        legs: ladder ? targets.length : undefined,
-        notes,
-        ethOut: outLabel,
-        txHashes: sigs,
-        baseSymbol: baseSym,
+        legs: targets.length,
+        notes: [what, ...notes],
+        ethOut: `${Number((Number(r.lamports) / 1e9).toFixed(5))} SOL`,
+        txHashes: r.txHashes,
+        baseSymbol: 'SOL',
         native: true,
-        leftover,
+        leftover: held.length > 0,
+        impact: held.find((u) => u.impact !== undefined)?.impact,
+        open: r.open,
       }),
       {
         ...html,
         ...Markup.inlineKeyboard([
+          ...(rest ? [[Markup.button.callback('⛔ Close the Rest', `solcl:${rest.position.slice(0, 8)}`)]] : []),
+          ...held.map((u) => [heldSellButton('solana', u.ca, u.impact)]),
           [Markup.button.callback('📊 View Other Positions', 'positions')],
-          [Markup.button.url('🔍 View Tx', `https://solscan.io/tx/${sigs[0]}`)],
+          ...(r.txHashes.length ? [[Markup.button.url('🔍 View Tx', `https://solscan.io/tx/${r.txHashes[0]}`)]] : []),
         ]),
       },
-    );
-    // Whatever did not swap is retried behind the card until it does, and booked into /pnl
-    // as a recovery, so the position's PnL ends up complete.
-    // The PnL card waits for those sweeps: drawn now it would show the unswapped tokens as a
-    // loss (GROK, 25 Sep 2026: card -5.5%, the real result after the sweep about -1.5%).
-    let pendingSweeps = unswapped.length;
-    let recovered = 0n;
-    let cardNow: ((extra: bigint) => void) | null = null;
-    for (const u of unswapped)
-      solSweepLater(ctx.chat.id, u.mint, u.amount, entry?.position ?? ref.position, entry?.symbol ?? '?', (got) => {
-        recovered += got;
-        if (--pendingSweeps === 0) cardNow?.(recovered);
-      });
-    if (entry) {
-      // Book it in /pnl, in SOL. A USDC deposit is converted at today's SOL price; with
-      // no price there is no honest figure, so it is left out rather than guessed.
-      const nowUsd = await solUsd().catch(() => null);
-      const inLamports =
-        entry.baseSymbol === 'USDC'
-          ? nowUsd
-            ? BigInt(Math.round((Number(entry.entryBase) / 1e6 / nowUsd) * 1e9))
-            : null
-          : BigInt(entry.entryBase);
-      if (inLamports !== null && inLamports > 0n) {
-        const inF = Number(inLamports) / 1e9, outF = Number(baseTotal) / 1e9;
-        journal.record({
-          tokenId: entry?.position ?? ref.position,
-          symbol: `${entry.symbol}/SOL`,
-          ca: entry.mint,
-          chain: 'solana',
-          openedAt: entry.openedAt,
-          closedAt: Date.now(),
-          initialWethWei: inLamports.toString(),
-          resultEthWei: baseTotal.toString(),
-          pnlEth: outF - inF,
-          pnlPct: ((outF - inF) / inF) * 100,
-          reason: 'cashed',
-          usdRate: nowUsd ?? undefined,
-        });
-      }
-      // Fees in SOL: each side's fee at the rate that side was actually swapped at.
-      const feeSol =
-        (baseIsSol ? r.baseFee : r.baseOut > 0n ? (r.baseFee * baseSol) / r.baseOut : 0n) +
-        0n;
-      // The token fee's share of what the token sold for, sweep proceeds included.
-      const tokenFeeSol = (sold: bigint) => (tokenAmt > 0n ? (r.tokenFee * sold) / tokenAmt : 0n);
-      const card = (extra: bigint) =>
-        sendSolProfitCard(ctx, entry, baseTotal + extra, feeSol + tokenFeeSol(swapOut + extra), baseSym, 9).catch((e) =>
-          console.error('[sol-close] PnL card failed:', (e as Error).message.slice(0, 120)),
-        );
+    ).catch((e) => console.error('[sol-close] the closed card was not sent:', (e as Error).message));
+
+    if (leg0) {
+      const shown = { ...leg0, position: tokenId, entryBase: `${deposit}`, openedAt };
       // Never awaited, on any close or sell: the image is decoration, and its upload held the
       // handler 2.6-4.6s per close, and 122s on 15 Nov 2026 until Telegram answered 504.
       // Telegraf runs one update batch at a time, so every button, and the next position of a
       // close-all or a take profit, waited on that upload.
-      if (pendingSweeps > 0) cardNow = (extra) => void card(extra);
-      else void card(0n);
+      const draw = (): void =>
+        void sendSolProfitCard(ctx, shown, r.lamports, BigInt(Math.round(r.fees)), 'SOL', 9).catch((e) =>
+          console.error('[sol-close] PnL card failed:', (e as Error).message.slice(0, 120)),
+        );
+      // It waits for what is still to be sold: drawn now it would show that as a loss (GROK,
+      // 25 Sep 2026: card -5.5%, the real result after the sweep about -1.5%).
+      let waiting = r.unsold.length;
+      if (!waiting) draw();
+      for (const u of r.unsold)
+        onceSold('solana', u, (lamports) => {
+          r.lamports += lamports;
+          r.fees += Number(lamports) * u.feeShare;
+          if (!--waiting) draw();
+        });
     }
-    // A PnL or range take profit belongs to this position alone: closed, it has nothing left to
-    // watch, and left in /limits it read as an open order (the HOGE TP, 18 Nov 2026).
-    for (const l of limits.all()) if (l.kind === 'tp' && l.metric && l.posRef === `sol:${ref.position}`) limits.remove(l.id);
-    return true;
+    return !r.open;
   } catch (e) {
     console.error(`[sol-close] ${ref.position} failed:`, (e as Error).message);
     await editProgress(ctx, prog, msg.msgError('close', e));
@@ -6504,13 +6337,6 @@ function legResults(capital: string[], r: CashOut): Array<{ resultEthWei?: bigin
   });
 }
 
-/** The button that sells what a close left in the wallet. It goes as far as the price impact it names, and no further. */
-function heldSellButton(chain: string, ca: string, impact: number | undefined) {
-  const upTo = impact === undefined ? SELL_IMPACT_PCT : Math.min(100, Math.ceil((impact + 3) / 5) * 5);
-  const label = impact === undefined ? '🔁 Try Selling Again' : `💱 Sell Anyway · up to ${upTo}% impact`;
-  return Markup.button.callback(label, `heldsell:${chain}:${ca}:${upTo}`);
-}
-
 /**
  * The end of every BSC close, v3 and v4, one position or a ladder: the card with its steps, hashes
  * and result, and the PnL image.
@@ -6576,7 +6402,7 @@ async function reportClose(
 }
 
 /** Sell what a close left in the wallet, from the button on its card. */
-bot.action(/^heldsell:(\w+):(0x[0-9a-fA-F]{40}):(\d+)$/, async (ctx) => {
+bot.action(/^heldsell:(\w+):([1-9A-HJ-NP-Za-km-z]{32,44}|0x[0-9a-fA-F]{40}):(\d+)$/, async (ctx) => {
   const [, chain, ca, upTo] = ctx.match;
   await ctx.answerCbQuery('Selling…');
   if (config.safety.dryRun) return ctx.reply(msg.note('DRY RUN: nothing is sold.'), html);
@@ -7395,7 +7221,7 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
       // against a position closed hours earlier and left its replacement open. A PnL target
       // belongs to its own position's cost basis, so it closes that one only.
       const refs = l.metric ? open.filter((ref) => ref === l.posRef) : open;
-      const fails: string[] = [];
+      const fails: Array<[id: string, reason: string]> = [];
       let closed = 0;
       for (const ref of refs) {
         const [k, id] = ref.split(':');
@@ -7412,9 +7238,11 @@ async function fireLimit(l: limits.Limit, now: number): Promise<void> {
         }
         const out = limitSeen.slice(seen);
         if (out.some((t) => /POSITION CLOSED/.test(t))) closed++;
-        else fails.push(`#${id.slice(0, 8)}: ${lastLine(out)}`);
+        else fails.push([id, lastLine(out)]);
       }
-      if (fails.length) why = fails.join(' · ');
+      // What one leg's turn left open of its ladder, the turn of the next can have closed.
+      const still = fails.filter(([id]) => !solStore.isClosed(id) || solStore.restOf(id).length);
+      if (still.length) why = still.map(([id, reason]) => `#${id.slice(0, 8)}: ${reason}`).join(' · ');
       else if (!closed) why = l.metric ? 'the position is no longer open' : `no $${l.symbol} position is open in this wallet`;
     } else if (l.chain === 'solana') {
       await replay(mid, { text: l.ca });

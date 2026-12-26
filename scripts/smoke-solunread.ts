@@ -328,7 +328,7 @@ for (const lists of [honest.lists, () => false]) {
   assert.equal(file()[a], undefined);
   heal();
 }
-// Half a ladder closed: the next Close takes the other half.
+// Half a ladder closed: the card says so, and the next Close takes the other half.
 {
   const HALF = token('HALF');
   const [a, b] = ladder(HALF, 'g3');
@@ -336,7 +336,7 @@ for (const lists of [honest.lists, () => false]) {
   solNode.closing = (p) => {
     if (p === b) throw new Error('no answer');
   };
-  assert.match((await tap(`solcl:${row(a)}`)).last, /no answer/);
+  assert.match((await tap(`solcl:${row(a)}`)).last, /PARTLY CLOSED[^]*Reason : no answer/);
   heal();
   assert.deepEqual(opened(HALF), [b]);
   await say('/positions');
@@ -363,6 +363,7 @@ for (const lists of [honest.lists, () => false]) {
   // The price is under the whole range.
   const arm = (openedAt: number): string => open(FLIP, { autoFlip: 'armed', flipBins: [10, 20], flipTokenIsX: true, openedAt });
   const [old, fresh] = [arm(Date.now() - HOUR), arm(Date.now())];
+  solPositions.clear();
   await checkFlips();
   assert.equal(file()[old], undefined);
   assert.equal(file()[fresh]?.autoFlip, 'flipping');

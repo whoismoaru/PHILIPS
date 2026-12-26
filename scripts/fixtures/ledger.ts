@@ -5,7 +5,7 @@
  */
 import { createRequire } from 'node:module';
 import { solana, web } from './bot.js';
-import { solPositions, solTokens, WSOL } from './market.js';
+import { poolBase, RENT, solPositions, solTokens, WSOL } from './market.js';
 // After the fixtures: it keeps the fetch it finds as it loads.
 import { PublicKey, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { encodeBase58 } from '../../src/solana/addr.js';
@@ -13,7 +13,9 @@ import { encodeBase58 } from '../../src/solana/addr.js';
 /** What one transaction does once it is in a block. */
 type Deed = { what: string; does?: () => void };
 type Fate = { after: number; err?: unknown };
-type Taken = Deed & { owner: string; at: number; last: number; fate: Fate | null; done?: { slot: number; before: Map<string, bigint>; after: Map<string, bigint> } };
+/** Everything a transaction can change: what the wallet has, what went out of the pools, and which positions are open. */
+type Books = { tokens: Map<string, bigint>; sol: bigint; pools: Map<string, bigint>; open: string[] };
+type Taken = Deed & { owner: string; at: number; last: number; fate: Fate | null; done?: { slot: number; before: Books; after: Books } };
 
 const honest = {
   /** The time between two blocks. A transaction can get into the 150 that follow its blockhash. */
@@ -21,11 +23,17 @@ const honest = {
   /** What becomes of a transaction the node takes: in a block after so many ms, or never. Asked once for each. */
   fate: (_what: string): Fate | null => ({ after: 1_000 }),
   /** Called before the node does anything. A throw turns the request down. */
-  refuses: (_method: string): void => {},
+  refuses: (_method: string, _params: any[]): void => {},
   /** Called when it has done its work. A throw is an answer that never arrives. */
   loses: (_method: string): void => {},
   /** How many blocks behind the node is that is asked for the status of a transaction. */
   behind: 0,
+  /** How many transactions it takes to close a position. Each pays out as much of it as the others. */
+  parts: 1,
+  /** How many of those the SDK hands out at once. */
+  handsOut: Infinity,
+  /** How much of what was quoted a swap brings in. */
+  pays: 1,
 };
 export const ledger = {
   ...honest,
@@ -49,6 +57,14 @@ export function deed(what: string, does?: () => void, ...signers: PublicKey[]): 
   return new TransactionInstruction({ programId: PROGRAM, keys: signers.map((pubkey) => ({ pubkey, isSigner: true, isWritable: true })), data });
 }
 export const add = (mint: string, n: bigint): void => (mint === WSOL ? void (ledger.sol += n) : void ledger.tokens.set(mint, (ledger.tokens.get(mint) ?? 0n) + n));
+
+/** What came out of the pools, by pool and mint. */
+const pools = new Map<string, bigint>();
+const books = (): Books => ({ tokens: new Map(ledger.tokens), sol: ledger.sol, pools: new Map(pools), open: [...solPositions.keys()] });
+function payOut(pool: string, mint: string, n: bigint): void {
+  pools.set(`${pool} ${mint}`, (pools.get(`${pool} ${mint}`) ?? 0n) - n);
+  add(mint, n);
+}
 
 let [grown, since] = [1_000, Date.now()];
 let pace = ledger.blockMs;
@@ -74,15 +90,15 @@ export function mine(): void {
       t.fate = null; // too late for any block it was good for
       continue;
     }
-    const before = new Map(ledger.tokens);
+    const before = books();
     if (!t.fate.err) (ledger.landed.push(t.what), t.does?.());
-    t.done = { slot, before, after: new Map(ledger.tokens) };
+    t.done = { slot, before, after: books() };
   }
 }
 
 solana.push((method, p) => {
   mine();
-  ledger.refuses(method);
+  ledger.refuses(method, p);
   const answer = reply(method, p);
   ledger.loses(method);
   return answer;
@@ -108,9 +124,17 @@ function reply(method: string, p: any[]): any {
   if (method === 'getTransaction') {
     const t = ledger.taken.get(p[0]);
     if (!t?.done) return null;
-    const tokens = (have: Map<string, bigint>) => [...have].map(([mint, n], accountIndex) => ({ accountIndex, mint, owner: t.owner, uiTokenAmount: { amount: `${n}`, decimals: 6, uiAmount: null } }));
-    const meta = { fee: 5_000, err: t.fate!.err ?? null, preBalances: [], postBalances: [], preTokenBalances: tokens(t.done.before), postTokenBalances: tokens(t.done.after) };
-    return { slot: t.done.slot, meta, transaction: { message: { accountKeys: [], instructions: [], recentBlockhash: '' }, signatures: [p[0]] } };
+    const { slot, before, after } = t.done;
+    const fee = 5_000;
+    const positions = [...new Set([...before.open, ...after.open])];
+    const lamports = (b: Books) => [Number(b.sol) - (b === after ? fee : 0), ...positions.map((x) => (b.open.includes(x) ? RENT : 0))];
+    // In a pool there is always enough.
+    const tokens = (b: Books) =>
+      [...[...b.tokens].map(([mint, n]) => [t.owner, mint, n]), ...[...after.pools.keys()].map((k) => [...k.split(' '), 10n ** 18n + (b.pools.get(k) ?? 0n)])].map(
+        ([owner, mint, n], accountIndex) => ({ accountIndex, mint, owner, uiTokenAmount: { amount: `${n}`, decimals: 6, uiAmount: null } }),
+      );
+    const meta = { fee, err: t.fate!.err ?? null, preBalances: lamports(before), postBalances: lamports(after), preTokenBalances: tokens(before), postTokenBalances: tokens(after) };
+    return { slot, meta, transaction: { message: { accountKeys: [t.owner, ...positions].map((pubkey) => ({ pubkey })), instructions: [], recentBlockhash: '' }, signatures: [p[0]] } };
   }
   if (method !== 'sendTransaction') return undefined;
   const tx = VersionedTransaction.deserialize(Buffer.from(p[0], 'base64'));
@@ -126,13 +150,13 @@ function reply(method: string, p: any[]): any {
   return signature;
 }
 
-// Jupiter hands out a transaction that swaps what was quoted, one to one.
+// Jupiter hands out a transaction that swaps what was quoted.
 const symbol = (mint: string): string => (mint === WSOL ? 'SOL' : (solTokens[mint]?.sym ?? 'USDC'));
 web.push((url, init) => {
   if (!url.includes('jup.ag/swap/v1/swap')) return undefined;
   const { quoteResponse: q, userPublicKey } = JSON.parse(init.body);
   const { blockhash, lastValidBlockHeight } = freshHash();
-  const ix = deed(`${symbol(q.inputMint)} to ${symbol(q.outputMint)}`, () => (add(q.inputMint, -BigInt(q.inAmount)), add(q.outputMint, BigInt(q.inAmount))));
+  const ix = deed(`${symbol(q.inputMint)} to ${symbol(q.outputMint)}`, () => (add(q.inputMint, -BigInt(q.inAmount)), add(q.outputMint, BigInt(Math.floor(Number(q.outAmount) * ledger.pays)))));
   const message = new TransactionMessage({ payerKey: new PublicKey(userPublicKey), recentBlockhash: blockhash, instructions: [ix] }).compileToV0Message();
   return { swapTransaction: Buffer.from(new VersionedTransaction(message).serialize()).toString('base64'), lastValidBlockHeight };
 });
@@ -140,7 +164,7 @@ web.push((url, init) => {
 // Meteora's SDK, as far as the bot needs it to open and close: one transaction for each step.
 const dlmm = createRequire(import.meta.url)('@meteora-ag/dlmm');
 const { create } = dlmm;
-/** What a position pays out when it closes, on top of 1 SOL: this much of its token. */
+/** What a position pays out when it closes, on top of its base: this much of its token. */
 export const TOKEN_OUT = 700_000n;
 dlmm.create = async (conn: unknown, pool: PublicKey) => ({
   ...(await create(conn, pool)),
@@ -148,7 +172,19 @@ dlmm.create = async (conn: unknown, pool: PublicKey) => ({
   initializePositionAndAddLiquidityByStrategy: async ({ positionPubKey }: any) => new Transaction().add(deed('an open', undefined, positionPubKey)),
   createExtendedEmptyPosition: async (_from: number, _to: number, position: PublicKey) => new Transaction().add(deed('a create', undefined, position)),
   addLiquidityByStrategyChunkable: async () => [new Transaction().add(deed('a deposit'))],
-  removeLiquidity: async ({ position }: { position: PublicKey }) => [
-    new Transaction().add(deed('a close', () => (solPositions.delete(position.toBase58()), add(pool.toBase58(), TOKEN_OUT), add(WSOL, 1_000_000_000n)))),
-  ],
+  removeLiquidity: async ({ position }: { position: PublicKey }) => {
+    const [mint, id] = [pool.toBase58(), position.toBase58()];
+    const p = solPositions.get(id)!;
+    const parts = Math.max(1, Math.round((p.rest ?? 1) * ledger.parts));
+    const share = (p.rest ?? 1) / parts;
+    const part = () => {
+      payOut(mint, mint, BigInt(Math.round(Number(TOKEN_OUT) * share)));
+      payOut(mint, poolBase(mint), BigInt(Math.round(1e9 * share)));
+      p.rest = (p.rest ?? 1) - share;
+      if (p.rest > 1e-9) return;
+      solPositions.delete(id);
+      ledger.sol += BigInt(RENT);
+    };
+    return Array.from({ length: Math.min(parts, ledger.handsOut) }, () => new Transaction().add(deed('a close', part)));
+  },
 });

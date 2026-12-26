@@ -1,8 +1,8 @@
-import type { Telegraf } from 'telegraf';
+import { Markup, type Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail } from './uniswap.js';
 import { getChain, CHAINS, baseDecimalsOf, ctxOf } from './chains.js';
-import { countLeftover, leftovers, leftoverOf, sellLeftover, setLeftover } from './cashOut.js';
+import { countLeftover, heldSellButton, leftovers, leftoverOf, sellLeftover, setLeftover, SOON_TRIES } from './cashOut.js';
 import { SELL_IMPACT_PCT } from './tradeLimit.js';
 import { ethers } from 'ethers';
 import { chainOf } from './retiredChains.js';
@@ -13,7 +13,7 @@ import * as journal from './journal.js';
 import * as v4store from './v4store.js';
 import { checkV4Status, v4Supported, v4OwnerOf } from './uniswapV4.js';
 import { getEthUsd } from './screening.js';
-import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept } from './messages.js';
+import { msgRangeEnter, msgRangeExit, msgPriceDrop, msgIlAlert, msgConverted, msgV4Range, msgSwept, msgError } from './messages.js';
 
 /**
  * A passive auto-monitor: every interval it checks the ACTIVE positions and sends a
@@ -83,7 +83,7 @@ async function sweepLeftovers(bot: Telegraf) {
       // Counted every minute, also while the next try is hours away. Sell the leftover by hand and
       // buy the token again, and none of the new tokens are taken for it.
       if (config.safety.dryRun || Date.now() < (l.nextTry ?? 0)) {
-        await countLeftover(l, ctxOf(l));
+        await countLeftover(l);
         continue;
       }
       const sold = await sellLeftover(l.chain, l.ca, SELL_IMPACT_PCT);
@@ -94,6 +94,11 @@ async function sweepLeftovers(bot: Telegraf) {
       if (typeof sold === 'object') await notify(bot, null, msgSwept({ ...sold, dryRun: false }));
     } catch (e) {
       console.log(`[sweep] ${l.symbol}: ${(e as Error).message.slice(0, 120)}`);
+      // The tries a minute apart are over, and the next one is hours away.
+      if (l.chain === 'solana' && l.tries === SOON_TRIES - 1 && leftoverOf(l.chain, l.ca)?.tries === SOON_TRIES) {
+        const why = `$${l.symbol} could not be sold for SOL in ${SOON_TRIES} minutes. It stays in your wallet, and the bot tries again every 6 hours.`;
+        await notify(bot, null, msgError('sweep', why), { ...html, ...Markup.inlineKeyboard([[heldSellButton(l.chain, l.ca)]]) }).catch(() => {});
+      }
     }
   }
   await sweepStuckWeth(bot);

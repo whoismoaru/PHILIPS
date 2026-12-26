@@ -610,10 +610,12 @@ web.push((url, init) => {
 // ── Solana ──────────────────────────────────────────────────────────────────
 export const WSOL = 'So11111111111111111111111111111111111111112';
 const DLMM_PROGRAM = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
-const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+export const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 
 export type SolToken = {
   sym: string;
+  /** The mint its pool is against, SOL when left out. */
+  base?: string;
   /** Its mint account, on top of one whose creator gave everything up. */
   mint?: { mintAuthority?: string; freezeAuthority?: string; extensions?: Array<{ extension: string; state?: any }> };
   /** Whether Jupiter lists it as verified. */
@@ -624,6 +626,8 @@ export type SolToken = {
   mcap?: number;
 };
 export const solTokens: Record<string, SolToken> = {};
+/** What a token's pool is against. */
+export const poolBase = (mint: string): string => solTokens[mint]?.base ?? WSOL;
 /** Turns off Jupiter's token list, and nothing else of Jupiter. */
 export const jupiter = { listDown: false };
 /** Swap quotes and swap transactions asked of Jupiter, as input mint > output mint. */
@@ -634,18 +638,25 @@ export const solSwaps: string[] = [];
 export const solOpens: string[] = [];
 type Key = { toBase58(): string };
 const key = (address: string): Key => ({ toBase58: () => address });
-/** The open Meteora positions by address, each 1 SOL in bins 0 to 9 of the token's pool. A closed one is gone from here. */
-export const solPositions = new Map<string, { owner: string; mint: string }>();
+/**
+ * The open Meteora positions by address, each 1 SOL (or 1,000 of another base) in bins 0 to 9 of the token's
+ * pool, or the `rest` of that. `fees` is how much of it is fees, of the token and of the other side. A closed one is gone from here.
+ */
+export const solPositions = new Map<string, { owner: string; mint: string; rest?: number; fees?: [number, number] }>();
+/** What the account of a position holds in lamports. */
+export const RENT = 57_000_000;
 const inPosition = { lowerBinId: 0, upperBinId: 9, totalXAmount: '0', totalYAmount: '1000000000', feeX: 0, feeY: 0 };
+const account = { owner: DLMM_PROGRAM, data: ['', 'base64'], executable: false, lamports: RENT, rentEpoch: 0 };
 /** What the node knows of them when it is behind: a position it has not heard of yet, or one that is still open to it. */
-export const solNode: { lists: (position: string) => boolean; has: (position: string) => boolean; closing: (position: string) => void } = {
+export const solNode: { lists: (position: string) => boolean; has: (position: string) => boolean; reading: (position: string) => void; closing: (position: string) => void } = {
   lists: (position) => solPositions.has(position),
   has: (position) => solPositions.has(position),
+  reading: () => {}, // called before a position is read, to make that fail
   closing: () => {}, // called before a position closes, to make that fail
 };
 const dlmm = createRequire(import.meta.url)('@meteora-ag/dlmm');
 dlmm.create = async (_: unknown, pool: Key) => ({
-  lbPair: { binStep: 100, tokenXMint: pool, tokenYMint: key(WSOL) },
+  lbPair: { binStep: 100, activeId: 0, tokenXMint: pool, tokenYMint: key(poolBase(pool.toBase58())) },
   getActiveBin: async () => ({ binId: 0 }),
   quoteCreatePosition: async () => ({ positionCost: 0.057, binArrayCost: 0, bitmapExtensionCost: 0 }),
   refetchStates: async () => {},
@@ -654,8 +665,12 @@ dlmm.create = async (_: unknown, pool: Key) => ({
     throw new Error('nothing is ever signed');
   },
   getPosition: async (position: Key) => {
-    if (!solPositions.has(position.toBase58())) throw new Error('position account not found');
-    return { publicKey: position, positionData: inPosition };
+    solNode.reading(position.toBase58());
+    const p = solPositions.get(position.toBase58());
+    if (!p) throw new Error('position account not found');
+    const [x, y] = p.fees ?? [0, 0];
+    const [totalYAmount, feeX, feeY] = [1e9 - y, x, y].map((n) => `${Math.round(n * (p.rest ?? 1))}`);
+    return { publicKey: position, positionData: { ...inPosition, totalYAmount, feeX, feeY } };
   },
   // Closing takes no transaction here: the position is simply gone.
   removeLiquidity: async ({ position }: { position: Key }) => {
@@ -673,7 +688,7 @@ dlmm.getAllLbPairPositionsByUser = async (conn: any, owner: Key) => {
     if (p.owner !== owner.toBase58() || !solNode.lists(position)) continue;
     const pool = pools.get(p.mint) ?? {
       tokenX: { publicKey: key(p.mint), mint: { decimals: 6 } },
-      tokenY: { publicKey: key(WSOL), mint: { decimals: 9 } },
+      tokenY: { publicKey: key(poolBase(p.mint)), mint: { decimals: poolBase(p.mint) === WSOL ? 9 : 6 } },
       lbPair: { binStep: 100, activeId: 20 },
       lbPairPositionsData: [],
     };
@@ -683,12 +698,12 @@ dlmm.getAllLbPairPositionsByUser = async (conn: any, owner: Key) => {
   return pools;
 };
 
-/** The account of a token's Meteora pool against SOL: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
+/** The account of a token's Meteora pool: bin step 100, base fee 1% (the layout is in src/solana/lbpair.ts). */
 function lbPair(mint: string): string {
   const data = Buffer.alloc(152);
   data.writeUInt16LE(10_000, 8);
   data.writeUInt16LE(100, 80);
-  [mint, WSOL].forEach((m, i) => new PublicKey(m).toBuffer().copy(data, 88 + 32 * i));
+  [mint, poolBase(mint)].forEach((m, i) => new PublicKey(m).toBuffer().copy(data, 88 + 32 * i));
   return data.toString('base64');
 }
 
@@ -697,11 +712,11 @@ solana.push((method, p) => {
   if (method === 'getTokenAccountsByOwner') return { value: [] };
   if (method === 'getProgramAccounts') return [];
   if (method === 'getMultipleAccounts')
-    return { context: { slot: 1 }, value: p[0].map((k: string) => (solNode.has(k) ? { owner: DLMM_PROGRAM, data: ['', 'base64'], executable: false, lamports: 57_000_000, rentEpoch: 0 } : null)) };
+    return { context: { slot: 1 }, value: p[0].map((k: string) => (solNode.has(k) ? account : null)) };
   if (method !== 'getAccountInfo') return undefined;
   // Each token has one pool, which sits at the token's own address and is told apart by how it is asked for.
   const t = solTokens[p[0]];
-  if (!t) return { context: { slot: 1 }, value: null };
+  if (!t) return { context: { slot: 1 }, value: solNode.has(p[0]) ? account : null };
   if (p[1]?.encoding !== 'jsonParsed') return { value: { data: [lbPair(p[0]), 'base64'] } };
   if (t.unreadable) throw new Error('rate limited');
   return { value: { data: { parsed: { type: 'mint', info: { decimals: 6, supply: '1000000000000000', mintAuthority: null, freezeAuthority: null, extensions: [], ...t.mint } } } } };

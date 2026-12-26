@@ -21,7 +21,9 @@ import { land, mayLand } from './land.js';
 import { createRequire } from 'node:module';
 import { ComputeBudgetProgram, Connection, Keypair, PublicKey, Transaction, type TransactionInstruction } from '@solana/web3.js';
 import { rpcUrl } from './rpc.js';
-import { baseOfMint } from './bases.js';
+import { baseOfMint, SOL } from './bases.js';
+import { binPrice } from './lbpair.js';
+import { lamportsOn, tokenGain, txRecord, type TxRecord } from './txRecord.js';
 import type { SolKeypair } from './keys.js';
 import { encodeBase58 } from './addr.js';
 
@@ -362,76 +364,80 @@ export type CloseResult = {
   tokenFee: bigint;
   baseMint: string;
   tokenMint: string;
+  /** How much of its value that is: 1 for a position that is closed. */
+  share: number;
+  /** Why the rest is still in the pool, when some is. */
+  open?: Error;
 };
 
 /**
- * Close a DLMM position: withdraw 100% from every bin, claim its fees, and close the
- * account so its rent comes back. The amounts are read from the position BEFORE the
- * withdrawal, not from balance deltas -- a SOL delta would fold in the returned rent and
- * the network fee, and overstate the PnL by ~0.057 SOL.
+ * Close a DLMM position: withdraw 100% from every bin, claim its fees, and close the account so its
+ * rent comes back. Null when there is no such position any more.
  *
- * Each transaction the SDK returns is sent, re-broadcast and confirmed in order, the same
- * way the open path does it. A transaction that expires is asked about before anything is
- * claimed: an expiry is not an answer.
+ * A wide position takes several transactions, and each of them pays out its own bins. When one
+ * fails, the ones before it have paid: this throws only when nothing came out. Called again, it
+ * takes what is left.
+ *
+ * What came out is read from the chain's record of the transactions. What the position says before
+ * it closes can be off by a trade in between: 0 tokens, while 13,761 came out (Bagwork, 26 Sep 2026).
  */
-export async function closePosition(pool: string, position: string, kp: SolKeypair): Promise<CloseResult> {
+export async function closePosition(pool: string, position: string, kp: SolKeypair): Promise<CloseResult | null> {
   const conn = connection();
   const dlmm = await DLMM.create(conn, new PublicKey(pool));
   const user = Keypair.fromSeed(Buffer.from(kp.seed));
-  const pos = await dlmm.getPosition(new PublicKey(position));
-  const pd: any = pos.positionData;
-  const xMint = dlmm.lbPair.tokenXMint.toBase58();
-  const yMint = dlmm.lbPair.tokenYMint.toBase58();
+  const key = new PublicKey(position);
+  const [xMint, yMint]: string[] = [dlmm.lbPair.tokenXMint, dlmm.lbPair.tokenYMint].map((m) => m.toBase58());
   const baseIsX = !!baseOfMint(xMint);
-  const big = (v: unknown) => BigInt(String(v ?? '0').split('.')[0] || '0');
-  const x = big(pd.totalXAmount), y = big(pd.totalYAmount);
-  const fx = big(pd.feeX?.toString?.() ?? pd.feeX), fy = big(pd.feeY?.toString?.() ?? pd.feeY);
-  // The position's own figures round up per bin; what lands in the wallet can be a few
-  // units less, and a swap for the reported amount then fails (Jupiter 0x1788). So each
-  // SPL side is capped at the wallet's actual balance change.
-  const splBal = async (mint: string): Promise<bigint | null> => {
-    if (mint === 'So11111111111111111111111111111111111111112') return null;
-    try {
-      const r = await conn.getParsedTokenAccountsByOwner(user.publicKey, { mint: new PublicKey(mint) }, 'confirmed');
-      return r.value.reduce((a, v) => a + BigInt(v.account.data.parsed.info.tokenAmount.amount), 0n);
-    } catch {
-      return null;
-    }
-  };
-  const [preX, preY] = await Promise.all([splBal(xMint), splBal(yMint)]);
+  const [baseMint, tokenMint] = baseIsX ? [xMint, yMint] : [yMint, xMint];
 
-  // An EMPTY position (created, deposit never landed) has no bins to withdraw from and the
-  // SDK's removeLiquidity crashes on it ("reading 'binId'"). It only needs closing, which
-  // returns its rent.
-  if (x === 0n && y === 0n && fx === 0n && fy === 0n) {
-    const tx: Transaction = await dlmm.closePositionIfEmpty({ owner: user.publicKey, position: pos });
-    const sig = await landTx(conn, tx, [user], pool, 'close');
-    return { signatures: [sig], baseOut: 0n, tokenOut: 0n, baseFee: 0n, tokenFee: 0n, baseMint: baseIsX ? xMint : yMint, tokenMint: baseIsX ? yMint : xMint };
+  const pos = await dlmm.getPosition(key).catch(async (e: Error) => {
+    if (await conn.getAccountInfo(key, 'confirmed')) throw e;
+    return null;
+  });
+  if (!pos) return null;
+  const pd: any = pos.positionData;
+  const [x, y, fx, fy] = [pd.totalXAmount, pd.totalYAmount, pd.feeX, pd.feeY].map((v) => BigInt(String(v ?? '0').split('.')[0] || '0'));
+  const held = baseIsX ? { base: x, token: y, baseFee: fx, tokenFee: fy } : { base: y, token: x, baseFee: fy, tokenFee: fx };
+  const signatures: string[] = [];
+  let open: Error | undefined;
+  try {
+    const txs: Transaction[] = Object.values(held).some((n) => n > 0n)
+      ? await dlmm.removeLiquidity({
+          user: user.publicKey,
+          position: key,
+          fromBinId: pd.lowerBinId,
+          toBinId: pd.upperBinId,
+          bps: new BN(10_000),
+          shouldClaimAndClose: true,
+        })
+      : // Created, and its deposit never landed. It has no bins to withdraw from, which the SDK's
+        // removeLiquidity crashes on ("reading 'binId'"). Closing it returns its rent.
+        [await dlmm.closePositionIfEmpty({ owner: user.publicKey, position: pos })];
+    for (const tx of txs) signatures.push(await landTx(conn, tx, [user], pool, 'close'));
+  } catch (e) {
+    if (!signatures.length) throw e;
+    open = e as Error;
   }
 
-  const txs: Transaction[] = await dlmm.removeLiquidity({
-    user: user.publicKey,
-    position: new PublicKey(position),
-    fromBinId: pd.lowerBinId,
-    toBinId: pd.upperBinId,
-    bps: new BN(10_000),
-    shouldClaimAndClose: true,
-  });
-  const signatures: string[] = [];
-  for (const tx of txs) signatures.push(await landTx(conn, tx, [user], pool, 'close'));
-  const [postX, postY] = await Promise.all([splBal(xMint), splBal(yMint)]);
-  const cap = (want: bigint, pre: bigint | null, post: bigint | null) =>
-    pre != null && post != null && post >= pre && post - pre < want ? post - pre : want;
-  const outX = cap(x + fx, preX, postX), outY = cap(y + fy, preY, postY);
-  return {
-    signatures,
-    baseOut: baseIsX ? outX : outY,
-    tokenOut: baseIsX ? outY : outX,
-    baseFee: baseIsX ? fx : fy,
-    tokenFee: baseIsX ? fy : fx,
-    baseMint: baseIsX ? xMint : yMint,
-    tokenMint: baseIsX ? yMint : xMint,
-  };
+  const records = await Promise.all(signatures.map((s) => txRecord(s, open ? 60_000 : undefined)));
+  // Some of it came out and the node cannot say how much. Then nobody can, so it is not called closed or untouched.
+  if (open && records.includes(null)) throw Object.assign(open, { landed: true });
+  const last = records.at(-1);
+  if (last && (lamportsOn(last, position)?.after ?? 0) > 0) open ??= new Error('the withdrawal went through, but the position is still open');
+  // SOL is counted as it leaves the pool, since the wallet gets the rent with it. A token is counted
+  // as it arrives, since some keep a part of every transfer.
+  const gain = (r: TxRecord, mint: string) => (mint === SOL.mint ? -tokenGain(r, pool, mint) : tokenGain(r, kp.publicKey, mint));
+  // Without the records it is what the position said it held.
+  const known = records.length > 0 && !records.includes(null);
+  const cameOut = (mint: string, said: bigint) => (known ? records.reduce((sum, r) => sum + gain(r!, mint), 0n) : said);
+  const baseOut = cameOut(baseMint, held.base + held.baseFee);
+  const tokenOut = cameOut(tokenMint, held.token + held.tokenFee);
+  // In raw units of the base. A bin's price is Y per X.
+  const perToken = binPrice(Number(dlmm.lbPair.binStep), Number(dlmm.lbPair.activeId)) ** (baseIsX ? -1 : 1);
+  const worth = (base: bigint, token: bigint) => Number(base) + Number(token) * perToken;
+  const share = open ? Math.min(1, worth(baseOut, tokenOut) / worth(held.base + held.baseFee, held.token + held.tokenFee) || 0) : 1;
+  const part = (fee: bigint) => BigInt(Math.round(Number(fee) * share));
+  return { signatures, baseOut, tokenOut, baseFee: part(held.baseFee), tokenFee: part(held.tokenFee), baseMint, tokenMint, share, open };
 }
 
 // ─── auto-flip ───────────────────────────────────────────────────────────────

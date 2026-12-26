@@ -43,7 +43,6 @@ const run = idx.slice(idx.indexOf('async function runFlip'), idx.indexOf('setInt
 const failed = run.slice(run.indexOf('catch (err)'), run.indexOf('finally'));
 assert.ok(/flipRetryAt\.set/.test(failed) && !/delete e\.autoFlip/.test(failed), 'a failed flip must be retried, never dropped');
 assert.ok(run.indexOf('solClosing.delete') < run.indexOf('limits.add'), 'the take profit is added only once the in-flight mark is cleared');
-// A position's own take profits go with it when it closes, so /limits never lists an orphan.
-assert.ok(/l\.posRef === `sol:\$\{ref\.position\}`\) limits\.remove/.test(idx), 'a closed position leaves no PnL or range take profit behind');
+// That a position's own take profits go with it when it closes is in smoke-solclose.
 
 console.log('ok: auto-flip re-shapes in place on exact bins, retries until it lands, and closes at 90% of the range');
