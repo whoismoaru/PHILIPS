@@ -1,8 +1,8 @@
 import { ethers } from 'ethers';
 import { TickMath } from '@uniswap/v3-sdk';
 import { isStableBase, type ChainCtx } from './chains.js';
-import { EXPLORER_HEADERS, answered, mined, tokenMoved } from './chain.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
+import { answered, mined, tokenMoved } from './chain.js';
+import { swapTokenToEthRobust, swapTokenToStableRobust, soldAmount } from './relay.js';
 import { sendTxNonceSafe, mapLimit, settled, sleep } from './core.js';
 import { amountsForLiquidity, withdrawFloors, rangeEdges } from './lpmath.js';
 import { allV4 } from './v4store.js';
@@ -12,16 +12,7 @@ const Q96 = 2n ** 96n;
 const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3';
 // The v4 PoolManager singleton, per chain.
 export const V4_POOL_MANAGER: Record<string, string> = {
-  robinhood: '0x8366a39CC670B4001A1121B8F6A443A643e40951',
   bsc: '0x28e2Ea090877bF75740558f6BFB36A5ffeE9e9dF',
-  // Verified on-chain before adding: both contracts carry code on Base, and the
-  // PositionManager's own poolManager() returns exactly this address -- so the pair is
-  // matched rather than two addresses that merely look right.
-  base: '0x498581fF718922c3f8e6A244956aF099B2652b2b',
-  // Arc, from @uniswap/sdk-core and verified on-chain (48,020 bytes of code; the Arc
-  // PositionManager's poolManager() returns exactly this). Arc shares its PoolManager
-  // address with Robinhood -- same deployer, same salt, different chain.
-  arc: '0x8366a39CC670B4001A1121B8F6A443A643e40951',
 };
 // Extra v4 actions (add).
 const MINT_POSITION = 0x02;
@@ -31,19 +22,14 @@ const SWEEP = 0x14;
 /**
  * Read-only access to Uniswap **v4** positions (a different architecture from v3: a
  * singleton PoolManager plus a PositionManager NFT). PHILIPS manages v3; this module
- * only DISPLAYS the v4 positions a wallet holds (opened through the UI or CLI, say)
- * so /positions mirrors what is on-chain. tokenIds are enumerated through Blockscout
- * (the v4 PM is not ERC721Enumerable, so there is no tokenOfOwnerByIndex); details
- * come from RPC.
+ * started as the reader that shows v4 positions beside them. The v4 PM is not
+ * ERC721Enumerable (there is no tokenOfOwnerByIndex), so tokenIds come from the bot's own
+ * records; details come from RPC.
  */
 
 // The Uniswap v4 PositionManager per chain. Absent means v4 is unsupported there.
 const V4_PM: Record<string, string> = {
-  robinhood: '0x58daec3116aae6D93017bAAea7749052E8a04fA7',
   bsc: '0x7A4a5c919aE2541AeD11041A1AEeE68f1287f95b',
-  base: '0x7C5f5A4bBd8fD63184577525326123B519429bDc',
-  // Arc, verified on-chain: 47,756 bytes, poolManager() and permit2() both resolve.
-  arc: '0x6049c9a0e26405C0985f9E3685C87d0aE917f82B',
 };
 
 /**
@@ -59,9 +45,11 @@ for (const table of [V4_PM, V4_POOL_MANAGER]) {
 }
 
 /**
- * This chain's stablecoin base. The module used to hardcode USDG (the only v4 chain
- * at the time), so enabling v4 on BSC left USDT pools unrecognised as single-sided
- * candidates. Now it comes from the chain's own base list.
+ * This chain's stablecoin base, from the chain's own base list.
+ *
+ * Throughout this module a v4 pair's base is 'ETH' (the chain's native coin, BNB on BSC) or
+ * 'USDG' (the chain's stablecoin, USDT on BSC). The names are historical and are kept because
+ * they are what data/v4positions.json already stores.
  */
 export function stableOf(cc: ChainCtx): { addr: string; symbol: string; decimals: number } | null {
   const b = cc.bases.find((x) => isStableBase(x.kind));
@@ -72,9 +60,9 @@ export function v4BaseSymbol(cc: ChainCtx, base: 'ETH' | 'USDG' | null): string 
   if (base === 'ETH') return cc.nativeSymbol;
   return base === 'USDG' ? (stableOf(cc)?.symbol ?? 'USD') : '';
 }
-/** v4 base decimals on this chain (stable is 18 on BSC, 6 on Robinhood — never hardcode). */
+/** v4 base decimals on this chain (USDT on BSC has 18, unlike most chains). */
 export function v4BaseDecimals(cc: ChainCtx, base: 'ETH' | 'USDG' | null): number {
-  return base === 'USDG' ? (stableOf(cc)?.decimals ?? 6) : 18;
+  return base === 'USDG' ? (stableOf(cc)?.decimals ?? 18) : 18;
 }
 
 const DYNAMIC_FEE_FLAG = 0x800000; // v4: the flag marking a dynamic fee
@@ -166,19 +154,15 @@ export type V4Position = {
 function pairBase(cc: ChainCtx, cur0: string, cur1: string): { base: 'ETH' | 'USDG' | null; baseIsCurrency0: boolean } {
   const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
   const st = stableOf(cc);
-  const isUsdg = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
+  const isStable = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
   if (isEth(cur0)) return { base: 'ETH', baseIsCurrency0: true };
   if (isEth(cur1)) return { base: 'ETH', baseIsCurrency0: false };
-  if (isUsdg(cur0)) return { base: 'USDG', baseIsCurrency0: true };
-  if (isUsdg(cur1)) return { base: 'USDG', baseIsCurrency0: false };
+  if (isStable(cur0)) return { base: 'USDG', baseIsCurrency0: true };
+  if (isStable(cur1)) return { base: 'USDG', baseIsCurrency0: false };
   return { base: null, baseIsCurrency0: true };
 }
 
 export function v4Supported(cc: ChainCtx): boolean {
-  // Blockscout is no longer a requirement: enumeration has an indexer-free path
-  // (nextTokenId + ownerOf), and positions the bot opens are always recorded
-  // locally. Without an indexer the only thing missing is a v4 position opened
-  // OUTSIDE the bot — and /positions already says the list may be incomplete.
   return !!V4_PM[cc.key];
 }
 
@@ -188,7 +172,7 @@ const symCache = new Map<string, string>();
 const decCache = new Map<string, number>();
 
 export async function tokenSymbol(addr: string, cc: ChainCtx): Promise<string> {
-  if (!addr || addr === ethers.ZeroAddress) return 'ETH'; // native currency0
+  if (!addr || addr === ethers.ZeroAddress) return cc.nativeSymbol; // native currency0
   const key = `${cc.key}:${addr.toLowerCase()}`;
   const hit = symCache.get(key);
   if (hit !== undefined) return hit;
@@ -203,7 +187,7 @@ export async function tokenSymbol(addr: string, cc: ChainCtx): Promise<string> {
 }
 
 async function tokenDecimals(addr: string, cc: ChainCtx): Promise<number> {
-  if (!addr || addr === ethers.ZeroAddress) return 18; // native ETH
+  if (!addr || addr === ethers.ZeroAddress) return 18; // native
   const key = `${cc.key}:${addr.toLowerCase()}`;
   const hit = decCache.get(key);
   if (hit !== undefined) return hit;
@@ -217,132 +201,15 @@ async function tokenDecimals(addr: string, cc: ChainCtx): Promise<number> {
   return v;
 }
 
-/** v4 NFT tokenIds held by the wallet (via Blockscout). */
-/** true when indexer enumeration failed on the last call, so the list may be incomplete. */
-let enumDegraded = false;
-export function v4ListDegraded(): boolean {
-  return enumDegraded;
-}
-
-// Full-range eth_getLogs, which the wallet's own RPC refuses: Alchemy's free tier
-// caps the range at 10 blocks, and Robinhood is ~1.5M blocks a day. The chain's
-// public RPC answers the same query over all 58M blocks in under a second.
-const LOGS_RPC: Record<string, string> = {
-  robinhood: 'https://rpc.mainnet.chain.robinhood.com',
-  // Arc is deliberately ABSENT. Its public endpoint prunes history ("pruned history
-  // unavailable"), so a scan from block 0 can never succeed there, and Alchemy's free tier
-  // caps the range at 10 blocks. The bot's own v4 records still answer /positions; what is
-  // lost is only finding a position opened OUTSIDE the bot, and a call that is certain to
-  // fail is worse than not making it.
-};
-const TRANSFER_TOPIC = ethers.id('Transfer(address,address,uint256)');
-// Scans are incremental: the first one walks the whole chain, later ones resume from
-// where the last left off. The public RPC rate-limits full-range queries (observed
-// 429 after a handful in a row), and /positions is called often.
-const enumCache = new Map<string, { block: number; ids: Set<string> }>();
 /**
- * When the scan FAILS, stop hammering it.
+ * The v4 tokenIds the bot knows this wallet holds.
  *
- * The cursor only advances on success, so a failing endpoint was re-scanned in full on
- * every single call -- each /positions tap paying the same 8-12 second timeout. The list
- * still answers from the bot's own records during the cool-down, and still says it is
- * degraded, so nothing is hidden; it simply stops charging the owner for a retry that has
- * just failed.
+ * Only positions the bot opened: finding one opened elsewhere needs a full-range log scan,
+ * which no BSC endpoint the bot can rely on will answer.
  */
-const ENUM_COOLDOWN_MS = 60_000;
-const enumCooldown = new Map<string, number>();
-
-/** Forget the incremental scan state and walk the chain again from block 0. */
-export function resetV4EnumCache(): void {
-  enumCache.clear();
-}
-
-/**
- * A full-range eth_getLogs against a PUBLIC endpoint, with a hard ceiling on how long a
- * button may wait for it. Measured on 15 Sep 2026: with no timeout this call sat for 8.7 s
- * ("context deadline exceeded") and then for 12.3 s on the next tap, and every /positions
- * tap paid it again. The tap has to answer either way, so cap the wait and fall back.
- */
-const LOGS_TIMEOUT_MS = 4_000;
-const LOGS_WINDOW = 10_000_000;
-
-async function logsRpc(url: string, params: unknown): Promise<any[]> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { ...EXPLORER_HEADERS, 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getLogs', params: [params] }),
-    signal: AbortSignal.timeout(LOGS_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new Error(`logs HTTP ${res.status}`);
-  const j: any = await res.json();
-  if (j.error) throw new Error(String(j.error.message ?? 'logs error').slice(0, 80));
-  return j.result ?? [];
-}
-
-export async function walletV4TokenIds(cc: ChainCtx): Promise<string[]> {
-  const pm = V4_PM[cc.key];
-  if (!pm) return [];
-  // Positions the bot manages are ALWAYS included: if enumeration is down or lagging,
-  // your v4 positions must not vanish from /positions (catch->[] used to make them
-  // flicker as "out of sync").
-  const ids = new Set(allV4().filter((r) => r.chain === cc.key).map((r) => r.tokenId));
-  const rpc = LOGS_RPC[cc.key];
-  if (!rpc) return [...ids];
-
-  const w = ethers.zeroPadValue(cc.wallet.address, 32);
-  const cache = enumCache.get(cc.key);
-  const until = enumCooldown.get(cc.key) ?? 0;
-  if (Date.now() < until) {
-    enumDegraded = true;
-    if (cache) for (const id of cache.ids) ids.add(id);
-    return [...ids];
-  }
-  const scanFrom = cache ? cache.block + 1 : 0;
-  try {
-    const scanTo = await cc.provider.getBlockNumber();
-    if (cache && scanFrom > scanTo) {
-      enumDegraded = false;
-      for (const id of cache.ids) ids.add(id);
-      return [...ids];
-    }
-    // In windows: since 30 Sep 2026 the public Robinhood RPC refuses a range over 10M blocks
-    // ("query spans 76009445 blocks … only 10000000 are allowed"). Sequential, because two
-    // at once already drew 429s from it.
-    const incoming: any[] = [];
-    const outgoing: any[] = [];
-    for (let from = scanFrom; from <= scanTo; from += LOGS_WINDOW) {
-      const to = Math.min(scanTo, from + LOGS_WINDOW - 1);
-      const range = { fromBlock: '0x' + from.toString(16), toBlock: '0x' + to.toString(16), address: pm };
-      incoming.push(...(await logsRpc(rpc, { ...range, topics: [TRANSFER_TOPIC, null, w] })));
-      outgoing.push(...(await logsRpc(rpc, { ...range, topics: [TRANSFER_TOPIC, w, null] })));
-    }
-    // An NFT can leave and come back, so the LAST event per tokenId decides ownership.
-    // Ordering by (block, logIndex) is what makes a mint-then-burn in one transaction
-    // resolve correctly.
-    const ev = [
-      ...incoming.map((l) => [Number(l.blockNumber), Number(l.logIndex), l.topics[3], true] as const),
-      ...outgoing.map((l) => [Number(l.blockNumber), Number(l.logIndex), l.topics[3], false] as const),
-    ].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    const ownedNow = new Map<string, boolean>(cache ? [...cache.ids].map((i) => [i, true]) : []);
-    for (const [, , topic, isIncoming] of ev) ownedNow.set(BigInt(topic).toString(), isIncoming);
-    const owned = new Set([...ownedNow].filter(([, v]) => v).map(([k]) => k));
-    enumCache.set(cc.key, { block: scanTo, ids: owned });
-    enumCooldown.delete(cc.key); // it works again, so stop holding it back
-    for (const id of owned) ids.add(id);
-    enumDegraded = false;
-  } catch (e) {
-    // Do not swallow this: an enumeration failure that v4store happened to cover has
-    // to be visible. And not only in the server log -- whoever is looking at
-    // /positions needs to know the list may be incomplete.
-    enumDegraded = true;
-    enumCooldown.set(cc.key, Date.now() + ENUM_COOLDOWN_MS);
-    console.log(
-      `[v4] log enumeration failed, falling back to v4store alone (retry in ${ENUM_COOLDOWN_MS / 1000}s):`,
-      (e as Error).message.slice(0, 100),
-    );
-    if (cache) for (const id of cache.ids) ids.add(id);
-  }
-  return [...ids];
+export function walletV4TokenIds(cc: ChainCtx): string[] {
+  if (!V4_PM[cc.key]) return [];
+  return [...new Set(allV4().filter((r) => r.chain === cc.key).map((r) => r.tokenId))];
 }
 
 const signExt24 = (v: bigint): number => Number(v >= 1n << 23n ? v - (1n << 24n) : v);
@@ -503,12 +370,12 @@ async function withdrawAndSell(
         seen = true;
         const r = base === 'ETH'
           ? await swapTokenToEthRobust(other, sell, cc)
-          : await swapTokenToUsdgRobust(other, sell, stableOf(cc)!.addr, cc);
+          : await swapTokenToStableRobust(other, sell, stableOf(cc)!.addr, cc);
         left -= await soldAmount(other, sell, r.txHashes ?? [], cc);
         // The chain's real symbol (USDT on BSC), not the internal 'USDG' kind; route without its
-        // '-usdg' suffix, which named the code path, not the asset.
+        // '-stable' suffix, which named the code path, not the asset.
         out.cashTxHashes = r.txHashes ?? [];
-        out.cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-usdg\b/, '')}`;
+        out.cashedOut = `${v4BaseSymbol(cc, base)} via ${r.route.replace(/-stable\b/, '')}`;
       }
     } catch (e) {
       console.log(`[cashout v4] swap failed, the token waits for the sweep: ${(e as Error).message.slice(0, 160)}`);
@@ -561,18 +428,18 @@ export async function closePositionV4(
   const unlockData = coder.encode(['bytes', 'bytes[]'], [actions, [pBurn, pTake]]);
   const deadline = Math.floor(Date.now() / 1000) + 600;
 
-  // Pick the cash-out asset: an ETH pair gives ETH, a USDG pair gives USDG, anything else none.
+  // Pick the cash-out asset: a native pair gives BNB, a stablecoin pair gives USDT, anything else none.
   const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
   const st = stableOf(cc);
-  const isUsdg = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
+  const isStable = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
   let base: 'ETH' | 'USDG' | null = null;
   let other: string | null = null;
   if (isEth(pk.currency0) || isEth(pk.currency1)) {
     base = 'ETH';
     other = isEth(pk.currency0) ? pk.currency1 : pk.currency0;
-  } else if (isUsdg(pk.currency0) || isUsdg(pk.currency1)) {
+  } else if (isStable(pk.currency0) || isStable(pk.currency1)) {
     base = 'USDG';
-    other = isUsdg(pk.currency0) ? pk.currency1 : pk.currency0;
+    other = isStable(pk.currency0) ? pk.currency1 : pk.currency0;
   }
   const [sym0, sym1, held] = await Promise.all([
     tokenSymbol(pk.currency0, cc),
@@ -587,15 +454,15 @@ export async function closePositionV4(
     await pm.modifyLiquidities.staticCall(payload, deadline, { from: cc.wallet.address });
   } catch (e) {
     // A token that REFUSES to be transferred out of the pool traps the whole position.
-    // STANDARD on Robinhood does exactly this: a 0-wei transfer succeeds, any real amount
+    // A token named STANDARD did exactly this: a 0-wei transfer succeeds, any real amount
     // reverts, so TAKE_PAIR -- which moves BOTH sides -- can never complete and $350 of
-    // USDG sits behind a few cents of untransferable dust.
+    // stablecoin sat behind a few cents of untransferable dust.
     //
     // The escape hatch forfeits that side (CLEAR_OR_TAKE) and takes the base outright. It
     // is used ONLY when the base really is the base: nothing here can forfeit the asset
     // the position was opened with, and the simulation still has to pass before anything
     // is sent.
-    const baseCur = base === 'ETH' ? (isEth(pk.currency0) ? pk.currency0 : pk.currency1) : isUsdg(pk.currency0) ? pk.currency0 : pk.currency1;
+    const baseCur = base === 'ETH' ? (isEth(pk.currency0) ? pk.currency0 : pk.currency1) : isStable(pk.currency0) ? pk.currency0 : pk.currency1;
     const otherCur = baseCur === pk.currency0 ? pk.currency1 : pk.currency0;
     if (!base || !isTransferBlocked(e)) throw e;
     const alt = coder.encode(
@@ -649,7 +516,7 @@ export async function closePositionV4(
       const wbal: bigint = await cc.weth.balanceOf(cc.wallet.address);
       if (wbal > 0n) {
         await (await cc.weth.withdraw(wbal)).wait();
-        out.cashedOut = out.cashedOut ? `${out.cashedOut} + unwrap WETH` : 'ETH (unwrap WETH)';
+        out.cashedOut = out.cashedOut ? `${out.cashedOut} + unwrap W${cc.nativeSymbol}` : `${cc.nativeSymbol} (unwrap W${cc.nativeSymbol})`;
       }
     } catch {
       /* WETH stays in the wallet — not fatal, it can be unwrapped manually */
@@ -738,13 +605,13 @@ export async function closeLadderV4(
   const [sym0, sym1] = await Promise.all([tokenSymbol(pk.currency0, cc), tokenSymbol(pk.currency1, cc)]);
   const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
   const st = stableOf(cc);
-  const isUsdg = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
+  const isStable = (a: string) => !!st && a.toLowerCase() === st.addr.toLowerCase();
   let base: 'ETH' | 'USDG' | null = null;
   let other: string | null = null;
   if (isEth(pk.currency0) || isEth(pk.currency1)) { base = 'ETH'; other = isEth(pk.currency0) ? pk.currency1 : pk.currency0; }
-  else if (isUsdg(pk.currency0) || isUsdg(pk.currency1)) { base = 'USDG'; other = isUsdg(pk.currency0) ? pk.currency1 : pk.currency0; }
+  else if (isStable(pk.currency0) || isStable(pk.currency1)) { base = 'USDG'; other = isStable(pk.currency0) ? pk.currency1 : pk.currency0; }
 
-  // Measure the base balance BEFORE (the delta is the result). ETH means native; USDG means the token.
+  // Measure the base balance BEFORE (the delta is the result). 'ETH' means native; 'USDG' the stablecoin.
   const readBase = async (): Promise<bigint> =>
     base === 'USDG' && stableOf(cc)
       ? ((await new ethers.Contract(stableOf(cc)!.addr, ['function balanceOf(address) view returns (uint256)'], cc.provider).balanceOf(cc.wallet.address).catch(() => 0n)) as bigint)
@@ -816,8 +683,8 @@ export async function listPositionsV4(cc: ChainCtx, { onlyLive = true }: { onlyL
   const ck = `${cc.key}:${onlyLive}`;
   const hit = listCache.get(ck);
   if (hit && Date.now() - hit.t < LIST_TTL_MS) return hit.v;
-  // Stale but recent: answer with it now and refresh behind. A cold read is ~3s on
-  // Robinhood, and every open/close clears this cache, so a stale list can only be off by
+  // Stale but recent: answer with it now and refresh behind. A cold read takes seconds,
+  // and every open/close clears this cache, so a stale list can only be off by
   // price drift, never by a position that came or went.
   if (hit && Date.now() - hit.t < LIST_STALE_MS) {
     if (!refreshing.has(ck)) {
@@ -835,7 +702,7 @@ const refreshing = new Set<string>();
 async function listFresh(cc: ChainCtx, onlyLive: boolean, ck: string): Promise<V4Position[]> {
   const pmAddr = V4_PM[cc.key]!;
   const gen = listGen;
-  const ids = await walletV4TokenIds(cc);
+  const ids = walletV4TokenIds(cc);
   if (ids.length === 0) return [];
   const pm = new ethers.Contract(pmAddr, V4_ABI, cc.provider);
   // Concurrency is CAPPED: 69 legs x ~5 RPCs through Promise.all is ~300 concurrent
@@ -1015,7 +882,7 @@ async function ensurePermit2(cc: ChainCtx, token: string, spender: string, amoun
   // An approval is written for 30 days with a max amount, so thirty days later the amount
   // is still max and this branch stays shut while every add reverts with
   // AllowanceExpired(1790118992). That is exactly what happened on 23 Sep 2026 from 06:16
-  // WIB onward: USDG on Robinhood carried a full allowance that had expired hours earlier.
+  // WIB onward: the stablecoin carried a full allowance that had expired hours earlier.
   //
   // The renewal is EARLY by a day. Renewing at the moment of expiry races the block time:
   // an approval that is valid when it is read can be stale by the time the add lands.
@@ -1058,7 +925,7 @@ export async function openPositionV4(
   const liquidity = baseIsCurrency0 ? liqForAmount0(sqrtL, sqrtU, baseAmountWei) : liqForAmount1(sqrtL, sqrtU, baseAmountWei);
   if (liquidity <= 0n) {
     // Blind without numbers: log the pool, amount, spacing and tick width so it is
-    // clear whether this is too small a deposit (USDG wei at 6 decimals) or too wide
+    // clear whether this is too small a deposit (few wei) or too wide
     // a range (large spacing).
     console.log(
       `[v4] liquidity 0: pool=${poolKey.currency0}/${poolKey.currency1} fee=${poolKey.fee} spacing=${spacing}` +
@@ -1377,7 +1244,7 @@ async function readPoolLiquidity(cc: ChainCtx, pk: PoolKeyV4): Promise<bigint> {
  *
  * On a hook pool with `fee = 0` the hook collects the swap fee and routes it
  * elsewhere — protocol, creator, buyback — so `feeGrowthGlobal` never moves no
- * matter how much volume passes through. Measured on Robinhood: $RSTR's deepest
+ * matter how much volume passes through. Measured: $RSTR's deepest
  * pool turned over $3.4M in a day with both counters still at zero, while three
  * hookless pools on the same token had accrued normally.
  */

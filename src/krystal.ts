@@ -7,7 +7,7 @@ import { v4Supported, type PoolKeyV4 } from './uniswapV4.js';
 /**
  * Pools from the Krystal Cloud API -- a far more complete list than Uniswap's gateway or
  * DexScreener (it carries deep ETH/token pools the gateway simply misses), with correct
- * TVL. Used on Robinhood (Uniswap v3/v4) and BSC (PancakeSwap v3).
+ * TVL. Used on BSC (PancakeSwap v3, Uniswap v3 and v4).
  *
  * What matters per protocol:
  *  - v4: Krystal's list reports the EFFECTIVE fee and a tickSpacing of 0, neither of which
@@ -18,7 +18,7 @@ import { v4Supported, type PoolKeyV4 } from './uniswapV4.js';
  *    factory.getPool, so nothing has to be rebuilt. The fee must be one of the chain's tiers.
  */
 
-const CHAIN_ID: Record<string, number> = { robinhood: 4663, bsc: 56, base: 8453 };
+const CHAIN_ID: Record<string, number> = { bsc: 56 };
 const API = 'https://cloud-api.krystal.app/v1';
 const V3_PROTOCOLS = new Set(['uniswapv3', 'pancakev3', 'sushiv3']);
 
@@ -56,7 +56,7 @@ async function krystalDetail(cid: number, poolId: string): Promise<{ tickSpacing
 }
 
 /**
- * A verified v4 poolKey, resolved reliably and without Blockscout -- getLogs from 0 to
+ * A verified v4 poolKey, resolved reliably and without a log scan -- getLogs from 0 to
  * latest used to time out or hit the rate limit, and v4 pools vanished from the list.
  *
  * The source is Krystal's detail (tickSpacing and hooks) plus a BRUTE-FORCED fee: Krystal
@@ -118,18 +118,10 @@ function baseOfPair(
   c0: string,
   c1: string,
 ): { base: BaseKind; baseIsCurrency0: boolean } | null {
-  const isEth = (a: string) =>
-    cc.hasWethBase && (a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase());
-  // Matched against the chain's OWN base list, so USDC (Base) counts exactly like USDG and
-  // USDT do rather than being left out of the pair detection.
-  const kindOf = (a: string): BaseKind | null =>
-    cc.bases.find((b) => b.kind !== 'weth' && b.address.toLowerCase() === a.toLowerCase())?.kind ?? null;
-  const isUsdg = (a: string) => kindOf(a) === 'usdg';
-  const isUsdt = (a: string) => kindOf(a) === 'usdt';
-  if (isEth(c0)) return { base: 'weth', baseIsCurrency0: true };
-  if (isEth(c1)) return { base: 'weth', baseIsCurrency0: false };
-  if (isUsdg(c0)) return { base: 'usdg', baseIsCurrency0: true };
-  if (isUsdg(c1)) return { base: 'usdg', baseIsCurrency0: false };
+  const isNative = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
+  const isUsdt = (a: string) => a.toLowerCase() === cc.usdtAddress.toLowerCase();
+  if (isNative(c0)) return { base: 'weth', baseIsCurrency0: true };
+  if (isNative(c1)) return { base: 'weth', baseIsCurrency0: false };
   if (isUsdt(c0)) return { base: 'usdt', baseIsCurrency0: true };
   if (isUsdt(c1)) return { base: 'usdt', baseIsCurrency0: false };
   return null;
@@ -163,15 +155,14 @@ export async function krystalPools(cc: ChainCtx, token: string, sortBy = 0): Pro
 
       if (proto === 'uniswapv4') {
         // v4 only where a PositionManager is configured -- without one, a position opened
-        // here could be neither monitored nor closed. Blockscout is no longer required:
-        // enumeration has an indexer-free path (nextTokenId plus ownerOf).
+        // here could be neither monitored nor closed.
         if (!v4Supported(cc)) return null;
         const pk = await resolveV4PoolKey(cc, p);
         if (!pk) return null; // the poolKey is unproven, so do not offer it
         const b = baseOfPair(cc, pk.currency0, pk.currency1);
         if (!b) return null;
         const otherSym = (b.baseIsCurrency0 ? t1.symbol : t0.symbol) ?? '?';
-        const baseSym = (b.baseIsCurrency0 ? t0.symbol : t1.symbol) ?? (b.base === 'weth' ? 'ETH' : b.base.toUpperCase());
+        const baseSym = (b.baseIsCurrency0 ? t0.symbol : t1.symbol) ?? (b.base === 'weth' ? cc.nativeSymbol : b.base.toUpperCase());
         return {
           protocol: 'v4',
           base: b.base,
@@ -201,7 +192,7 @@ export async function krystalPools(cc: ChainCtx, token: string, sortBy = 0): Pro
         // The fee tiers belong to the VENUE: Uniswap has 3000, PancakeSwap 2500.
         if (!vcc.feeTiers.includes(fee)) return null;
         const otherSym = (b.baseIsCurrency0 ? t1.symbol : t0.symbol) ?? '?';
-        const baseSym = (b.baseIsCurrency0 ? t0.symbol : t1.symbol) ?? (b.base === 'weth' ? 'ETH' : b.base.toUpperCase());
+        const baseSym = (b.baseIsCurrency0 ? t0.symbol : t1.symbol) ?? (b.base === 'weth' ? cc.nativeSymbol : b.base.toUpperCase());
         return {
           protocol: 'v3',
           base: b.base,

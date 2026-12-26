@@ -27,22 +27,14 @@ const symbolsOf = (cc: ReturnType<typeof getChain>) => ({
   native: cc.nativeSymbol,
 });
 
-/**
- * Every chain holding stuck wrapped native above the dust threshold.
- *
- * This command used to look only at `getChain()`, the active chain. WBNB stuck on BSC while
- * you were pointed at Robinhood read as "nothing to unwrap" when there plainly was. The
- * monitor's automatic sweep already crossed every chain; it was the manual path that had
- * been left behind.
- */
 /** The chains actually checked, named by the "nothing stuck" card. */
 const scannedChains = (): string[] =>
-  Object.values(CHAINS).filter((cc) => cc.hasWethBase).map((cc) => cc.label);
+  Object.values(CHAINS).map((cc) => cc.label);
 
+/** Every chain holding stuck wrapped native above the dust threshold. */
 async function stuckEverywhere(): Promise<Array<{ cc: ChainCtx; bal: bigint }>> {
   const found = await Promise.all(
     Object.values(CHAINS).map(async (cc) => {
-      if (!cc.hasWethBase) return null;
       const bal: bigint = await cc.weth.balanceOf(cc.wallet.address).catch(() => 0n);
       return bal >= WETH_DUST ? { cc, bal } : null;
     }),

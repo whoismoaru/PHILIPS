@@ -1,3 +1,4 @@
+import './commands/retiredButtons.js'; // first: its handlers must run before every other button
 import { Markup, Input } from 'telegraf';
 import {
   bot,
@@ -21,7 +22,7 @@ import {
   startCard,
 } from './core.js';
 import { renderProfitCard } from './card.js';
-import { onchainV4Pools } from './onchainPools.js';
+import { chainOf } from './retiredChains.js';
 import { isSolAddress } from './solana/addr.js';
 import { solTokenView } from './solana/pools.js';
 import { solPositions, mintDecimals, type SolPosition } from './solana/positions.js';
@@ -46,7 +47,7 @@ import * as solWallet from './solana/walletStore.js';
 import { message } from 'telegraf/filters';
 import { ethers } from 'ethers';
 import { config, EXIT_CONFIG } from './config.js';
-import { ERC20_ABI, EXPLORER_HEADERS, answered, tokenMoved, type Receipts } from './chain.js';
+import { ERC20_ABI, answered, tokenMoved, type Receipts } from './chain.js';
 import { retryOnce } from './retry.js';
 import * as walletStore from './walletStore.js';
 import {
@@ -71,11 +72,11 @@ import {
   loadPool,
 } from './uniswap.js';
 import { tickAtRatio } from './lpmath.js';
-import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closePositionV4, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, v4ListDegraded, openPositionV4, planLadderV4, openLadderV4, closeLadderV4, V4_UNPROTECTED_NOTE, v4BaseSymbol, v4BaseDecimals, currentTickV4, getPoolKeyV4, resolvePoolKeyV4, poolHealthV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
+import { listPositionsV4, invalidateV4ListCache, v4Liquidity, v4StillOpen, v4PositionCount, v4Supported, closePositionV4, checkV4Status, v4NextTokenId, v4OwnerOf, v4OwnedIdsInRange, openPositionV4, planLadderV4, openLadderV4, closeLadderV4, V4_UNPROTECTED_NOTE, v4BaseSymbol, v4BaseDecimals, currentTickV4, getPoolKeyV4, resolvePoolKeyV4, poolHealthV4, valuePositionV4, type V4Position, type V4LadderLeg } from './uniswapV4.js';
 import * as v4store from './v4store.js';
 import * as pctPresets from './pctPresets.js';
 import { screenToken, formatScreen, bustScreenCache, getEthUsd, getTokenEthPrice } from './screening.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount, NATIVE, SLIP_MAX_PCT } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToStableRobust, soldAmount, NATIVE, SLIP_MAX_PCT } from './relay.js';
 import { startMonitor } from './monitor.js';
 import * as store from './store.js';
 import * as journal from './journal.js';
@@ -100,7 +101,6 @@ import './commands/unwrap.js';
 import './commands/gas.js';
 import './commands/send.js';
 import { handlePctReply } from './commands/wallet.js';
-import { handleBridgeAmount } from './commands/bridge.js';
 import { handleSolBridgeAmount } from './commands/bridgeSol.js';
 import { handleSendAddress, handleSendAmount, sendWantsAddress } from './commands/send.js';
 import {
@@ -114,6 +114,7 @@ import {
   detectBase,
   isStableBase,
   baseSymbolOf,
+  DEFAULT_CHAIN,
   type ChainCtx,
   type BaseKind,
   type BaseAsset,
@@ -199,8 +200,8 @@ async function sweepTokenToBase(
     const earlierTx = txHashes.length;
     try {
       if (isStableBase(base.kind)) {
-        // A stablecoin base (USDG/USDT): swap token -> base (the generic function takes base.address).
-        const r = await swapTokenToUsdgRobust(otherAddr, bal, base.address, cc);
+        // A stablecoin base : swap token -> base.
+        const r = await swapTokenToStableRobust(otherAddr, bal, base.address, cc);
         baseOut += r.outWei;
         txHashes.push(...r.txHashes);
         notes.push(`Swap ${attempt}: token → ${base.symbol} via ${r.route}`);
@@ -208,7 +209,7 @@ async function sweepTokenToBase(
         const r = await swapTokenToEthRobust(otherAddr, bal, cc);
         baseOut += r.outEthWei;
         txHashes.push(...r.txHashes);
-        notes.push(`Swap ${attempt}: token → ETH via ${r.route}`);
+        notes.push(`Swap ${attempt}: token → ${cc.nativeSymbol} via ${r.route}`);
       }
       left -= await soldAmount(otherAddr, bal, txHashes.slice(earlierTx), cc);
     } catch (e) {
@@ -264,9 +265,9 @@ async function ensureGasForLegs(cc: ChainCtx, legs: number, nativeValueWei: bigi
 }
 
 /** Estimated network cost plus what is needed to open an LP, base-aware.
- *  WETH: both the deposit (the wrap) and gas come from native ETH. USDG: the deposit
- *  comes from the USDG balance (which must be held, as it cannot be wrapped) and gas
- *  from native ETH separately. */
+ *  BNB: both the deposit (the wrap) and gas come from the native balance. USDT: the deposit
+ *  comes from the USDT balance (which must be held, as it cannot be wrapped) and gas from
+ *  the native balance separately. */
 async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAsset, depositAmount: string) {
   const depositWei = ethers.parseUnits(depositAmount, base.decimals);
   const [feeData, nativeBal] = await Promise.all([
@@ -283,9 +284,9 @@ async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAss
     const shortWei = totalWei > nativeBal ? totalWei - nativeBal : 0n;
     return {
       gasEth: msg.fmtEth(gasWei),
-      needLabel: `${msg.fmtEth(totalWei)} ETH`,
-      balanceLabel: `${msg.fmtEth(nativeBal)} ETH`,
-      shortLabel: shortWei > 0n ? `${msg.fmtEth(shortWei)} ETH` : null,
+      needLabel: `${msg.fmtEth(totalWei)} ${cc.nativeSymbol}`,
+      balanceLabel: `${msg.fmtEth(nativeBal)} ${cc.nativeSymbol}`,
+      shortLabel: shortWei > 0n ? `${msg.fmtEth(shortWei)} ${cc.nativeSymbol}` : null,
     };
   }
   const erc = new ethers.Contract(base.address, ERC20_ABI, cc.provider);
@@ -294,11 +295,11 @@ async function estimateAddCost(cc: ChainCtx, base: import('./chains.js').BaseAss
   const shortGas = gasWei > nativeBal ? gasWei - nativeBal : 0n;
   const shorts: string[] = [];
   if (shortBase > 0n) shorts.push(`${ethers.formatUnits(shortBase, base.decimals)} ${base.symbol}`);
-  if (shortGas > 0n) shorts.push(`${msg.fmtEth(shortGas)} ETH (gas)`);
+  if (shortGas > 0n) shorts.push(`${msg.fmtEth(shortGas)} ${cc.nativeSymbol} (gas)`);
   return {
     gasEth: msg.fmtEth(gasWei),
     needLabel: `${depositAmount} ${base.symbol} + gas`,
-    balanceLabel: `${ethers.formatUnits(bal, base.decimals)} ${base.symbol} · ${msg.fmtEth(nativeBal)} ETH`,
+    balanceLabel: `${ethers.formatUnits(bal, base.decimals)} ${base.symbol} · ${msg.fmtEth(nativeBal)} ${cc.nativeSymbol}`,
     shortLabel: shorts.length ? shorts.join(' + ') : null,
   };
 }
@@ -311,7 +312,7 @@ type AddFlow = {
   screenFailed?: boolean; // a screening ERROR, not a DANGER verdict: the token is simply unverified
   pools: explore.TokenPool[]; // a mirror of app.uniswap.org (v3 and v4), ordered by TVL
   selected?: explore.TokenPool; // the pool the user picked
-  base?: BaseKind; // pasangan pool terpilih (weth | usdg)
+  base?: BaseKind; // pasangan pool terpilih (weth | usdt)
   fee?: number;
   tokenDec?: number; // desimal token (sisi token)
   /** Always 'base' since 16 Sep 2026. Kept so the amount step can tell a configured flow
@@ -447,9 +448,10 @@ async function syncOnChainPositions(cc: ChainCtx = getChain()): Promise<{ import
     });
     imported++;
   }
-  // (2) Tracked positions on this chain that no longer exist on chain become 'gone'.
+  // (2) Tracked positions on this chain that no longer exist on chain become 'gone'. Only this
+  // venue's: the list holds one position manager, so another venue's open position is never in it.
   for (const rec of store.active()) {
-    if ((rec.chain ?? cc.key) !== cc.key) continue;
+    if (chainOf(rec) !== cc.key || rec.venue !== cc.venue) continue;
     if (!onchainIds.has(rec.tokenId)) {
       finalizeClose(rec.tokenId, { reason: 'gone' });
       gone++;
@@ -656,9 +658,7 @@ async function renderStatus(ctx: any, edit: boolean) {
         const rcc = ctxOf(rec);
         const d = await getPositionDetail(rec.tokenId, rcc);
         const v = Number(ethers.formatUnits(d.valueBaseWei + d.feesBaseWei, d.baseDecimals));
-        // The native price comes from THAT POSITION'S chain: BNB priced by WBNB, HYPE by
-        // WHYPE. Multiplying everything by the main chain's ETH price once inflated
-        // HyperEVM LP value 30-fold.
+        // The native price comes from THAT POSITION'S chain: BNB priced by WBNB.
         return baseToUsd(d.baseKind, v, rcc);
       } catch {
         return undefined;
@@ -684,15 +684,9 @@ async function renderStatus(ctx: any, edit: boolean) {
       // Native balances on EVERY chain (in parallel; a failed chain gives amount '?' and null usd).
       Promise.all(
         Object.values(CHAINS).map(async (c) => {
-          // A stablecoin base is read ON ITS OWN CHAIN: USDG belongs to Robinhood, USDT
-          // to BSC. A standalone "USDG" row used to hide which chain it was on.
           const stables: Array<{ symbol: string; amount: string; usd: number | null }> = [];
           for (const b of basesFor(c)) {
             if (!isStableBase(b.kind)) continue;
-            // On a chain with no wrapped native, the native asset IS this stablecoin -- Arc
-            // pays gas in USDC and exposes the same balance through an ERC-20. Listing both
-            // would print the holding twice and DOUBLE the chain's value on the card.
-            if (!c.hasWethBase) continue;
             try {
               const erc = new ethers.Contract(b.address, ERC20_ABI, c.provider);
               const raw: bigint = await erc.balanceOf(c.wallet.address);
@@ -707,17 +701,14 @@ async function renderStatus(ctx: any, edit: boolean) {
             const amt = Number(ethers.formatEther(b));
             // The native price comes from THAT chain's own wrapped native: BNB priced
             // with WBNB, not with ETH. Unreadable gives null ("$?") and is not summed.
-            // A stablecoin-gas chain needs no price lookup: its native asset is the dollar.
-            const px = c.hasWethBase ? await getEthUsd(c.wethAddress, c).catch(() => null) : 1;
+            const px = await getEthUsd(c.wethAddress, c).catch(() => null);
             const usd = px !== null ? amt * px : amt === 0 ? 0 : null;
-            // …and it reads to 2 decimals like money, not to 4 like a coin balance.
             // Plain, NOT localised: the card filters chains with Number(amount), and
-            // "8,29" parses as NaN -- the row would vanish. Two decimals for a dollar-gas
-            // chain, four for a coin.
-            const amount = c.hasWethBase ? amt.toFixed(4) : amt.toFixed(2);
-            return { label: c.label, amount, symbol: c.nativeSymbol, usd, stables, stableNative: !c.hasWethBase };
+            // "8,29" parses as NaN -- the row would vanish.
+            const amount = amt.toFixed(4);
+            return { label: c.label, amount, symbol: c.nativeSymbol, usd, stables };
           } catch {
-            return { label: c.label, amount: '?', symbol: c.nativeSymbol, usd: null, stables, stableNative: !c.hasWethBase };
+            return { label: c.label, amount: '?', symbol: c.nativeSymbol, usd: null, stables };
           }
         }),
       ),
@@ -805,14 +796,14 @@ bot.action('refresh:status', async (ctx) => {
   }
 });
 
-/** A base value (float) to USD. WETH: x ethUsd (may be null). USDG: 1:1 with the dollar. */
+/** A base value (float) to USD. BNB: x its price (may be null). USDT: 1:1 with the dollar. */
 async function baseToUsd(baseKind: BaseKind, amountFloat: number, cc: ChainCtx): Promise<number | null> {
-  if (isStableBase(baseKind)) return amountFloat; // USDG/USDT ≈ $1
+  if (isStableBase(baseKind)) return amountFloat; // USDT ≈ $1
   const eu = await getEthUsd(cc.wethAddress, cc);
   return eu !== null ? amountFloat * eu : null;
 }
 
-/** A position's PnL text, base-aware: WETH converts through ethUsd, USDG is 1:1. */
+/** A position's PnL text, base-aware: BNB converts through its price, USDT is 1:1. */
 async function positionPnlText(
   rec: store.PosRecord | undefined,
   d: PositionDetail,
@@ -1080,7 +1071,6 @@ async function buildPositionCard(
     baseSymbol: d.baseSymbol,
     side: rec.side === 'token' ? undefined : rec.side, // an older token-side record still reads
     converted: !d.inRange && d.side === 'below',
-    feeIsTickSpacing: cc.slipstream,
     ladder,
   });
   const extra = {
@@ -1220,12 +1210,6 @@ async function adoptStrayV4(
 }
 
 /** The detail card for one v4 position (value + range% + PnL when bot-managed), plus buttons. */
-/**
- * The BaseKind for a v4 position on this chain. `'USDG'` inside the v4 module means
- * "this chain's stablecoin base", not the USDG token literally — on BSC it is USDT.
- * Mapping it rigidly to 'usdg' gets the decimals and symbol wrong the moment v4 is
- * enabled on another chain.
- */
 /** The v4 base asset's address on this chain, used to quote the token side. */
 function baseAddrOf(cc: ChainCtx, base: 'ETH' | 'USDG' | null): string | null {
   if (base === 'ETH') return cc.wethAddress;
@@ -1233,9 +1217,9 @@ function baseAddrOf(cc: ChainCtx, base: 'ETH' | 'USDG' | null): string | null {
   return cc.bases.find((b) => isStableBase(b.kind))?.address ?? null;
 }
 
-function v4Kind(cc: ChainCtx, base: 'ETH' | 'USDG' | null): store.PosRecord['baseKind'] {
-  if (base !== 'USDG') return 'weth';
-  return (cc.bases.find((b) => isStableBase(b.kind))?.kind ?? 'usdg') as store.PosRecord['baseKind'];
+/** The BaseKind for a v4 position. 'USDG' in the v4 module means "the chain's stablecoin". */
+function v4Kind(base: 'ETH' | 'USDG' | null): BaseKind {
+  return base === 'USDG' ? 'usdt' : 'weth';
 }
 
 async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain()): Promise<{ text: string; extra: Record<string, unknown> }> {
@@ -1251,13 +1235,13 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
     const f = Number(ethers.formatUnits(p.feesBaseWei, fd));
     const ent = tracked0 ? Number(ethers.formatUnits(BigInt(tracked0.entryBaseWei), fd)) : 0;
     const pct = ent > 0 ? ` (+${((f / ent) * 100).toFixed(1)}% of capital)` : '';
-    feesLabel = `${f.toFixed(fd >= 18 ? 5 : 2)} ${p.base ?? ''}${pct}`;
+    feesLabel = `${f.toFixed(p.base === 'USDG' ? 2 : 5)} ${v4BaseSymbol(cc, p.base)}${pct}`;
   }
   if (p.valueBaseWei !== null && p.base === 'ETH') {
     const eth = Number(ethers.formatEther(p.valueBaseWei + (p.feesBaseWei ?? 0n)));
-    valueLabel = ethUsdV4 !== null ? `${msg.usdPlain(eth * ethUsdV4)}  (${eth.toFixed(5)} ETH)` : `${eth.toFixed(5)} ETH`;
+    valueLabel = ethUsdV4 !== null ? `${msg.usdPlain(eth * ethUsdV4)}  (${eth.toFixed(5)} ${cc.nativeSymbol})` : `${eth.toFixed(5)} ${cc.nativeSymbol}`;
   } else if (p.valueBaseWei !== null && p.base === 'USDG') {
-    valueLabel = `${Number(ethers.formatUnits(p.valueBaseWei + (p.feesBaseWei ?? 0n), 6)).toFixed(2)} USDG`;
+    valueLabel = `${Number(ethers.formatUnits(p.valueBaseWei + (p.feesBaseWei ?? 0n), dec)).toFixed(2)} ${v4BaseSymbol(cc, p.base)}`;
   }
   const tracked = tracked0;
   // Range % is PINNED to the ENTRY tick when one is stored, so the number stays still
@@ -1303,7 +1287,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
       pnlText =
         p.base === 'ETH' && ethUsdV4 !== null
           ? `${msg.usdSigned(pnlF * ethUsdV4)} (${msg.fmtPct(pct)})`
-          : `${pnlF >= 0 ? '+' : ''}${pnlF.toFixed(dec >= 18 ? 5 : 2)} ${p.base} (${msg.fmtPct(pct)})`;
+          : `${pnlF >= 0 ? '+' : ''}${pnlF.toFixed(p.base === 'USDG' ? 2 : 5)} ${v4BaseSymbol(cc, p.base)} (${msg.fmtPct(pct)})`;
     }
   }
   // Dying-pool guard: compare the token price according to THIS pool's slot0 with the
@@ -1320,12 +1304,9 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
   let mcMarket: number | null = null;
   {
     const isEth = (a: string) => a === ethers.ZeroAddress || a.toLowerCase() === cc.wethAddress.toLowerCase();
-    // The chain's stable, whichever it is: USDG on Robinhood, USDT on BSC. Reading
-    // cc.usdgAddress alone made a BSC v4 position look as though it had no base side, so
-    // the token was mis-picked and its market cap came back null.
     const stB = stableOf(cc);
-    const isUsdg = (a: string) => !!stB && a.toLowerCase() === stB.addr.toLowerCase();
-    const tokenAddr = [p.poolKey.currency0, p.poolKey.currency1].find((a) => !isEth(a) && !isUsdg(a));
+    const isStable = (a: string) => !!stB && a.toLowerCase() === stB.addr.toLowerCase();
+    const tokenAddr = [p.poolKey.currency0, p.poolKey.currency1].find((a) => !isEth(a) && !isStable(a));
     const mcNow = tokenAddr ? await explore.tokenMarketCap(cc, tokenAddr).catch(() => null) : null;
     mcMarket = mcNow;
     // RECOVER a missing entry market cap, exactly rather than by guessing.
@@ -1366,7 +1347,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
     }
   }
   // Dying-pool guard: compare the pool's mcap (the one the card uses) with the market's.
-  // Replaces the old check, which only ran for ETH pairs — USDG pairs used to pass with
+  // Replaces the old check, which only ran for native pairs — stablecoin pairs used to pass with
   // no inspection at all.
   if (mcPool !== null && mcMarket !== null && mcPool > 0 && mcMarket > 0) {
     const ratio = mcPool / mcMarket;
@@ -1489,7 +1470,7 @@ async function buildV4Card(p: V4Position, ethUsdV4: number | null, cc = getChain
         same(x.poolKey.hooks, p.poolKey.hooks),
     );
     if (!hit) {
-      // The Uniswap index carries v4 on Robinhood only partially, so a live pool can be
+      // The Uniswap index carries v4 only partially, so a live pool can be
       // missing from it entirely. DexScreener keys its v4 pairs by pool id, which is an
       // exact match -- without this the card read "TVL: —" on a pool holding real money.
       const dex = await explore.poolStatsV4Dex(cc, tokenAddr, poolIdV4(p.poolKey)).catch(() => null);
@@ -1599,15 +1580,13 @@ function aprLabel(pct: number | null | undefined): string {
 }
 
 /**
- * A deposit, written the way the owner reads it: '$1.00 USDG' on a stable base, '0.0500
- * WETH' on a volatile one. The dollar sign is only honest where the unit really is a
- * dollar -- putting it in front of an ETH figure would state a price nobody quoted.
+ * A deposit, written the way the owner reads it: '$1.00 USDT' on a stable base, '0.0500
+ * BNB' on a volatile one. The dollar sign is only honest where the unit really is a
+ * dollar -- putting it in front of a BNB figure would state a price nobody quoted.
  */
 function investedLabel(amount: number, symbol: string, stable: boolean): string {
   // Precision follows what the number MEANS, not how many decimals its token happens to
-  // carry. Keying on the token made the same dollar figure read "$197.30" on Robinhood
-  // (USDG, 6 dec) and "$398.7457" on BSC (USDT, 18 dec) -- the same card, two formats,
-  // for no reason the owner can see. Dollars get 2 places; a volatile base keeps 4.
+  // carry: USDT has 18 on BSC, and "$398.7457" says nothing "$398.75" does not. Dollars get 2 places; a volatile base keeps 4.
   const n = amount.toFixed(stable ? 2 : 4);
   return stable ? `$${n} ${symbol}` : `${n} ${symbol}`;
 }
@@ -1645,7 +1624,7 @@ type PosRow = {
   inRange: boolean;
   protocol?: string | null; // 'V3' | 'V4', printed in the row header
   chain?: string | null;    // the chain label, since a list can span chains
-  wethEq: number; // the WETH equivalent for the invested total (USDG converts through ethUsd)
+  wethEq: number; // the WETH equivalent for the invested total (USDT converts through the BNB price)
   strategy?: string | null;
   baseSymbol?: string | null; // the asset deposited; the side label follows it rather than a hard-coded 'ETH'
   rangeLabel?: string | null;
@@ -1683,9 +1662,9 @@ function collapseLadderRows(rows: PosRow[]): void {
     const pct = legs.reduce((s, r) => s + (r.pnlPct ?? 0) * wOf(r), 0) / wsum;
     // The badge is its OWN field, never glued into the pair string. Appended to `pair` it
     // went through posPair(), which splits on '/' and rebuilds TOKEN/BASE: whether the
-    // badge survived depended on which side the token sorted to. On BSC (token second) it
-    // came out inside the name as "天才  ◣×3/USDT"; on Robinhood (token first) it was
-    // dropped silently and the ladder looked like a single position.
+    // badge survived depended on which side the token sorted to. Token second, it
+    // came out inside the name as "天才  ◣×3/USDT"; token first, it was dropped silently
+    // and the ladder looked like a single position.
     base.legCount = legs.length;
     base.investNum = sumInvest;
     base.investLabel = investedLabel(sumInvest, base.investUnit ?? '', !!base.investStable).trim();
@@ -1904,9 +1883,7 @@ async function cmdPositions(ctx: any, edit = false) {
   // v4 from EVERY chain that supports it, not just the active one.
   //
   // The v3 side has been cross-chain from the start (`store.active()` + `ctxOf(rec)`), but
-  // v4 only ever read `cc` — the default chain. So three BSC v4 positions, recorded
-  // perfectly well in v4store, never appeared in /positions while the active chain was
-  // Robinhood: not lost, just never asked about.
+  // v4 only ever read `cc` — the default chain.
   const v4 = (
     await Promise.all(
       Object.values(CHAINS)
@@ -2028,8 +2005,7 @@ async function cmdPositions(ctx: any, edit = false) {
 
   const rows: PosRow[] = v3rows.filter((r): r is PosRow => r !== null).concat(solRows);
 
-  // Each chain's native price, read once. Using the active chain's price for all of them
-  // once inflated HyperEVM LP value 30-fold (see the same note in /pnl).
+  // Each chain's native price, read once.
   const usdPerChain = new Map<string, number | null>();
   for (const { cc: pcc } of v4)
     if (!usdPerChain.has(pcc.key))
@@ -2056,7 +2032,7 @@ async function cmdPositions(ctx: any, edit = false) {
         } else {
           const pnlF = curF - entF;
           pnlPct = (pnlF / entF) * 100;
-          pnlUsd = p.base === 'ETH' ? (ethUsd !== null ? pnlF * ethUsd : null) : pnlF; // USDG ≈ $1
+          pnlUsd = p.base === 'ETH' ? (ethUsd !== null ? pnlF * ethUsd : null) : pnlF; // USDT ≈ $1
         }
       }
     }
@@ -2113,7 +2089,7 @@ async function cmdPositions(ctx: any, edit = false) {
 
   collapseLadderRows(rows);
   const totalWethEq = rows.reduce((s, r) => s + r.wethEq, 0);
-  // Adding ETH to BNB and labelling it "WETH" produces a fictional number. The total is
+  // Adding SOL to BNB under one label produces a fictional number. The total is
   // only shown when EVERY position shares the same native denomination; when they are
   // mixed the total row is hidden (per-position figures stay correct).
   const units = new Set(rows.map((r) => r.natSym).filter(Boolean));
@@ -2126,10 +2102,9 @@ async function cmdPositions(ctx: any, edit = false) {
     totalInvestLabel: totalUnit ? `≈ ${totalWethEq.toFixed(4)} ${totalUnit}` : null,
     totalPnlUsd,
     outOfRange: rows.filter((r) => !r.inRange).length,
-    listDegraded: v4Supported(cc) && v4ListDegraded(),
     totalFeesLabel: (() => {
       // Fees can only be totalled when every position uses the same base. Today that is a
-      // single base (WETH), but keep the guard anyway: skip when there is no data.
+      // single base, but keep the guard anyway: skip when there is no data.
       if (!totalUnit) return null;
       const vals = rows.map((r) => r.feesBase).filter((v): v is number => typeof v === 'number');
       return vals.length ? `≈ ${vals.reduce((a, b) => a + b, 0).toFixed(5)} ${totalUnit}` : null;
@@ -2200,9 +2175,7 @@ bot.action(/^pos_detail_(\d+)$/, async (ctx) => {
     }
   }
   try {
-    // EVERY v4-capable chain, not just the default one. This looked only at getChain(),
-    // so tapping Details on a BSC v4 position while pointed at Robinhood answered
-    // "position not found" for a position sitting right there in the list above.
+    // EVERY v4-capable chain.
     let found: { cc: ReturnType<typeof getChain>; p: V4Position } | undefined;
     for (const c of Object.values(CHAINS).filter((x) => v4Supported(x))) {
       const hit = (await listPositionsV4(c).catch(() => [])).find((x) => x.tokenId === id);
@@ -2285,7 +2258,7 @@ bot.action(/^back:card:(\d+)$/, async (ctx) => {
 
 // ---------- Phase 3: writes (the step-by-step /add wizard) ----------
 
-/** Pool picker keyboard: pair (WETH/USDG) · fee · depth. The callback carries the base. */
+/** Pool picker keyboard: pair (WBNB/USDT) · fee · depth. The callback carries the base. */
 const POOL_PICK_MAX = 3; // the top 3 by depth score (see poolSize); the rest are not offered
 
 // A pool's tickSpacing: direct on v4; mapped from the standard fee tier on v3.
@@ -2388,8 +2361,8 @@ async function discoverAllPoolsFallback(token: string, cc: ChainCtx): Promise<ex
   ]);
   const mapped: explore.TokenPool[] = raw.map((p) => {
     const amt = Number(ethers.formatUnits(p.baseReserve, p.baseDecimals));
-    // isStableBase, NOT `=== 'usdg'`: a stable reserve IS its dollar value, while a native
-    // one has to be priced. Testing for USDG by name valued BSC's USDT reserves at the BNB
+    // isStableBase: a stable reserve IS its dollar value, while a native
+    // one has to be priced. Testing for one stablecoin by name once valued BSC's USDT reserves at the BNB
     // price -- a $1,000 pool reading as $600,000 in the discovery fallback's ranking.
     const tvlUsd = isStableBase(p.base) ? amt : eu !== null ? amt * eu : amt;
     return { protocol: 'v3', base: p.base, baseSymbol: p.baseSymbol, otherSymbol, fee: p.fee, tvlUsd };
@@ -2423,7 +2396,7 @@ async function renderRangeStep(ctx: any, flow: AddFlow, edit: boolean) {
 }
 
 /** Step 3/4 — pick the ETH amount. */
-/** The base asset chosen in the wizard (weth/usdg/usdt). */
+/** The base asset chosen in the wizard (weth/usdt). */
 const wizardBase = (flow: AddFlow): BaseAsset => baseOf(getChain(flow.chain), flow.base ?? 'weth');
 /** The wizard's ctx is the CHOSEN pool's chain and venue (Uniswap v3 on BSC has its own factory). */
 const wizardCtx = (flow: AddFlow): ChainCtx => venueCtx(getChain(flow.chain), flow.selected?.venue);
@@ -2432,7 +2405,7 @@ const wizardCtx = (flow: AddFlow): ChainCtx => venueCtx(getChain(flow.chain), fl
 function amountCtx(flow: AddFlow) {
   const base = wizardBase(flow);
   const stable = isStableBase(base.kind);
-  // Each denomination has its own limit: ETH/BNB use MAX_ETH_PER_TX, USDT/USDG use
+  // Each denomination has its own limit: BNB uses MAX_ETH_PER_TX, USDT uses
   // MAX_STABLE_PER_TX (a dollar figure, and not interchangeable).
   const cap = stable ? maxStable : maxEth;
   return {
@@ -2492,19 +2465,9 @@ async function rawBalanceFor(flow: AddFlow): Promise<bigint> {
 async function usableFor(flow: AddFlow): Promise<bigint> {
   const raw = await rawBalanceFor(flow);
   const cc = wizardCtx(flow);
-  // Gas comes out of the base itself in two cases: a wrappable native, and a chain whose
-  // GAS TOKEN IS the stablecoin. On Arc the deposit asset and the fee asset are the same
-  // USDC, so depositing the whole balance leaves nothing to pay the mint with -- the batch
-  // reverted with STF (16 Sep 2026) before the ceiling even had a say.
-  const base = wizardBase(flow);
-  const paysOwnGas = base.wrappable || !cc.hasWethBase;
-  if (!paysOwnGas) return raw;
-  // gasBuffer speaks in the NATIVE unit, which is 18 decimals. The balance here is the
-  // BASE's, and on Arc that is 6-decimal USDC: subtracting one from the other made the
-  // whole balance vanish and the amount step refused a 400 USDC deposit as "above the 0
-  // USDC limit" (16 Sep 2026).
-  const buf18 = await gasBuffer(cc);
-  const buf = base.decimals >= 18 ? buf18 : buf18 / 10n ** BigInt(18 - base.decimals);
+  // Gas comes out of the deposit only when the deposit is the native coin itself.
+  if (!wizardBase(flow).wrappable) return raw;
+  const buf = await gasBuffer(cc);
   return raw > buf ? raw - buf : 0n;
 }
 
@@ -2679,7 +2642,7 @@ function rangePctToSpacings(pct: number, tickSpacing: number): number {
   return Math.max(1, Math.ceil(widthTicks / tickSpacing));
 }
 
-/** A v4 base amount in wei, at the base's own decimals (ETH 18, USDG 6). */
+/** A v4 base amount in wei, at the base's own decimals (never a hard-coded 18). */
 const v4AmountWei = (flow: AddFlow): bigint =>
   ethers.parseUnits(flow.ethAmount!, wizardBase(flow).decimals);
 
@@ -2761,15 +2724,10 @@ async function continueAddlp(
     prog,
     msg.msgProgress(pre ? 'finding pools…' : `auditing token & finding pools on ${cc.label}…`),
   );
-  const [screened, found, krystalFound, onchainFound, geckoFound] = await Promise.allSettled([
+  const [screened, found, krystalFound, geckoFound] = await Promise.allSettled([
     pre ? Promise.resolve(null) : screenToken(token, cc),
     explore.poolsForToken(cc, token),
     krystal.krystalPools(cc, token),
-    // Third source, read from the chain itself. Both indexers can be blind at the
-    // same time — $RSTR was live with $86k of liquidity while each returned zero —
-    // and from the outside that gap is indistinguishable from a token having no
-    // pools at all.
-    onchainV4Pools(cc, token),
     // GeckoTerminal: the most complete index (23 Sep 2026: every $GPU v4 pool, where
     // Krystal's list named 4 of ~17). Its v4 pools carry a poolKey verified by keccak.
     geckoPools(cc, token),
@@ -2818,9 +2776,6 @@ async function continueAddlp(
   const kPools = [...gkPools, ...krPools.filter((p) => !gkSeen.has(gkIdKey(p)))];
   if (krystalFound.status === 'rejected')
     console.log('[krystal] failed:', String(krystalFound.reason).slice(0, 120));
-  const oPools = onchainFound.status === 'fulfilled' ? onchainFound.value : [];
-  if (onchainFound.status === 'rejected')
-    console.log('[onchain] failed:', String(onchainFound.reason).slice(0, 120));
   const poolIdOf = (p: explore.TokenPool): string | null =>
     p.poolKey
       ? ethers.keccak256(
@@ -2840,7 +2795,7 @@ async function continueAddlp(
   // Gateway: v3 is still filtered to standard fee tiers, while a v4 poolKey is validated
   // and resolved on-chain (currency order and native-ETH handling are often wrong). Pools
   // already present from Krystal (by poolId) are dropped here to avoid duplicates. There
-  // is NO fee cap any more: genuine Robinhood pools tend to carry high fees (5%+), and
+  // is NO fee cap any more: genuine memecoin pools can carry high fees (5%+), and
   // what separates a real pool from a trap is TVL and liquidity, not the fee.
   const gwFixed = (
     await Promise.all(
@@ -2860,17 +2815,8 @@ async function continueAddlp(
     )
   ).filter((p): p is explore.TokenPool => p !== null);
 
-  // On-chain last: it only contributes pools the two indexers never named. Its
-  // poolKey is already re-hashed against the poolId it came from, so it needs no
-  // further resolution — the same guarantee Krystal's path carries.
-  const adaIds = new Set([...kIds, ...(gwFixed.map(poolIdOf).filter(Boolean) as string[])]);
-  const oFixed = oPools.filter((p) => {
-    const id = poolIdOf(p);
-    return id !== null && !adaIds.has(id);
-  });
-
-  // Krystal first (correct TVL and a verified poolKey), then the gateway, then chain.
-  let pools = [...kPools, ...gwFixed, ...oFixed];
+  // Krystal first (correct TVL and a verified poolKey), then the gateway.
+  let pools = [...kPools, ...gwFixed];
   // Drop DYING v4 ETH pools: the gateway's TVL is often zero or wrong for v4, and a pool
   // with ~$0 liquidity has a price stuck far from the market, so a deposit vanishes
   // straight into a fake price (exactly the PEPE case in a $25 pool). Filter on on-chain
@@ -2884,7 +2830,7 @@ async function continueAddlp(
           const h = await poolHealthV4(cc, p.poolKey).catch(() => null);
           // Zero ACTIVE liquidity means a dead pool (the gateway's TVL often lies: BULL
           // at fee 30000 read "TVL $173" with activeLiq 0). Minting there gives
-          // 'liquidity 0' or traps the funds. Drop it whatever the base (ETH and USDG alike).
+          // 'liquidity 0' or traps the funds. Drop it whatever the base (BNB and USDT alike).
           if (!h || h.liquidity === 0n) return null;
           // A pool that has never accrued fee growth DESPITE real volume pays its
           // LPs nothing: the hook takes the swap fee and routes it away. Providing
@@ -2906,8 +2852,8 @@ async function continueAddlp(
       )
     ).filter((p): p is explore.TokenPool => p !== null);
   }
-  // SINGLE-SIDE guarantee: only pools whose base this chain genuinely supports (ETH/USDG
-  // on Robinhood, BNB/USDT on BSC). The base arrives from three different sources, so this
+  // SINGLE-SIDE guarantee: only pools whose base this chain genuinely supports (BNB/USDT
+  // on BSC). The base arrives from three different sources, so this
   // is the last guard ensuring every pool offered can actually be opened one-sided.
   const okBase = new Set(cc.bases.map((b) => b.kind));
   pools = pools.filter((p) => okBase.has(p.base));
@@ -2929,7 +2875,7 @@ async function continueAddlp(
   // The TOP 3 by TVL+volume (rankPoolsForFill) is enough, across every source on this chain.
   pools = rankPoolsForFill(pools).slice(0, POOL_PICK_MAX);
   console.log(
-    `[add] ${token} ${cc.key}: krystal=${kPools.length} gateway=${gwPools.length} onchain=${oFixed.length} → top${pools.length}` +
+    `[add] ${token} ${cc.key}: krystal=${kPools.length} gateway=${gwPools.length} → top${pools.length}` +
       ` | ${pools.map((p) => `${p.baseSymbol}/${p.otherSymbol} ${p.protocol} fee${p.fee} $${Math.round(p.tvlUsd)}+v${Math.round(p.vol24hUsd ?? 0)}`).join(' , ')}`,
   );
 
@@ -3039,8 +2985,8 @@ bot.action(/^pick:(\d+)$/, async (ctx) => {
   if (!flow) return ctx.answerCbQuery('Expired. Start again with /add_lp.');
   const sel = flow.pools[Number(ctx.match[1])];
   if (!sel) return ctx.answerCbQuery('Invalid choice. Start again with /add_lp.');
-  // v4: supports a native-ETH base and USDG. Wrapped WETH (not native) is skipped — the
-  // wallet holds native ETH rather than WETH, so it could not fund it.
+  // v4: supports a native-BNB base and USDT. Wrapped WBNB is skipped — the wallet holds
+  // native BNB, so it could not fund it.
   if (sel.protocol === 'v4') {
     const pk = sel.poolKey!;
     const baseCur = sel.baseIsCurrency0 ? pk.currency0 : pk.currency1;
@@ -3229,7 +3175,7 @@ async function execAdd(ctx: any) {
       const legs = await planLadderV4(cc, pk, selected.baseIsCurrency0!, ethers.parseUnits(ethAmount, base.decimals), flow.rangePct, flow.legs!, 'bidask', flow.limitTick);
       await ensureGasForLegs(cc, legs.length, base.wrappable ? legs.reduce((s, l) => s + l.baseAmountWei, 0n) : 0n);
       await ctx.editMessageText(msg.msgProgress(`opening ${legs.length}-leg v4 ladder (1 atomic tx)…`), html);
-      // isStableBase, NOT `=== 'usdg'`: on BSC the stable base is USDT, so the old test
+      // isStableBase: on BSC the stable base is USDT, so the old test
       // stamped a stablecoin position with the NATIVE price. The card then valued 300
       // USDT of capital at 300 x $775 and reported -99.9% on an untouched position.
       const entryEthUsd = isStableBase(selected.base) ? 1 : ((await getEthUsd(cc.wethAddress, cc).catch(() => null)) ?? undefined);
@@ -3318,7 +3264,7 @@ async function execAdd(ctx: any) {
       await ctx.editMessageText(msg.msgOpeningLp(), html);
       const cc = getChain(chain);
       const pk = selected.poolKey!;
-      const base = baseOf(cc, selected.base); // 'weth'→ETH-native / 'usdg'→USDG
+      const base = baseOf(cc, selected.base); // 'weth' means the native coin here
       const amountWei = ethers.parseUnits(ethAmount, base.decimals);
       const widthSpacings = rangePctToSpacings(rangePct, pk.tickSpacing);
       // The probe is the v4 position NFT count (see retryOnce): a landed mint means no retry.
@@ -3660,7 +3606,7 @@ type TSwapFlow = {
 const tswapFlows = new Map<number, TSwapFlow>();
 const tswapInFlight = new Set<number>();
 
-/** Chains that support token swaps (they have a router and quoter) — currently Robinhood only. */
+/** Chains that support token swaps (they have a router and quoter). */
 const swapTokenChains = (): ChainCtx[] =>
   Object.values(CHAINS);
 
@@ -3763,8 +3709,7 @@ async function buySafetyStep(ctx: any, flow: TSwapFlow, prog: { message_id: numb
   return edit ? ctx.editMessageText(text, extra) : ctx.reply(text, extra);
 }
 
-// Step 3: pick the paying asset (ETH/USDG). On a stable chain it auto-selects USDT and
-// goes straight to size.
+// Step 3: pick the paying asset (BNB/USDT).
 function buyBaseStep(ctx: any, flow: TSwapFlow, edit: boolean) {
   const cc = CHAINS[flow.chainKey]!;
   // Buying USDT with USDT is not a choice, so drop it from the paying-asset list.
@@ -3845,7 +3790,7 @@ async function buySizeStep(ctx: any, flow: TSwapFlow, edit: boolean) {
 /** Live LP positions (v3 + v4) for a CA on a given chain. */
 async function lpForToken(ca: string, cc: ChainCtx): Promise<{ v3: store.PosRecord[]; v4: string[] }> {
   const low = ca.toLowerCase();
-  const v3 = store.active().filter((r) => (r.chain ?? 'robinhood') === cc.key && r.ca?.toLowerCase() === low);
+  const v3 = store.active().filter((r) => chainOf(r) === cc.key && r.ca?.toLowerCase() === low);
   // v4store keeps currency0/currency1, NOT the ca, so match against both.
   const v4 = v4store
     .allV4()
@@ -3925,7 +3870,7 @@ async function renderTokenHub(
   ];
   const text = msg.msgSolToken({
     symbol: sym,
-    // GMGN writes a venue suffix into some names ("GameStop • Robinhood Token"), which
+    // GMGN writes a venue suffix into some names ("GameStop • Tokenized Stock"), which
     // doubled up against the chain label that follows. Only the name before it is kept.
     name: (st?.name ?? sc?.name ?? sym).split(' • ')[0].trim(),
     ca,
@@ -3966,11 +3911,11 @@ async function renderTokenHub(
   if (swappable && bal > 0n) rowTok.push(Markup.button.callback('📉 Sell Token', `ca:sell:${ca}`));
   // Quick buy, paid in the chain's native coin: four fixed amounts and four shares of the
   // spendable balance. Short callbacks; the hub in memory says which token and chain.
-  const quickUnit = cc.hasWethBase ? cc.nativeSymbol : (basesFor(cc)[0]?.symbol ?? cc.nativeSymbol);
+  const quickUnit = cc.nativeSymbol;
   const quick = swappable
     ? [
-        buyAmountPresets(scopeOfBase(!cc.hasWethBase)).map((a) => Markup.button.callback(`🛒 ${a} ${quickUnit}`, `qba:${a}`)),
-        pctPresets.get(pctPresets.scoped('buy', scopeOfBase(!cc.hasWethBase))).slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qbp:${p}`)),
+        buyAmountPresets(scopeOfBase(false)).map((a) => Markup.button.callback(`🛒 ${a} ${quickUnit}`, `qba:${a}`)),
+        pctPresets.get(pctPresets.scoped('buy', scopeOfBase(false))).slice(0, 4).map((p) => Markup.button.callback(`🛒 ${p}%`, `qbp:${p}`)),
       ]
     : [];
 
@@ -4951,7 +4896,7 @@ async function cmdBuy(ctx: any) {
   resetFlows(ctx.from.id);
   const ca = ((ctx.message?.text as string) || '').trim().split(/\s+/)[1];
   if (!ca) {
-    tswapFlows.set(ctx.from.id, { chainKey: 'robinhood', buy: true, awaitingCA: true, startedAt: Date.now() });
+    tswapFlows.set(ctx.from.id, { chainKey: DEFAULT_CHAIN, buy: true, awaitingCA: true, startedAt: Date.now() });
     return buyAskCA(ctx, false);
   }
   const prog = await ctx.reply(msg.msgProgress('detecting chain…'), html);
@@ -4976,7 +4921,7 @@ bot.action('buy:go', async (ctx) => {
   await buyBaseStep(ctx, flow, true);
 });
 
-bot.action(/^buybase:(weth|usdg|usdt)$/, async (ctx) => {
+bot.action(/^buybase:(weth|usdt)$/, async (ctx) => {
   const flow = tswapFlows.get(ctx.from!.id);
   if (!flow?.token) return ctx.answerCbQuery('Expired. Start again with /buy.');
   flow.base = baseOf(CHAINS[flow.chainKey]!, ctx.match[1] as BaseKind);
@@ -5135,7 +5080,7 @@ bot.action('buyback:size', async (ctx) => {
 // chain picker when there is only one base.
 // ── /sell = the holdings-first flow ──────────────────────────────────────────
 // /sell: list the tokens held, pick one, pick a percentage or amount, preview, confirm,
-//   result. The receiving base is chosen AUTOMATICALLY, by best USD value: ETH vs USDG/USDT.
+//   result. The receiving base is chosen AUTOMATICALLY, by best USD value: BNB vs USDT.
 type SellHolding = {
   ca: string;
   symbol: string;
@@ -5146,23 +5091,10 @@ type SellHolding = {
   chainKey?: string; // the chain the token is held on, used by the sell execution path
 };
 
-async function bsFetch(url: string): Promise<any | null> {
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
-    const r = await fetch(url, { headers: EXPLORER_HEADERS, signal: ctrl.signal });
-    clearTimeout(timer);
-    return r.ok ? await r.json() : null;
-  } catch {
-    return null;
-  }
-}
-
-// ERC20 tokens (not bases) with a balance above zero. Blockscout first, on-chain fallback.
 /**
  * Every ERC-20 the WALLET holds, straight from the node.
  *
- * Alchemy answers `alchemy_getTokenBalances` on Robinhood, BSC, Base and Arc; a node that
+ * Alchemy answers `alchemy_getTokenBalances` on BSC; a node that
  * does not know the method just errors, and the caller falls back to the journal. This is
  * the only source that can see a token the bot never touched.
  */
@@ -5193,47 +5125,15 @@ async function walletErc20s(cc: ChainCtx): Promise<Map<string, bigint>> {
 
 async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
   // Only wrapped-native is skipped (that is /unwrap's job, not a swap).
-  // The stablecoin bases (USDT/USDG) are DELIBERATELY included: turning them back into
+  // The stablecoin bases are DELIBERATELY included: turning them back into
   // native is a reasonable thing to ask, and without it USDT on BSC has no way out.
   const skip = new Set<string>([cc.wethAddress.toLowerCase()]);
   // Tokens we have TOUCHED before (bought or LP'd) count as legitimate even without a market price.
   const known = new Set<string>();
-  for (const t of journal.recentTokens(80)) if (t.ca) known.add(t.ca.toLowerCase());
+  for (const t of journal.recentTokens(80)) if (t.ca && chainOf(t) === cc.key) known.add(t.ca.toLowerCase());
   for (const p of store.active()) if (p.ca) known.add(p.ca.toLowerCase());
   const out: SellHolding[] = [];
-  if (cc.blockscout) {
-    const data = await bsFetch(`${cc.blockscout}/addresses/${cc.wallet.address}/token-balances`);
-    for (const it of Array.isArray(data) ? data : []) {
-      const tk = it?.token;
-      const ca = tk?.address_hash || tk?.address;
-      if (!tk || !ca || (tk.type && tk.type !== 'ERC-20')) continue;
-      const cal = String(ca).toLowerCase();
-      if (skip.has(cal)) continue;
-      let balWei: bigint;
-      try { balWei = BigInt(it.value ?? '0'); } catch { continue; }
-      if (balWei <= 0n) continue;
-      const rate = Number(tk.exchange_rate ?? 0);
-      // Airdrop spam guard: only tokens with VALUE (an exchange_rate) or ones we have traded.
-      if (!(rate > 0) && !known.has(cal)) continue;
-      // Blockscout sometimes leaves decimals empty, and guessing 18 gets the sell amount wrong.
-      let dec: number;
-      if (tk.decimals != null) dec = Number(tk.decimals);
-      else {
-        const d = await new ethers.Contract(ca, ERC20_ABI, cc.provider)
-          .decimals()
-          .catch(() => null);
-        if (d === null) continue; // it cannot be confirmed, so do not offer it for sale
-        dec = Number(d);
-      }
-      const amountNum = Number(ethers.formatUnits(balWei, dec));
-      out.push({ ca: ethers.getAddress(ca), symbol: String(tk.symbol || '?'), dec, balWei, amountNum, usd: rate ? amountNum * rate : null });
-    }
-    await addStableBases(cc, out);
-    await addNativeHolding(cc, out);
-    out.sort((a, b) => (b.usd ?? 0) - (a.usd ?? 0));
-    return out.filter(sellable).slice(0, SELL_HOLDINGS_CAP);
-  }
-  // No Blockscout on this chain (BSC, Base, HyperEVM, Arc). Candidates come from the WALLET
+  // Candidates come from the WALLET
   // ITSELF where the RPC can enumerate them -- Alchemy answers alchemy_getTokenBalances --
   // and from the journal plus live positions everywhere else.
   //
@@ -5241,7 +5141,7 @@ async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
   // appeared: /swap could only offer what the journal already knew about, which is why a
   // meme held on BSC had no way out.
   const cand = new Map<string, string>();
-  for (const t of journal.recentTokens(40)) if (t.ca) cand.set(t.ca.toLowerCase(), t.symbol);
+  for (const t of journal.recentTokens(40)) if (t.ca && chainOf(t) === cc.key) cand.set(t.ca.toLowerCase(), t.symbol);
   for (const p of store.active()) if (p.ca) cand.set(p.ca.toLowerCase(), p.symbol);
   const scanned = await walletErc20s(cc).catch(() => new Map<string, bigint>());
   for (const ca of scanned.keys()) if (!cand.has(ca)) cand.set(ca, '?');
@@ -5284,13 +5184,12 @@ async function sellHoldings(cc: ChainCtx): Promise<SellHolding[]> {
 const NATIVE_SELL_RESERVE = ethers.parseEther('0.0005');
 
 /**
- * The NATIVE balance (ETH/BNB) as a sell candidate into a stablecoin. It is recorded
+ * The NATIVE balance (BNB) as a sell candidate into a stablecoin. It is recorded
  * under the wrapped-native address: the execution path wraps as needed before swapping,
  * and the receiving side falls to the stablecoin automatically (the same base the sold
  * token is dropped for).
  */
 async function addNativeHolding(cc: ChainCtx, out: SellHolding[]): Promise<void> {
-  if (!cc.hasWethBase) return;
   if (!basesFor(cc).some((b) => isStableBase(b.kind))) return; // there is nothing to sell into
   try {
     const raw: bigint = await cc.provider.getBalance(cc.wallet.address);
@@ -5311,10 +5210,8 @@ async function addNativeHolding(cc: ChainCtx, out: SellHolding[]): Promise<void>
   }
 }
 
-/** This chain's stablecoin base balance (USDT/USDG) as a sell candidate. */
+/** This chain's stablecoin base balance (USDT) as a sell candidate. */
 async function addStableBases(cc: ChainCtx, out: SellHolding[]): Promise<void> {
-  // It needs a native counterpart: without one there is no sensible swap destination.
-  if (!cc.hasWethBase) return;
   for (const b of basesFor(cc)) {
     if (!isStableBase(b.kind)) continue;
     if (out.some((h) => h.ca.toLowerCase() === b.address.toLowerCase())) continue;
@@ -5358,7 +5255,7 @@ function sellAmountStep(ctx: any, flow: TSwapFlow, edit: boolean) {
   const back = flow.sellList ? 'sellback:list' : flow.fromHub ? 'hub:back' : 'cancel';
   // Four amounts worth that much of the chain's native coin, and four shares of the
   // holding (/settings -> Swap Token).
-  const nat = CHAINS[flow.chainKey]?.nativeSymbol ?? 'ETH';
+  const nat = CHAINS[flow.chainKey]?.nativeSymbol ?? getChain().nativeSymbol;
   const rows = [
     pctPresets.get('sellamt').slice(0, 4).map((a) => Markup.button.callback(`${a} ${nat}`, `sellamt:${a}`)),
     pctPresets.get('sell').slice(0, 4).map((p) => Markup.button.callback(`${p}%`, `sellpct:${p}`)),
@@ -5374,15 +5271,13 @@ function sellAmountStep(ctx: any, flow: TSwapFlow, edit: boolean) {
 }
 
 /**
- * The sell preview card. The payout is ALWAYS ETH, at the owner's request on 2 Aug 2026.
+ * The sell preview card. The payout is ALWAYS the native coin, at the owner's request on
+ * 2 Aug 2026: automatic selection between bases made /sell sometimes land in a stablecoin
+ * unasked, and mixed PnL across two denominations.
  *
- * There used to be automatic base selection here: ETH/USDG/USDT were compared by USD
- * value and the highest won. That made /sell sometimes land in a stablecoin unasked, and
- * mixed PnL across two denominations. Now there is no choice at all.
- *
- * A token whose liquidity is only in a USDG pool is still served: swapTokenToEthRobust
- * carries a 2-hop token->USDG->ETH route internally. So "always ETH" does not narrow what
- * can be sold, it only fixes where it ends up.
+ * A token whose liquidity is only in a USDT pool is still served: swapTokenToEthRobust
+ * carries a 2-hop token->USDT->BNB route internally. So this does not narrow what can be
+ * sold, it only fixes where it ends up.
  */
 async function sellPreview(ctx: any, flow: TSwapFlow, amountWei: bigint, amtLabel: string) {
   const cc = CHAINS[flow.chainKey]!;
@@ -5695,7 +5590,7 @@ async function gasPaid(cc: ChainCtx, hashes: string[]): Promise<string | null> {
     for (const rc of rcs) if (rc) wei += rc.gasUsed * (rc.gasPrice ?? 0n);
     if (wei === 0n) return null;
     const nat = Number(ethers.formatEther(wei));
-    const px = cc.hasWethBase ? await getEthUsd(cc.wethAddress, cc).catch(() => null) : 1;
+    const px = await getEthUsd(cc.wethAddress, cc).catch(() => null);
     const natLabel = `${Number(nat.toPrecision(3))} ${cc.nativeSymbol}`;
     return px ? `$${(nat * px).toFixed(nat * px < 0.01 ? 4 : 2)} (${natLabel})` : natLabel;
   } catch {
@@ -6347,7 +6242,7 @@ async function swapCost(
  * cycle). Safe to repeat: a zero balance sends no transaction at all.
  */
 async function recoverStrayWeth(cc: ChainCtx, why: string): Promise<void> {
-  if (config.safety.dryRun || !cc.hasWethBase) return;
+  if (config.safety.dryRun) return;
   const bal: bigint = await cc.weth.balanceOf(cc.wallet.address);
   if (bal === 0n) return;
   const tx = await cc.weth.withdraw(bal);
@@ -6459,7 +6354,7 @@ async function execTSwap(ctx: any) {
     }
     const attempt = async (): Promise<{ outLabel: string; route: string; outWei: bigint; txHashes: string[] }> => {
       if (buy) {
-        // base -> token. With an ETH base: wrap what is needed first (Uniswap wants WETH).
+        // base -> token. With a BNB base: wrap what is needed first (the router wants WBNB).
         if (base!.wrappable) {
           const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
           if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
@@ -6480,7 +6375,7 @@ async function execTSwap(ctx: any) {
       if (token!.toLowerCase() === cc.wethAddress.toLowerCase()) {
         const have: bigint = await cc.weth.balanceOf(cc.wallet.address);
         if (have < amountWei) await wrapWithGasReserve(cc, amountWei - have);
-        const r = await swapTokenToUsdgRobust(token!, amountWei, base!.address, cc, MAX_SLIP_PCT);
+        const r = await swapTokenToStableRobust(token!, amountWei, base!.address, cc, MAX_SLIP_PCT);
         return {
           outLabel: `${Number(ethers.formatUnits(r.outWei, base!.decimals)).toFixed(2)} ${base!.symbol}`,
           route: r.route,
@@ -6488,9 +6383,9 @@ async function execTSwap(ctx: any) {
           txHashes: r.txHashes,
         };
       }
-      // Selling an ordinary token ends in native ETH (owner's request, 2 Aug 2026).
-      // A token with only a USDG pool is still served, through the internal 2-hop route.
-      // swapTokenToEthRobust (token→USDG→ETH).
+      // Selling an ordinary token ends in the native coin (owner's request, 2 Aug 2026).
+      // A token with only a USDT pool is still served, through swapTokenToEthRobust's internal 2-hop
+      // route (token→USDT→BNB).
       const r = await swapTokenToEthRobust(token!, amountWei, cc, MAX_SLIP_PCT);
       return {
         outLabel: `${Number(ethers.formatEther(r.outEthWei)).toFixed(6)} ${cc.nativeSymbol}`,
@@ -6706,7 +6601,7 @@ async function closeGroup(ctx: any, groupId: string, legs: store.PosRecord[]) {
     }
     if (!p) throw new Error('All ladder legs already closed on-chain.');
     const base = detectBase(cc, p.token0, p.token1);
-    if (!base) throw new Error('This pool is not paired with WETH/USDG/USDT. Close manually at app.uniswap.org.');
+    if (!base) throw new Error('This pool is not paired with WBNB/USDT. Close it on the DEX it was opened on.');
     const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
     const otherC = new ethers.Contract(otherAddr, ERC20_ABI, cc.wallet);
     const baseC = base.wrappable ? cc.weth : new ethers.Contract(base.address, ERC20_ABI, cc.wallet);
@@ -6887,7 +6782,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
           symbol: `${r.sym0}/${r.sym1}`,
           ca: r.other,
           chain: cc.key,
-          baseKind: v4Kind(cc, r.base),
+          baseKind: v4Kind(r.base),
           openedAt: l.openedAt,
           initialWethWei: l.entryBaseWei || '0',
         },
@@ -6944,7 +6839,7 @@ async function closeGroupV4(ctx: any, groupId: string, legs: import('./v4store.j
       {
         tokenId: legs[0].tokenId,
         chain: cc.key,
-        baseKind: v4Kind(cc, r.base),
+        baseKind: v4Kind(r.base),
         symbol: `${r.sym0}/${r.sym1}`,
         initialWethWei: totalInit.toString(),
         openedAt: Math.min(...legs.map((l) => l.openedAt)),
@@ -6999,7 +6894,7 @@ async function execCloseV3(ctx: any) {
     // MUST be venue-aware: a position opened on Uniswap v3 on BSC has to be closed through
     // Uniswap's PositionManager. With getChain() alone it uses PancakeSwap's PM, and
     // positions(tokenId) points at SOMEONE ELSE'S position — detectBase fails and the close
-    // stops with "pool is not paired with WETH/USDG/USDT".
+    // stops with "pool is not paired with WBNB/USDT".
     const ccClose = closingRec ? ctxOf(closingRec) : getChain();
     const baseSym = isStableBase(closingRec?.baseKind ?? 'weth')
       ? baseSymbolOf(closingRec?.baseKind, ccClose)
@@ -7083,7 +6978,7 @@ async function stopAndCashOut(
   const base = detectBase(cc, p.token0, p.token1);
   if (!base) {
     throw new Error(
-      'This pool is not paired with WETH/USDG/USDT: the bot cannot cash out both sides. Close it manually at app.uniswap.org.',
+      'This pool is not paired with WBNB/USDT: the bot cannot cash out both sides. Close it on the DEX it was opened on.',
     );
   }
   const otherAddr = base.address.toLowerCase() === p.token0.toLowerCase() ? p.token1 : p.token0;
@@ -7132,7 +7027,8 @@ async function stopAndCashOut(
 
   let baseOutWei: bigint;
   if (base.wrappable) {
-    // 2. WETH: unwrap the ENTIRE balance, principal plus swap proceeds, into native ETH.
+    // 2. WBNB: unwrap the ENTIRE balance, principal plus swap proceeds, into native BNB.
+    const wrapped = base.symbol;
     const wethBal: bigint = await wethC.balanceOf(w.address).catch(() => 0n);
 
     // The position's proceeds are the WETH that ACCUMULATED during this close, measured
@@ -7146,7 +7042,7 @@ async function stopAndCashOut(
     const gainedWeth = wethBal > baseBefore ? wethBal - baseBefore : 0n;
     if (wethBal > gainedWeth) {
       notes.push(
-        `Note: ${msg.fmtEth(wethBal - gainedWeth)} WETH was already in the wallet before this close — ` +
+        `Note: ${msg.fmtEth(wethBal - gainedWeth)} ${wrapped} was already in the wallet before this close — ` +
           `unwrapped too, but not counted as this position's result.`,
       );
     }
@@ -7156,7 +7052,7 @@ async function stopAndCashOut(
         const tx = await wethC.withdraw(wethBal);
         const rc = await tx.wait();
         if (rc) txHashes.push(rc.hash);
-        notes.push(`Unwrap ${msg.fmtEth(wethBal)} WETH → ETH`);
+        notes.push(`Unwrap ${msg.fmtEth(wethBal)} ${wrapped} → ${cc.nativeSymbol}`);
       } catch (e) {
         // Do not trust an exception about what landed on chain. On 2 Aug 2026 an "Unwrap
         // failed" message appeared for a transaction that SUCCEEDED (block 25593905, status
@@ -7164,16 +7060,16 @@ async function stopAndCashOut(
         // twice over: the user is told to /unwrap when there is nothing to unwrap.
         const after: bigint = await wethC.balanceOf(w.address).catch(() => wethBal);
         if (after < wethBal) {
-          notes.push(`Unwrap ${msg.fmtEth(wethBal - after)} WETH → ETH (confirmed by balance)`);
+          notes.push(`Unwrap ${msg.fmtEth(wethBal - after)} ${wrapped} → ${cc.nativeSymbol} (confirmed by balance)`);
         } else {
           console.error(`[unwrap] failed during close #${tokenId}: ${(e as Error).message.slice(0, 160)}`);
-          notes.push('Unwrap failed: the WETH stays in your wallet (use /unwrap). Your result is unaffected.');
+          notes.push(`Unwrap failed: the ${wrapped} stays in your wallet (use /unwrap). Your result is unaffected.`);
         }
       }
     }
     baseOutWei = gainedWeth + sw.baseOut;
   } else {
-    // (2) USDG stays a stablecoin (never unwrapped). The net total is the balance increase.
+    // (2) USDT stays a stablecoin (never unwrapped). The net total is the balance increase.
     const baseAfter: bigint = await baseC.balanceOf(w.address).catch(() => baseBefore);
     baseOutWei = baseAfter > baseBefore ? baseAfter - baseBefore : sw.baseOut;
     // No "Received" note: the card adds that line itself, so it was printed twice.
@@ -7183,8 +7079,7 @@ async function stopAndCashOut(
     notes.push('⚠️ Some tokens are left over: the monitor will retry automatically.');
   }
 
-  // The unit follows the CHAIN rather than a hardcoded 'ETH': a close on BSC receives BNB
-  // and on HyperEVM receives HYPE. The "Received" line is the most trusted number on this
+  // The unit follows the CHAIN rather than a hardcoded symbol. The "Received" line is the most trusted number on this
   // card — a wrong unit means misreading the whole trade's result.
   const ethOut = base.wrappable
     ? `${msg.fmtEth(baseOutWei)} ${cc.nativeSymbol}`
@@ -7214,8 +7109,7 @@ async function stopAndCashOut(
  * The chain a v4 tokenId actually lives on.
  *
  * v4 ids are per-chain, so reaching for getChain() means asking the DEFAULT chain about
- * someone else's id — Robinhood's PositionManager answers NOT_MINTED for a BSC position
- * and the close reports a revert for a position that was never touched. The local record
+ * someone else's id. The local record
  * answers instantly; an untracked position is found by asking each v4 chain who owns it.
  */
 async function v4ChainOf(tokenId: string): Promise<ReturnType<typeof getChain> | undefined> {
@@ -7270,17 +7164,9 @@ async function execCloseV4(ctx: any) {
   const key = `v4:${tokenId}`;
   if (closeLocked(key)) return ctx.answerCbQuery('Processing…');
   closingInFlight.set(key, Date.now());
-  // The POSITION's chain, never the default one. With getChain() a BSC position was
-  // closed against Robinhood's PositionManager, which answers NOT_MINTED, reported as a
-  // failed close for a position that had not been touched at all.
-  //
-  // And NO fallback to the active chain. v4ChainOf already searched every v4 chain for a
-  // position this wallet owns; undefined is its answer that there is none, so falling back
-  // meant re-running the close against a DIFFERENT chain's token of the same number. On
-  // 17 Sep 2026 a stale card for an Arc ladder (#157580/#157581, closed an hour earlier)
-  // was tapped again and the close ran against Robinhood, where those ids belong to
-  // strangers. The ownership check stopped it -- but had that number been one of ours on
-  // the active chain, the bot would have closed an unrelated position instead.
+  // The POSITION's chain, with NO fallback to the default one. v4ChainOf already searched
+  // every v4 chain for a position this wallet owns; undefined is its answer that there is
+  // none, and falling back would run the close against a different token of the same number.
   const cc = await v4ChainOf(tokenId);
   if (!cc) {
     closingInFlight.delete(key);
@@ -7290,18 +7176,13 @@ async function execCloseV4(ctx: any) {
   const tracked = v4store.getV4(tokenId); // captured BEFORE removeV4
   // The base is read from the poolKey BEFORE the close (after the burn, pool info is gone).
   const trackedBase = await getPoolKeyV4(cc, tokenId)
-    .then((x) => v4Kind(cc, x.base))
+    .then((x) => v4Kind(x.base))
     .catch(() => 'weth' as const);
-  // The close's result is measured from the position's BASE balance delta. An ETH base uses
-  // the native balance; a USDG base uses the USDG token balance. `afterWei` used to be
-  // forced to null for anything non-ETH, so EVERY USDG-paired v4 close was recorded with no
-  // result: missing from /pnl and never producing a profit card. The best pools are often
-  // the USDG ones.
+  // The close's result is measured from the position's BASE balance delta: the native balance
+  // for a BNB base, the USDT token balance for a USDT base.
   const readBase = async (): Promise<bigint | null> => {
-    // ANY stable base, not just USDG. This used to test `trackedBase === 'usdg'`, so on BSC
-    // -- where the stable is USDT -- the delta was measured against the BNB balance, which
-    // does not move when USDT arrives. Every BSC v4 close then read "Received —", was
-    // journalled with no result, and produced no PnL card.
+    // A stable base must be read from its own token: the BNB balance does not move when USDT
+    // arrives, and the close would then be journalled with no result.
     if (trackedBase && isStableBase(trackedBase)) {
       const st = stableOf(cc);
       if (!st) return null;
@@ -7355,7 +7236,7 @@ async function execCloseV4(ctx: any) {
         // A precise ledger only becomes worthwhile if v4 turns into the main path.
         // The base measured must MATCH the close's base; otherwise the delta belongs to
         // another asset, and "unmeasured" beats a wrong number.
-        const sameBase = trackedBase === v4Kind(cc, r.base);
+        const sameBase = trackedBase === v4Kind(r.base);
         const measured =
           sameBase && beforeWei !== null && afterWei !== null && afterWei > beforeWei
             ? afterWei - beforeWei
@@ -7365,7 +7246,7 @@ async function execCloseV4(ctx: any) {
           symbol: `${r.sym0}/${r.sym1}`,
           ca: r.other,
           chain: cc.key,
-          baseKind: v4Kind(cc, r.base),
+          baseKind: v4Kind(r.base),
           openedAt: tracked?.openedAt ?? Date.now(),
           initialWethWei: tracked?.entryBaseWei ?? '0',
         };
@@ -7378,7 +7259,7 @@ async function execCloseV4(ctx: any) {
           cardOutWei = measured;
         }
       }
-      // A v4 base outside ETH/USDG has no balance reader, so its result is unmeasurable.
+      // A v4 base outside BNB/USDT has no balance reader, so its result is unmeasurable.
       // It is still JOURNALLED without a result ('untracked') — without this the position is
       // deleted from v4store and vanishes entirely from /pnl and /history, without a trace.
       else if (tracked) {
@@ -7388,7 +7269,7 @@ async function execCloseV4(ctx: any) {
             symbol: `${r.sym0}/${r.sym1}`,
             ca: r.other,
             chain: cc.key,
-            baseKind: v4Kind(cc, r.base),
+            baseKind: v4Kind(r.base),
             openedAt: tracked.openedAt,
             initialWethWei: tracked.entryBaseWei ?? '0',
           },
@@ -7609,11 +7490,11 @@ bot.action(/^tp:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
   let chain = '', ca = '', symbol = '', posRef = '';
   if (kind === 'v3') {
     const r = store.get(id);
-    if (r) [chain, ca, symbol, posRef] = [r.chain ?? 'robinhood', r.ca, r.symbol.split('/').find((s) => !/^(W?ETH|USDG|USDT0?|USDC|W?BNB|W?HYPE)$/i.test(s)) ?? r.symbol, `v3:${id}`];
+    if (r) [chain, ca, symbol, posRef] = [chainOf(r), r.ca, r.symbol.split('/').find((s) => !/^(W?BNB|USDT|ETH)$/i.test(s)) ?? r.symbol, `v3:${id}`];
   } else if (kind === 'v4') {
     const r = v4store.getV4(id);
     if (r) {
-      chain = r.chain ?? 'robinhood';
+      chain = chainOf(r);
       ca = r.baseIsCurrency0 ? r.currency1 : r.currency0;
       symbol = await v4TokenSymbol(ca, getChain(chain)).catch(() => '?');
       posRef = `v4:${id}`;
@@ -7641,11 +7522,11 @@ bot.action(/^sl:(v3|v4|sol):(\w+)$/, async (ctx: any) => {
   let chain = '', ca = '', symbol = '', posRef = '';
   if (kind === 'v3') {
     const r = store.get(id);
-    if (r) [chain, ca, symbol, posRef] = [r.chain ?? 'robinhood', r.ca, r.symbol.split('/').find((s) => !/^(W?ETH|USDG|USDT0?|USDC|W?BNB|W?HYPE)$/i.test(s)) ?? r.symbol, `v3:${id}`];
+    if (r) [chain, ca, symbol, posRef] = [chainOf(r), r.ca, r.symbol.split('/').find((s) => !/^(W?BNB|USDT|ETH)$/i.test(s)) ?? r.symbol, `v3:${id}`];
   } else if (kind === 'v4') {
     const r = v4store.getV4(id);
     if (r) {
-      chain = r.chain ?? 'robinhood';
+      chain = chainOf(r);
       ca = r.baseIsCurrency0 ? r.currency1 : r.currency0;
       symbol = await v4TokenSymbol(ca, getChain(chain)).catch(() => '?');
       posRef = `v4:${id}`;
@@ -7886,8 +7767,8 @@ async function tokenPosRefs(l: limits.LimitTp): Promise<string[]> {
   }
   const same = (a?: string) => (a ?? '').toLowerCase() === l.ca.toLowerCase();
   return [
-    ...store.active().filter((r) => (r.chain ?? 'robinhood') === l.chain && same(r.ca)).map((r) => `v3:${r.tokenId}`),
-    ...v4store.allV4().filter((r) => (r.chain ?? 'robinhood') === l.chain && same(r.baseIsCurrency0 ? r.currency1 : r.currency0)).map((r) => `v4:${r.tokenId}`),
+    ...store.active().filter((r) => chainOf(r) === l.chain && same(r.ca)).map((r) => `v3:${r.tokenId}`),
+    ...v4store.allV4().filter((r) => chainOf(r) === l.chain && same(r.baseIsCurrency0 ? r.currency1 : r.currency0)).map((r) => `v4:${r.tokenId}`),
   ];
 }
 
@@ -8339,7 +8220,6 @@ bot.on(message('text'), async (ctx) => {
   if (await handleLimitReply(ctx, raw)) return;
 
   // /bridge waiting on an amount — checked first because its state is separate.
-  if (await handleBridgeAmount(ctx, raw)) return;
   if (await handleSolBridgeAmount(ctx, raw)) return;
 
   // A Solana buy waiting on an amount. Checked here, alongside the other amount flows: a

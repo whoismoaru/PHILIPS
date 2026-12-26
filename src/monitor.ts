@@ -2,8 +2,9 @@ import type { Telegraf } from 'telegraf';
 import { config } from './config.js';
 import { getPositionDetail, v3StillOpen } from './uniswap.js';
 import { getChain, CHAINS, ERC20_ABI, baseDecimalsOf, baseAssetOf, ctxOf } from './chains.js';
-import { swapTokenToEthRobust, swapTokenToUsdgRobust, soldAmount } from './relay.js';
+import { swapTokenToEthRobust, swapTokenToStableRobust, soldAmount } from './relay.js';
 import { ethers } from 'ethers';
+import { chainOf } from './retiredChains.js';
 import * as store from './store.js';
 import * as alerts from './alerts.js';
 import * as journal from './journal.js';
@@ -100,8 +101,8 @@ async function sweepLeftovers(bot: Telegraf) {
   // Candidates are GENUINE leftovers only: STOPPED records, each with the amount its close
   // could not sell. Never the journal: it says which tokens were closed, not how much was
   // left, so for a day after every close the owner's own tokens were sold along with them.
-  for (const r of store.all().filter((x) => x.status === 'STOPPED' && x.ca && CHAINS[x.chain ?? 'robinhood'])) {
-    const coin = `${r.chain ?? 'robinhood'}:${r.ca.toLowerCase()}`;
+  for (const r of store.all().filter((x) => x.status === 'STOPPED' && x.ca && CHAINS[chainOf(x)])) {
+    const coin = `${chainOf(r)}:${r.ca.toLowerCase()}`;
     if (seen.has(coin) || Date.now() < (nextLook.get(r.tokenId) ?? 0)) continue;
     const cc = ctxOf(r);
     const forget = () => {
@@ -148,7 +149,7 @@ async function sweepLeftovers(bot: Telegraf) {
       const stableAsset = r.baseKind && r.baseKind !== 'weth' ? baseAssetOf(cc, r.baseKind) : undefined;
       const stableAddr = stableAsset?.address;
       const res = stableAddr
-        ? await swapTokenToUsdgRobust(r.ca, amt, stableAddr, cc).then((x) => ({
+        ? await swapTokenToStableRobust(r.ca, amt, stableAddr, cc).then((x) => ({
             outEthWei: x.outWei,
             txHashes: x.txHashes,
             route: x.route,
@@ -244,7 +245,6 @@ const WETH_DUST = 10_000_000_000_000n;
  */
 async function sweepStuckWeth(bot: Telegraf) {
   for (const cc of Object.values(CHAINS)) {
-    if (!cc.hasWethBase) continue;
     try {
       const bal: bigint = await cc.weth.balanceOf(cc.wallet.address);
       if (bal < WETH_DUST) continue;
@@ -517,7 +517,7 @@ async function tick(bot: Telegraf) {
             initSum += BigInt(leg.entryBaseWei || '0');
           }
           if (!failed && initSum > 0n) {
-            const dec = baseDecimalsOf(rec.chain, rec.base === 'USDG' ? 'usdg' : 'weth');
+            const dec = baseDecimalsOf(rec.chain, rec.base === 'USDG' ? 'usdt' : 'weth');
             const now = Number(ethers.formatUnits(nowSum, dec));
             const init = Number(ethers.formatUnits(initSum, dec));
             const lossPct = (1 - now / init) * 100;

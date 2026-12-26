@@ -37,20 +37,8 @@ function spacingOf(fee: number, ctx: ChainCtx): number {
   return s;
 }
 
-/** The fee value for Uniswap SDK objects. Slipstream uses arbitrary tick spacings
- *  absent from the SDK's TICK_SPACINGS, so force 100 (spacing 1). Token-amount maths
- *  does NOT use tickSpacing, and our ticks (multiples of the real spacing) are still
- *  multiples of 1, so the Position invariant (tick % spacing === 0) holds and the
- *  amounts stay correct. */
-const sdkFee = (fee: number, ctx: ChainCtx): FeeAmount => (ctx.slipstream ? 100 : fee) as FeeAmount;
-
-/** The slot0() fragment. Velodrome Slipstream's CLPool returns 6 fields (without
- *  Uniswap v3's `feeProtocol uint8`), so a 7-field decode fails. Both put
- *  sqrtPriceX96 at [0] and tick at [1], so the reading code is unchanged. */
-const slot0Abi = (ctx: ChainCtx): string =>
-  ctx.slipstream
-    ? 'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, bool)'
-    : 'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)';
+const SLOT0_ABI =
+  'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)';
 
 // Per-chain token metadata cache (the same address can exist on several chains).
 const tokenMetaCache = new Map<string, { symbol: string; decimals: number }>();
@@ -81,7 +69,7 @@ type PoolState = {
   token0: string;
   token1: string;
   baseIsToken0: boolean;
-  tokenOther: TToken; // token selain base (WETH/USDG)
+  tokenOther: TToken; // the token that is not the base
   sdkBase: TToken;
   currentTick: number;
 };
@@ -104,7 +92,7 @@ export async function loadPool(
   }
 
   const poolAbi = [
-    slot0Abi(ctx),
+    SLOT0_ABI,
     'function liquidity() view returns (uint128)',
     'function token0() view returns (address)',
     'function token1() view returns (address)',
@@ -125,7 +113,7 @@ export async function loadPool(
   const sdkPool = new Pool(
     sdkToken0,
     sdkToken1,
-    sdkFee(fee, ctx),
+    fee as FeeAmount,
     sqrtPriceX96.toString(),
     liquidity.toString(),
     currentTick,
@@ -172,7 +160,7 @@ export type AddPlan = {
   tickUpper: number;
   priceLower: string;
   priceUpper: string;
-  baseAmountWei: bigint; // pokok base (WETH 18-dec / USDG 6-dec)
+  baseAmountWei: bigint; // the principal, in the base's own decimals
   otherAmountWei: bigint; // ideally ~0, since this is single-sided
   otherSymbol: string;
   currentPrice: string; // the token's current price, denominated in the base
@@ -187,11 +175,11 @@ export type AddPlan = {
 };
 
 /**
- * Plan a SINGLE-SIDED position (base only: WETH or USDG):
+ * Plan a SINGLE-SIDED position (base only: WBNB or USDT):
  *  - base = token0 means the range must sit ABOVE the current price;
  *  - base = token1 means it must sit BELOW.
  * Either way the other token is needed in ~zero quantity. The base amount uses
- * parseUnits(base.decimals), which is MANDATORY (USDG has 6, WETH has 18).
+ * parseUnits(base.decimals), never a hard-coded 18.
  */
 export async function planAddSingleSided(
   tokenAddress: string,
@@ -410,10 +398,10 @@ async function ensureBaseReady(base: BaseAsset, amountWei: bigint, ctx: ChainCtx
 
   if (bal < amountWei) {
     if (!base.wrappable) {
-      // USDG and friends: ordinary ERC20s that must ALREADY be in the wallet.
+      // A stablecoin: an ordinary ERC20 that must ALREADY be in the wallet.
       throw new Error(
         `Not enough ${base.symbol} on ${ctx.label}: need ${ethers.formatUnits(amountWei, base.decimals)}, ` +
-          `available ${ethers.formatUnits(bal, base.decimals)}. ${base.symbol} cannot be wrapped from ETH — ` +
+          `available ${ethers.formatUnits(bal, base.decimals)}. ${base.symbol} cannot be wrapped from ${ctx.nativeSymbol} — ` +
           `top up with ${base.symbol} first, or lower the amount.`,
       );
     }
@@ -487,10 +475,6 @@ export async function executeAdd(
     amount1Min: BigInt(withSlip.amount1.toString()),
     recipient: wallet.address,
     deadline: Math.floor(Date.now() / 1000) + 600,
-    // Slipstream: mint needs a sqrtPriceX96 (0 means the pool exists, do not create
-    // one). The `fee` field in these params is the tickSpacing (Slipstream's ABI calls
-    // it `fee`). Uniswap v3's ABI ignores the extra key, so it is safe to always set.
-    ...(ctx.slipstream ? { sqrtPriceX96: 0n } : {}),
   };
 
   let receipt;
@@ -579,7 +563,6 @@ export async function executeAddBatch(
         amount1Min: BigInt(withSlip.amount1.toString()),
         recipient: wallet.address,
         deadline,
-        ...(ctx.slipstream ? { sqrtPriceX96: 0n } : {}),
       };
       return iface.encodeFunctionData('mint', [params]);
     });
@@ -778,7 +761,7 @@ export async function listPositions(ctx: ChainCtx = getChain()): Promise<Positio
       const poolAddr: string = await ctx.factory.getPool(p.token0, p.token1, p.fee);
       const pool = new ethers.Contract(
         poolAddr,
-        [slot0Abi(ctx)],
+        [SLOT0_ABI],
         ctx.provider,
       );
       const slot0 = await pool.slot0();
@@ -868,13 +851,13 @@ async function expectedBurnAmounts(
   const poolAddr: string = await ctx.factory.getPool(p.token0, p.token1, fee);
   const pool = new ethers.Contract(
     poolAddr,
-    [slot0Abi(ctx), 'function liquidity() view returns (uint128)'],
+    [SLOT0_ABI, 'function liquidity() view returns (uint128)'],
     ctx.provider,
   );
   const [slot0, liq] = await Promise.all([pool.slot0(), pool.liquidity()]);
   const t0 = new Token(ctx.chainId, ethers.getAddress(p.token0), m0.decimals, m0.symbol);
   const t1 = new Token(ctx.chainId, ethers.getAddress(p.token1), m1.decimals, m1.symbol);
-  const sdkPool = new Pool(t0, t1, sdkFee(fee, ctx), slot0[0].toString(), liq.toString(), Number(slot0[1]));
+  const sdkPool = new Pool(t0, t1, fee as FeeAmount, slot0[0].toString(), liq.toString(), Number(slot0[1]));
   const pos = new Position({ pool: sdkPool, liquidity: liquidity.toString(), tickLower: Number(p.tickLower), tickUpper: Number(p.tickUpper) });
   return {
     amount0: BigInt(pos.amount0.quotient.toString()),
@@ -1011,7 +994,7 @@ export async function executeRemove(
 export type PoolOption = {
   fee: number;
   poolAddress: string;
-  base: BaseKind; // 'weth' | 'usdg'
+  base: BaseKind; // 'weth' | 'usdt'
   baseSymbol: string;
   baseDecimals: number;
   baseReserve: bigint; // the base held in the pool, a proxy for liquidity depth
@@ -1055,7 +1038,7 @@ export async function discoverPools(
   return poolsForBase(tokenAddress, baseOf(ctx, 'weth'), ctx);
 }
 
-/** Pools for EVERY base (WETH plus USDG when available) — used by the /add wizard. */
+/** Pools for EVERY base (WBNB and USDT) — used by the /add wizard. */
 export async function discoverAllPools(
   tokenAddress: string,
   ctx: ChainCtx = getChain(),
@@ -1090,7 +1073,7 @@ export type PositionDetail = {
   currentPrice: string; // the token's current price in the base; the same formula as AddPlan.currentPrice, which the drop alert builds on
   priceLower: string; // the lower bound of the range, as a token price in the base
   priceUpper: string; // the upper bound of the range
-  valueBaseWei: bigint; // the position's principal value, in the base: WETH or USDG
+  valueBaseWei: bigint; // the position's principal value, in the base
   feesBaseWei: bigint; // unclaimed fees, in the base
   side: 'above' | 'in' | 'below'; // the token price against the range: above means not started, below means fully converted
   baseAmountWei: bigint; // the principal's composition: the base side
@@ -1103,7 +1086,7 @@ export type PositionDetail = {
   tickUpper: number;
 };
 
-/** A position's principal plus unclaimed fees, in its own base (WETH/USDG detected
+/** A position's principal plus unclaimed fees, in its own base (WBNB/USDT detected
  *  automatically from the pool's tokens). An older position paired with WETH gets
  *  base = WETH. */
 export async function getPositionDetail(
@@ -1124,7 +1107,7 @@ export async function getPositionDetail(
   const pool = new ethers.Contract(
     poolAddress,
     [
-      slot0Abi(ctx),
+      SLOT0_ABI,
       'function liquidity() view returns (uint128)',
     ],
     ctx.provider,
@@ -1135,7 +1118,7 @@ export async function getPositionDetail(
 
   const sdkToken0 = new Token(ctx.chainId, ethers.getAddress(p.token0), m0.decimals, m0.symbol);
   const sdkToken1 = new Token(ctx.chainId, ethers.getAddress(p.token1), m1.decimals, m1.symbol);
-  const sdkPool = new Pool(sdkToken0, sdkToken1, sdkFee(fee, ctx), sqrtPriceX96.toString(), poolLiq.toString(), currentTick);
+  const sdkPool = new Pool(sdkToken0, sdkToken1, fee as FeeAmount, sqrtPriceX96.toString(), poolLiq.toString(), currentTick);
   const position = new Position({ pool: sdkPool, liquidity: liquidity.toString(), tickLower, tickUpper });
 
   const tokenOther = baseIsToken0 ? sdkToken1 : sdkToken0;

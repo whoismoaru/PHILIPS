@@ -280,7 +280,7 @@ async function tokenBalance(tokenAddress: string, ctx: ChainCtx): Promise<bigint
 export async function unsoldGuard(tokenAddress: string, amountWei: bigint, ctx: ChainCtx): Promise<() => Promise<void>> {
   const start = await tokenBalance(tokenAddress, ctx);
   return async () => {
-    // From 5% on. Less can be gas: Arc pays it in the USDC a buy spends.
+    // From 5% on: a smaller drop is not a sale.
     if ((start - (await tokenBalance(tokenAddress, ctx))) * 20n >= amountWei) throw new Error('an earlier route already took some');
   };
 }
@@ -431,9 +431,8 @@ export async function swapTokenToEthRobust(
   }
 
   // Route 2: the Uniswap router directly (exactInputSingle over the full amountIn), with
-  // slippage stepping up. On Slipstream (Ink/Velodrome) the DEX router and quoter are not
-  // used at all -- skip it and lean on the aggregators.
-  for (const slip of ctx.slipstream ? [] : slipLadder(maxSlipPct)) {
+  // slippage stepping up.
+  for (const slip of slipLadder(maxSlipPct)) {
     try {
       await unsold();
       const r = await swapViaUniswap(tokenAddress, amountWei, slip, ctx);
@@ -451,15 +450,13 @@ export async function swapTokenToEthRobust(
   }
 
   // Route 3: a two-hop token -> stablecoin -> native. Required for tokens whose liquidity
-  // lives ONLY in a stablecoin pool (GME/USDG on Robinhood, 币安城/USDT on BSC): they have
-  // no WETH/WBNB pool, so routes 1 and 2 always fail and the token stays stuck for good.
-  // The stablecoin FOLLOWS THE CHAIN -- this was once gated on `ctx.usdgAddress` alone, so
-  // BSC, which has USDT rather than USDG, skipped the route entirely.
-  const stableAddr = ctx.usdgAddress ?? ctx.usdtAddress ?? ctx.usdcAddress;
-  if (stableAddr && tokenAddress.toLowerCase() !== stableAddr.toLowerCase()) {
+  // lives ONLY in a stablecoin pool (币安城/USDT on BSC): they have no WBNB pool, so routes 1
+  // and 2 always fail and the token stays stuck for good.
+  const stableAddr = ctx.usdtAddress;
+  if (tokenAddress.toLowerCase() !== stableAddr.toLowerCase()) {
     try {
       await unsold();
-      const u = await swapTokenToUsdgRobust(tokenAddress, amountWei, stableAddr, ctx, maxSlipPct);
+      const u = await swapTokenToStableRobust(tokenAddress, amountWei, stableAddr, ctx, maxSlipPct);
       const eth = await swapTokenToEthRobust(stableAddr, u.outWei, ctx, maxSlipPct); // stable→native
       return {
         txHashes: [...u.txHashes, ...eth.txHashes],
@@ -490,16 +487,16 @@ export async function swapTokenToEthRobust(
  * zero quote ABORTS rather than inviting a sandwich. Slippage steps 1% -> 2% -> 3% and no
  * further. The stablecoin is never unwrapped; it stays a stablecoin.
  */
-export async function swapTokenToUsdgRobust(
+export async function swapTokenToStableRobust(
   tokenAddress: string,
   amountWei: bigint,
-  usdgAddress: string,
+  stableAddress: string,
   ctx: ChainCtx = getChain(),
   maxSlipPct?: number,
 ): Promise<{ txHashes: string[]; outWei: bigint; route: string }> {
   const { wallet } = ctx;
-  const usdg = new ethers.Contract(
-    usdgAddress,
+  const stable = new ethers.Contract(
+    stableAddress,
     ['function balanceOf(address) view returns (uint256)'],
     ctx.provider,
   );
@@ -512,13 +509,13 @@ export async function swapTokenToUsdgRobust(
     wallet,
   );
 
-  // Pool USDG/token terlikuid (USDG reserve terbesar).
+  // The deepest stable/token pool (largest stablecoin reserve).
   let bestFee = 0;
   let bestReserve = -1n;
   for (const fee of ctx.feeTiers) {
-    const pool: string = await ctx.factory.getPool(usdgAddress, tokenAddress, fee);
+    const pool: string = await ctx.factory.getPool(stableAddress, tokenAddress, fee);
     if (!pool || pool === ethers.ZeroAddress) continue;
-    const r: bigint = await usdg.balanceOf(pool);
+    const r: bigint = await stable.balanceOf(pool);
     if (r > bestReserve) {
       bestReserve = r;
       bestFee = fee;
@@ -528,26 +525,25 @@ export async function swapTokenToUsdgRobust(
   // others. This used to `throw` here, so the Relay fallback was NEVER reached and selling
   // into a stablecoin base always failed for tokens paired only with WETH. Skip the
   // direct-pool section instead of stopping.
-  // On Slipstream there is no DEX quoter, so force the aggregator path (hasDirectPool=false).
-  const hasDirectPool = !ctx.slipstream && bestReserve >= 0n;
+  const hasDirectPool = bestReserve >= 0n;
 
   // LI.FI is the primary router here too. This path used to go straight to the single
-  // most liquid USDG/token pool, so every sell into a stablecoin -- most positions on
-  // Robinhood -- was locked to one pool and never saw an aggregated route.
+  // most liquid stable/token pool, so every sell into a stablecoin was locked to one pool
+  // and never saw an aggregated route.
   // Quote all three first: a backup only wins when LI.FI's rate is actually worse.
   const { lifiQuoteOut } = await import('./lifi.js');
   const [lifiOut, uniOut, relayOut, unsold] = await Promise.all([
-    lifiQuoteOut(tokenAddress, usdgAddress, amountWei, ctx).catch(() => null),
+    lifiQuoteOut(tokenAddress, stableAddress, amountWei, ctx).catch(() => null),
     hasDirectPool
       ? new ethers.Contract(ctx.quoterAddress, QUOTER_ABI, wallet)
           .quoteExactInputSingle.staticCall({
-            tokenIn: tokenAddress, tokenOut: usdgAddress, amountIn: amountWei,
+            tokenIn: tokenAddress, tokenOut: stableAddress, amountIn: amountWei,
             fee: bestFee, sqrtPriceLimitX96: 0n,
           })
           .then((q: any) => BigInt(q[0]))
           .catch(() => null)
       : Promise.resolve(null),
-    relayQuoteOut(tokenAddress, usdgAddress, amountWei, ctx).catch(() => null),
+    relayQuoteOut(tokenAddress, stableAddress, amountWei, ctx).catch(() => null),
     unsoldGuard(tokenAddress, amountWei, ctx),
   ]);
   const bestOther = (uniOut ?? 0n) > (relayOut ?? 0n) ? (uniOut ?? 0n) : (relayOut ?? 0n);
@@ -557,10 +553,10 @@ export async function swapTokenToUsdgRobust(
     lifiTried = true;
     try {
       await unsold();
-      const r = await lifiVerified(tokenAddress, usdgAddress, amountWei, ctx, maxSlipPct);
-      return { ...r, route: 'lifi-usdg' };
+      const r = await lifiVerified(tokenAddress, stableAddress, amountWei, ctx, maxSlipPct);
+      return { ...r, route: 'lifi-stable' };
     } catch (e) {
-      console.log(`[swap] lifi->usdg failed, falling back to uniswap/relay: ${(e as Error).message.slice(0, 80)}`);
+      console.log(`[swap] lifi->stable failed, falling back to uniswap/relay: ${(e as Error).message.slice(0, 80)}`);
       return null;
     }
   };
@@ -576,23 +572,23 @@ export async function swapTokenToUsdgRobust(
   }
 
   const quoter = new ethers.Contract(ctx.quoterAddress, QUOTER_ABI, wallet);
-  let lastErr = hasDirectPool ? '' : 'no direct token→USDG pool';
+  let lastErr = hasDirectPool ? '' : 'no direct token→stablecoin pool';
   for (const slip of hasDirectPool ? slipLadder(maxSlipPct) : []) {
     try {
       await unsold();
       const q = await quoter.quoteExactInputSingle.staticCall({
         tokenIn: tokenAddress,
-        tokenOut: usdgAddress,
+        tokenOut: stableAddress,
         amountIn: amountWei,
         fee: bestFee,
         sqrtPriceLimitX96: 0n,
       });
       const minOut = (BigInt(q[0]) * BigInt(Math.floor((100 - slip) * 100))) / 10000n;
       if (minOut <= 0n) throw new Error('quoter returned 0 (sandwich protection)');
-      const before: bigint = await usdg.balanceOf(wallet.address);
+      const before: bigint = await stable.balanceOf(wallet.address);
       const call = routerCall(ctx, wallet as unknown as ethers.Signer, {
         tokenIn: tokenAddress,
-        tokenOut: usdgAddress,
+        tokenOut: stableAddress,
         fee: bestFee,
         recipient: wallet.address,
         amountIn: amountWei,
@@ -601,8 +597,8 @@ export async function swapTokenToUsdgRobust(
       const tx = await call.router.exactInputSingle(call.params);
       await mined(tx);
       txHashes.push(tx.hash);
-      const outWei = (await usdg.balanceOf(wallet.address)) - before;
-      return { txHashes, outWei, route: `uniswap-usdg(slip ${slip}%)` };
+      const outWei = (await stable.balanceOf(wallet.address)) - before;
+      return { txHashes, outWei, route: `uniswap-stable(slip ${slip}%)` };
     } catch (e) {
       lastErr = (e as Error).message.slice(0, 80);
     }
@@ -616,13 +612,13 @@ export async function swapTokenToUsdgRobust(
   try {
     await unsold();
     const beforeTok = await tokenBalance(tokenAddress, ctx);
-    const beforeUsdg: bigint = await usdg.balanceOf(wallet.address);
-    const r = await swapTokenViaRelay(tokenAddress, amountWei, usdgAddress, ctx);
+    const beforeStable: bigint = await stable.balanceOf(wallet.address);
+    const r = await swapTokenViaRelay(tokenAddress, amountWei, stableAddress, ctx);
     if (!(await sold(tokenAddress, amountWei, beforeTok, r.receipts, ctx))) {
       throw new Error('relay did not reduce the token balance');
     }
-    const outWei = (await usdg.balanceOf(wallet.address)) - beforeUsdg;
-    return { txHashes: r.txHashes, outWei, route: 'relay-usdg' };
+    const outWei = (await stable.balanceOf(wallet.address)) - beforeStable;
+    return { txHashes: r.txHashes, outWei, route: 'relay-stable' };
   } catch (e) {
     lastErr = `${lastErr} | relay: ${(e as Error).message.slice(0, 60)}`;
   }
@@ -644,14 +640,14 @@ export async function swapTokenToUsdgRobust(
   // token -- still progress, since the monitor's sweep can unwrap it.
   const wethLower = ctx.wethAddress.toLowerCase();
   const tokLower = tokenAddress.toLowerCase();
-  if (tokLower !== wethLower && tokLower !== usdgAddress.toLowerCase()) {
+  if (tokLower !== wethLower && tokLower !== stableAddress.toLowerCase()) {
     try {
       // Imported dynamically: swapRoute.ts imports THIS module, so a static import would
       // close a module cycle. Called at runtime, it is safe.
       const { swapExactInBest } = await import('./swapRoute.js');
       await unsold();
       const leg1 = await swapExactInBest(tokenAddress, ctx.wethAddress, amountWei, ctx, Math.min(maxSlipPct ?? SLIP_MAX_PCT, SLIP_MAX_PCT), maxSlipPct);
-      const leg2 = await swapExactInBest(ctx.wethAddress, usdgAddress, leg1.outWei, ctx, Math.min(maxSlipPct ?? SLIP_MAX_PCT, SLIP_MAX_PCT), maxSlipPct);
+      const leg2 = await swapExactInBest(ctx.wethAddress, stableAddress, leg1.outWei, ctx, Math.min(maxSlipPct ?? SLIP_MAX_PCT, SLIP_MAX_PCT), maxSlipPct);
       return {
         txHashes: [...txHashes, ...leg1.txHashes, ...leg2.txHashes],
         outWei: leg2.outWei,
@@ -662,114 +658,5 @@ export async function swapTokenToUsdgRobust(
     }
   }
 
-  throw new Error(`token→USDG swap failed: ${lastErr}`);
-}
-
-// ─── cross-chain bridging (Relay) ───────────────────────────────────
-//
-// Relay is a bridge aggregator: the same-chain swaps above are just the special case where
-// origin equals destination. Crossing chains simply means giving it two different ids.
-
-export type BridgeQuote = {
-  inLabel: string; // "0.01 ETH"
-  outLabel: string; // "0.0319 BNB"
-  outWei: bigint;
-  impactPct: number | null; // the difference in USD value between what went in and what came out
-  feeUsd: number | null; // biaya relayer
-  etaSec: number | null;
-  steps: Array<{ to: string; data: string; value: string; approvalAddress?: string }>;
-};
-
-/**
- * A native -> native bridge quote. Its calldata is SHORT-LIVED: never execute the `steps`
- * from the quote that rendered a card. Ask for a fresh quote right before sending (see
- * executeBridge).
- */
-export async function getBridgeQuote(
-  from: ChainCtx,
-  to: ChainCtx,
-  amountWei: bigint,
-  opts: { originCurrency?: string; destinationCurrency?: string } = {},
-): Promise<BridgeQuote> {
-  const originCurrency = opts.originCurrency ?? NATIVE;
-  const destinationCurrency = opts.destinationCurrency ?? NATIVE;
-  const body = {
-    user: from.wallet.address,
-    recipient: from.wallet.address, // the same wallet on both chains, since they are EVM
-    originChainId: from.chainId,
-    destinationChainId: to.chainId,
-    originCurrency: originCurrency === NATIVE ? NATIVE : ethers.getAddress(originCurrency),
-    destinationCurrency: destinationCurrency === NATIVE ? NATIVE : ethers.getAddress(destinationCurrency),
-    amount: amountWei.toString(),
-    tradeType: 'EXACT_INPUT',
-  };
-  const res = await fetch(RELAY_API, {
-    method: 'POST',
-    // A hung quote must not hold the command until the 90s bot timeout.
-    signal: AbortSignal.timeout(15_000),
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`Relay quote failed (${res.status}): ${(await res.text()).slice(0, 160)}`);
-  const q: any = await res.json();
-  const d = q?.details ?? {};
-  const steps: BridgeQuote['steps'] = [];
-  for (const st of q?.steps ?? []) {
-    for (const it of st?.items ?? []) {
-      if (it?.data?.to) steps.push({ to: it.data.to, data: it.data.data, value: it.data.value ?? '0' });
-    }
-  }
-  if (steps.length === 0) throw new Error('Relay returned no executable step for this route.');
-  const outWei = BigInt(d?.currencyOut?.amount ?? '0');
-  if (outWei <= 0n) throw new Error('Relay quote returned zero output: route unusable right now.');
-  // Relay returns full precision (18 decimal places). Six is enough to decide on, and does
-  // not fill a phone screen.
-  const trim = (v: unknown, fallback: bigint): string =>
-    Number(v ?? ethers.formatEther(fallback)).toFixed(6);
-  return {
-    inLabel: `${trim(d?.currencyIn?.amountFormatted, amountWei)} ${d?.currencyIn?.currency?.symbol ?? from.nativeSymbol}`,
-    outLabel: `${trim(d?.currencyOut?.amountFormatted, outWei)} ${d?.currencyOut?.currency?.symbol ?? to.nativeSymbol}`,
-    outWei,
-    impactPct: d?.totalImpact?.percent != null ? Number(d.totalImpact.percent) : null,
-    // Value in minus value out, as on every bridge card; the relayer fee alone left out the
-    // swap spread on a native-to-native route.
-    feeUsd: (() => {
-      const i = Number(d?.currencyIn?.amountUsd), o = Number(d?.currencyOut?.amountUsd);
-      if (isFinite(i) && isFinite(o) && i > 0) return Math.max(0, i - o);
-      return q?.fees?.relayer?.amountUsd != null ? Number(q.fees.relayer.amountUsd) : null;
-    })(),
-    etaSec: d?.timeEstimate != null ? Number(d.timeEstimate) : null,
-    steps,
-  };
-}
-
-/**
- * Send the bridge. The quote is REQUESTED AGAIN here: Relay's calldata is short-lived, and
- * executing stale calldata means funds leaving on figures the user never saw. `minOutWei`
- * keeps the fill from landing far below what was confirmed.
- */
-export async function executeBridge(
-  from: ChainCtx,
-  to: ChainCtx,
-  amountWei: bigint,
-  minOutWei: bigint,
-  opts: { originCurrency?: string; destinationCurrency?: string } = {},
-): Promise<{ txHashes: string[]; outWei: bigint }> {
-  const fresh = await getBridgeQuote(from, to, amountWei, opts);
-  if (fresh.outWei < minOutWei) {
-    throw new Error(
-      `Route moved: now ${fresh.outLabel}, below the confirmed minimum. Nothing was sent. Try again.`,
-    );
-  }
-  const txHashes: string[] = [];
-  for (const st of fresh.steps) {
-    const tx = await sendTxNonceSafe(from.wallet as ethers.Wallet, {
-      to: st.to,
-      data: st.data,
-      value: st.value ? BigInt(st.value) : 0n,
-    });
-    const rc = await tx.wait();
-    if (rc) txHashes.push(rc.hash);
-  }
-  return { txHashes, outWei: fresh.outWei };
+  throw new Error(`token→stablecoin swap failed: ${lastErr}`);
 }

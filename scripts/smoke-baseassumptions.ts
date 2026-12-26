@@ -28,9 +28,6 @@ for (const f of files) {
     // that used to be written out as a three-way map.
     if (/(base|baseKind|kind|trackedBase)\s*===\s*['"]usdg['"]/.test(code))
       offenders.push(`${f}:${i + 1}  ${line.trim()}`);
-    // Reaching for usdgAddress means "the stable on this chain" on Robinhood only.
-    if (/cc\.usdgAddress|ctx\.usdgAddress/.test(code) && !/usdtAddress|usdcAddress/.test(code))
-      offenders.push(`${f}:${i + 1}  ${line.trim()}`);
   });
 }
 assert.equal(offenders.length, 0, `base asset hardcoded to USDG:\n${offenders.join('\n')}`);
@@ -45,10 +42,7 @@ for (const cc of Object.values(CHAINS)) {
   assert.equal(v4BaseDecimals(cc, 'USDG'), st!.decimals, `${cc.label}: v4 decimals disagree with the base list`);
   assert.equal(baseDecimalsOf(cc.key, b.kind), st!.decimals, `${cc.label}: baseDecimalsOf disagrees with the base list`);
   assert.equal(v4BaseSymbol(cc, 'USDG'), st!.symbol, `${cc.label}: v4 symbol disagrees with the base list`);
-  // A WETH-less chain must offer no ETH base, and a WETH-bearing one must carry an address.
-  if (cc.hasWethBase) assert.notEqual(cc.wethAddress, '0x0000000000000000000000000000000000000000', `${cc.label}: an ETH base with no WETH address`);
-  else assert.ok(!cc.bases.some((x) => x.kind === 'weth'), `${cc.label}: offers an ETH base without a wrapped native`);
-  console.log(`${cc.label.padEnd(10)} ${st!.symbol.padEnd(5)} ${String(st!.decimals).padStart(2)} dec  · eth base: ${cc.hasWethBase}`);
+  console.log(`${cc.label.padEnd(10)} ${st!.symbol.padEnd(5)} ${String(st!.decimals).padStart(2)} dec`);
 }
 
 console.log('ok: no chain\'s base asset is assumed, and every reader of it agrees');

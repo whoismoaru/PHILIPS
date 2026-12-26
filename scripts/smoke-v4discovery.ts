@@ -5,7 +5,7 @@
  * not invertible. With the pair known, only the fee and tick spacing are unknown, so
  * hashing the plausible combinations recovers the key that opening a position needs.
  *
- * The case this was built for (Arc, 17 Sep 2026): a token whose /add card offered ONE
+ * The case this was built for (on a chain since removed, 17 Sep 2026): a token whose /add card offered ONE
  * dust v3 pool while a $52k v4 pool doing $974k a day was invisible to every source.
  * These three ids are that token's real pools, verified against the PoolManager: their
  * on-chain liquidity read 1266876900, 4378168 and 0.
@@ -16,8 +16,8 @@ import { readFileSync } from 'node:fs';
 import { poolIdV4 } from '../src/uniswapV4.js';
 
 const DUKE = '0x41358defd0dedc90528b3f1835715e907b686e6a';
-const USDC_ARC = '0x3600000000000000000000000000000000000000';
-const [c0, c1] = [DUKE, USDC_ARC].sort();
+const USDC = '0x3600000000000000000000000000000000000000';
+const [c0, c1] = [DUKE, USDC].sort();
 
 // fee -> tickSpacing -> the pool id DexScreener lists.
 const KNOWN: Array<[number, number, string]> = [
@@ -43,8 +43,8 @@ const fees = src.match(/const V4_FEE_TIERS = \[([^\]]+)\]/)?.[1] ?? '';
 for (const [fee] of KNOWN) assert.ok(fees.split(',').map((x) => x.trim()).includes(String(fee)), `fee ${fee} dropped from the search`);
 assert.ok(/labels \?\? \[\]\)\.includes\('v4'\)/.test(src), 'the v4 pairs are no longer selected from DexScreener');
 assert.ok(
-  /!out\.some\(\(p\) => p\.protocol === 'v4'\)/.test(src),
-  'v4 discovery is gated on an EMPTY result again; a chain with v3-only indexing then keeps hiding its v4 pools',
+  /v4\.length \|\| !v4Supported\(ctx\)[\s\S]{0,80}dexV4Pools/.test(src),
+  'v4 discovery must run whenever the gateway names no v4 pool, not only when nothing at all was found',
 );
 
 console.log('ok: v4 PoolKeys are recovered from their pool ids, and the search still covers them');

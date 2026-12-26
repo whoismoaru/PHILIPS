@@ -1,4 +1,5 @@
 import * as evmWallet from './walletStore.js';
+import { chainOf, isSupported } from './retiredChains.js';
 import * as solWallet from './solana/walletStore.js';
 
 /**
@@ -14,6 +15,8 @@ export function ownerOf(chain?: string): string | undefined {
 }
 
 export function isMine(chain: string | undefined, wallet: string | undefined): boolean {
+  // A record on a removed chain is nobody's to act on: it stays on disk, out of every list.
+  if (!isSupported(chainOf({ chain }))) return false;
   const me = ownerOf(chain);
   return !!me && wallet === me;
 }

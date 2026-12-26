@@ -7,8 +7,7 @@ import * as explore from '../src/explore.js';
 /**
  * /swap must be able to sell a token the bot never bought.
  *
- * Until 16 Sep 2026 the holdings list on a chain without Blockscout (BSC, Base, HyperEVM,
- * Arc) was built ONLY from the journal and live positions -- so a meme bought anywhere else
+ * Until 16 Sep 2026 the holdings list on BSC was built ONLY from the journal and live positions -- so a meme bought anywhere else
  * had no way out. The wallet itself is now the source, through the node.
  */
 const src = readFileSync('src/index.ts', 'utf8');

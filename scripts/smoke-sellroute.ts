@@ -22,7 +22,7 @@ for (const cc of Object.values(CHAINS)) {
     assert.equal(tokenDest.address.toLowerCase(), weth, `${cc.key}: a wrappable base must equal wrapped-native`);
   }
   // Native may only be offered for sale when there is a stablecoin to sell it into.
-  if (cc.hasWethBase && !nativeDest) {
+  if (!nativeDest) {
     assert.ok(true, `${cc.key}: with no stablecoin, native is correctly not offered (addNativeHolding refuses)`);
   }
 }
@@ -31,7 +31,7 @@ for (const cc of Object.values(CHAINS)) {
 // that destination MUST live on the same chain, never on another one.
 for (const cc of Object.values(CHAINS)) {
   const stable = basesFor(cc).find((b) => isStableBase(b.kind));
-  if (!cc.hasWethBase || !stable) continue;
+  if (!stable) continue;
   assert.ok(
     cc.bases.some((b) => b.address.toLowerCase() === stable.address.toLowerCase()),
     `${cc.key}: the destination stablecoin is not a base of this chain`,

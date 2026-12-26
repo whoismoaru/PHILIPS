@@ -64,7 +64,7 @@ assert.equal(store.ownTokens('bsc', TOKEN, 40n), '40', 'the leftover is gone, al
 
 // ...and a withdrawal whose answer was lost has its amount fixed at once: what is bought after that is the owner's.
 const fixed = (bal: bigint | null) => (store.settleLost('7', bal), store.get('7')?.leftoverWei);
-store.add({ ...parked, tokenId: '7', chain: 'ink', leftoverWei: undefined, heldWei: '40' });
+store.add({ ...parked, tokenId: '7', chain: 'bsc', leftoverWei: undefined, heldWei: '40' });
 assert.deepEqual([fixed(null), fixed(40n), fixed(50n), fixed(500n)], [undefined, undefined, '10', '10']);
 assert.deepEqual([fixed(44n), fixed(null), fixed(40n), fixed(500n)], ['4', '4', undefined, undefined], 'sold after all: nothing is left, and what comes next is the owner\'s');
 
@@ -86,7 +86,7 @@ const took: Record<string, unknown> = { '0xa': rc(move(TOKEN, ME, POOL, 60)) };
 const ctx = { wallet: { address: ME }, provider: { call: async () => word(bal), getTransactionReceipt: async (h: string) => took[h] ?? null } } as unknown as Parameters<typeof unsoldGuard>[2];
 const unsold = await unsoldGuard(TOKEN, 50n, ctx);
 bal = 99n;
-await unsold(); // gas can come out of the same balance (Arc)
+await unsold(); // a small drop is not a sale
 bal = 90n;
 await assert.rejects(unsold(), /already took some/);
 // ...a pool that ran dry sold only part, and the rest is not forgotten...
@@ -104,7 +104,7 @@ assert.ok(!/withTimeout\(swapViaLifi/.test(relaySrc) && /if \(late\) throw/.test
 
 // 6. No seller works from a whole balance again.
 assert.ok(!/journal\s*\.\s*(readMine|recentTokens)/.test(monitorSrc), 'the sweep takes candidates from the journal again: it holds no amounts');
-assert.equal(v4Src.match(/await swapTokenTo(Eth|Usdg)Robust\(/g)?.length, 2, 'a v4 path sells outside withdrawAndSell');
+assert.equal(v4Src.match(/await swapTokenTo(Eth|Stable)Robust\(/g)?.length, 2, 'a v4 path sells outside withdrawAndSell');
 // 7. The amount goes on record as soon as it is known, before the sale, and what is left right after it. Without it the sweep takes the owner's next purchase.
 assert.equal(indexSrc.match(/markLeft\((tokenIds\[0\]|tokenId), returned\);/g)?.length, 2, 'a v3 close sells before its amount is on record');
 assert.match(v4Src, /leftoverWei: returned\.toString\(\) \}\)\);\s+try \{/, 'a v4 close sells before its amount is on record');

@@ -1,9 +1,10 @@
 import { solUsd } from '../solana/holdings.js';
-import { ALL_CHAIN_DEFS } from '../chains.js';
 import { Markup, Input } from 'telegraf';
 import { config } from '../config.js';
 import { bot, html } from '../core.js';
 import { CHAINS } from '../chains.js';
+import { RETIRED_CHAINS, RETIRED_UNIT_PRICE } from '../retiredChains.js';
+import { tokenUsdPrices } from '../explore.js';
 import { getEthUsd } from '../screening.js';
 import { renderProfitCard } from '../card.js';
 import * as journal from '../journal.js';
@@ -34,14 +35,12 @@ export function cmdHistory(ctx: any) {
 }
 
 // /pnl runs in two steps: pick a CHAIN first, then a PERIOD. The recap itself
-// still splits by denomination, because one chain can carry two bases (Robinhood:
-// ETH and USDG; BSC: BNB and USDT).
+// still splits by denomination, because one chain can carry two bases (BSC:
+// BNB and USDT).
 
-/** Display name for a chain: from config when it is enabled, otherwise its key. */
-// A switched-off chain is not in CHAINS but still has history; its real name comes from
-// the full chain list ("HyperEVM", not "Hyperevm").
+/** Display name for a chain. A removed chain still has history, under its real name. */
 const chainLabel = (key: string): string =>
-  CHAINS[key]?.label ?? ALL_CHAIN_DEFS().find((d) => d.key === key)?.label ?? key.charAt(0).toUpperCase() + key.slice(1);
+  CHAINS[key]?.label ?? RETIRED_CHAINS[key]?.label ?? key.charAt(0).toUpperCase() + key.slice(1);
 
 /**
  * Chains on offer = the ones enabled now, plus any with history in the journal.
@@ -58,8 +57,8 @@ async function pnlChains(): Promise<Array<{ key: string; label: string; trades: 
   const keys = new Set<string>([...Object.keys(CHAINS), ...hist.keys()]);
   // The SAME rates the card uses. Without this the picker values in native units
   // while the card values in USD, so their dust thresholds differ and the two
-  // screens report different "scored" counts for identical data (Robinhood: 174
-  // against 175).
+  // screens report different "scored" counts for identical data (174 against
+  // 175).
   const rates = await usdRates();
   const usd = (u: string) => rates.get(u) ?? null;
   // POSITIONS, not journal entries: an 8-leg ladder is one position. Counting
@@ -76,7 +75,7 @@ async function pnlChains(): Promise<Array<{ key: string; label: string; trades: 
   // All chains combined sits on top: the first question is usually "what's the total".
   // It is listed whenever the per-chain buttons are -- those appear for every configured
   // chain, trades or not, so hiding the TOTAL on a bot with no history yet (a fresh
-  // install) left the picker offering five chains and no way to ask for all of them.
+  // install) left the picker offering the chains and no way to ask for all of them.
   const all = statOf(undefined);
   return per.length > 0 ? [{ key: ALL, label: 'All chains', ...all }, ...per] : per;
 }
@@ -86,8 +85,8 @@ const ALL = 'all';
 
 /**
  * USD rate per book unit. Stablecoins are ~$1; a native asset is priced through
- * ITS OWN chain's wrapped native (BNB via WBNB, HYPE via WHYPE). Pricing
- * everything with the ETH rate once inflated HyperEVM LP value 30-fold.
+ * ITS OWN chain's wrapped native. The coins of removed chains are priced only when
+ * the journal still holds trades in them.
  */
 async function usdRates(): Promise<Map<string, number | null>> {
   const m = new Map<string, number | null>();
@@ -99,6 +98,15 @@ async function usdRates(): Promise<Map<string, number | null>> {
     }
   }
   m.set('SOL', await solUsd().catch(() => null));
+  const old = new Set(journal.chainsWithHistory().map((c) => c.key).filter((k) => k in RETIRED_CHAINS));
+  if (old.size > 0) {
+    m.set('USDG', 1);
+    m.set('USDC', 1);
+    for (const unit of new Set([...old].map((k) => RETIRED_CHAINS[k].nativeSymbol))) {
+      const src = RETIRED_UNIT_PRICE[unit];
+      if (src) m.set(unit, (await tokenUsdPrices(src, [src.token]).catch(() => null))?.get(src.token.toLowerCase()) ?? null);
+    }
+  }
   return m;
 }
 
